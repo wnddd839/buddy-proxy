@@ -155,6 +155,13 @@ export interface BoundApiKey {
   accountId?: string;
 }
 
+export interface AdminPasswordStatus {
+  ok?: boolean;
+  enabled: boolean;
+  envFile?: string;
+  note?: string;
+}
+
 export interface ClientConfigPayload {
   ok?: boolean;
   baseUrl?: string;

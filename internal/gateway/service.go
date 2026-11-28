@@ -300,6 +300,13 @@ func (s *Service) SetAPIKey(key string) config.Config {
 	})
 }
 
+// SetAdminPassword 热更新管理台密码（空串 = 免密），立即生效不重启。
+func (s *Service) SetAdminPassword(pw string) config.Config {
+	return s.updateConfig(func(c *config.Config) {
+		c.AdminPassword = pw
+	})
+}
+
 // SetAPIKeys 热更新 CODEBUDDY_PROXY_API_KEYS 绑定表，不改主 Key。
 // BehaviorSwitches 是可在管理台热切换的行为开关。
 // 用结构体而不是 4 个独立 setter：这些开关总是一起读、一起写。

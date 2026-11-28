@@ -639,7 +639,7 @@ export function OverviewPage({
           </div>
           <pre
             id="statusRaw"
-            className="ds-surface-2 ds-mono text-[11px] leading-relaxed p-4 overflow-auto max-h-[72vh] text-[var(--fg-2)] m-0 whitespace-pre-wrap break-all"
+            className="ds-surface-2 ds-mono text-[11px] leading-relaxed p-4 overflow-auto max-h-[calc(72vh/var(--ui-zoom,1))] text-[var(--fg-2)] m-0 whitespace-pre-wrap break-all"
           >
             {status ? JSON.stringify(status, null, 2) : 'loading…'}
           </pre>

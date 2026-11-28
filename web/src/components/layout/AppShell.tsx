@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { THEME_OPTIONS, type ThemeId } from '@/hooks/useTheme';
+import { UI_SCALE_OPTIONS } from '@/hooks/useUiScale';
 import { Button } from '@/components/ui/Button';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { StatusBadge } from '@/components/ui/StatusBadge';
@@ -73,6 +74,8 @@ interface AppShellProps {
   isDark: boolean;
   onSetTheme: (theme: ThemeId) => void;
   onToggleDark: () => void;
+  uiScale: number;
+  onSetUiScale: (scale: number) => void;
   children: React.ReactNode;
 }
 
@@ -106,6 +109,8 @@ export function AppShell({
   isDark,
   onSetTheme,
   onToggleDark,
+  uiScale,
+  onSetUiScale,
   children,
 }: AppShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -364,6 +369,17 @@ export function AppShell({
                   </button>
                 );
               })}
+              <div className="mt-1 pt-2 px-2.5 pb-1 border-t border-[var(--border)]">
+                <div className="text-[10px] text-[var(--fg-3)] mb-1.5">界面大小</div>
+                <SegmentedControl<string>
+                  ariaLabel="界面大小"
+                  size="xs"
+                  wrap
+                  value={String(uiScale)}
+                  onChange={(v) => onSetUiScale(Number(v))}
+                  options={UI_SCALE_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+                />
+              </div>
             </div>
           )}
         </div>
@@ -373,11 +389,11 @@ export function AppShell({
   );
 
   return (
-    <div className="min-h-screen md:h-screen md:overflow-hidden flex bg-[var(--canvas)] text-[var(--fg)]">
+    <div className="min-h-[calc(100vh/var(--ui-zoom,1))] md:h-[calc(100vh/var(--ui-zoom,1))] md:overflow-hidden flex bg-[var(--canvas)] text-[var(--fg)]">
       {/* 常驻固定左侧边栏（md >= 768px 始终常驻） */}
       <aside
         id="appSidebar"
-        className="hidden md:flex md:flex-col w-[220px] shrink-0 bg-[var(--sidebar)] border-r border-[var(--border)] h-screen overflow-y-auto"
+        className="hidden md:flex md:flex-col w-[220px] shrink-0 bg-[var(--sidebar)] border-r border-[var(--border)] h-[calc(100vh/var(--ui-zoom,1))] overflow-y-auto"
       >
         {sidebarContent}
       </aside>
@@ -397,7 +413,7 @@ export function AppShell({
       )}
 
       {/* 右侧独立滚动主区域 */}
-      <div className="flex-1 flex flex-col min-w-0 md:h-screen md:overflow-hidden">
+      <div className="flex-1 flex flex-col min-w-0 md:h-[calc(100vh/var(--ui-zoom,1))] md:overflow-hidden">
         {/* 极简轻量化全局顶栏（48px） */}
         <header className="sticky top-0 md:static z-30 min-h-12 px-4 sm:px-7 py-1.5 bg-[var(--canvas)]/92 backdrop-blur-md border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0 flex-wrap">

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/accountimport"
 	"github.com/wnddd839/codebuddy-proxy/internal/accounts"
@@ -808,6 +809,15 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			return
 		}
 		httputil.WriteJSON(w, http.StatusOK, payload)
+		return
+	case path == "/direct-admin/api/admin-password" && r.Method == http.MethodGet:
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"enabled": s.Svc.Config().AdminPassword != "",
+		})
+		return
+	case path == "/direct-admin/api/admin-password" && r.Method == http.MethodPost:
+		s.handleAdminPasswordUpdate(w, r)
 		return
 	case path == "/direct-admin/api/client-config" && r.Method == http.MethodGet:
 		httputil.WriteJSON(w, http.StatusOK, s.clientConfigPayload(publicOrigin))
@@ -2231,6 +2241,61 @@ func (s *Server) handleTokIdentityCheck(w http.ResponseWriter, r *http.Request) 
 		"ok":      true,
 		"results": results,
 		"count":   len(results),
+	})
+}
+
+// handleAdminPasswordUpdate 从管理台设置/清除管理台密码。
+//
+// 只写内存 + .env（与其他热切换开关同一套机制），不重启生效。
+// 空密码 = 关闭登录（免密）。响应绝不回显密码本身。
+func (s *Server) handleAdminPasswordUpdate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := httputil.ReadJSONLimited(r, &body, s.maxJSONBodyBytes); err != nil {
+		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	pw := body.Password
+	for _, ch := range pw {
+		if unicode.IsControl(ch) {
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "密码不能包含换行或控制字符"})
+			return
+		}
+	}
+	if pw == "" && (os.Getenv("CURSOR_DIRECT_ADMIN_PASSWORD") != "" || os.Getenv("CURSOR_GATEWAY_ADMIN_PASSWORD") != "") {
+		httputil.WriteJSON(w, http.StatusConflict, map[string]any{
+			"ok":    false,
+			"error": "检测到旧版环境变量 CURSOR_DIRECT_ADMIN_PASSWORD / CURSOR_GATEWAY_ADMIN_PASSWORD 仍有值：清空密码后重启，旧变量会重新生效。请先在系统/Docker 环境里手动移除它，再来关闭密码。",
+		})
+		return
+	}
+
+	envPath := config.ResolveEnvFilePath()
+	s.envMu.Lock()
+	if err := config.UpsertEnvFile(envPath, map[string]string{"CODEBUDDY_PROXY_ADMIN_PASSWORD": pw}); err != nil {
+		s.envMu.Unlock()
+		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "写入 .env 失败: " + err.Error()})
+		return
+	}
+	_ = os.Setenv("CODEBUDDY_PROXY_ADMIN_PASSWORD", pw)
+	s.envMu.Unlock()
+
+	s.Svc.SetAdminPassword(pw)
+	s.Svc.Log.Warn("admin password updated", "enabled", pw != "", "remote", r.RemoteAddr)
+
+	note := "已写入 " + envPath + "。"
+	if pw != "" {
+		note += "浏览器会要求重新登录：用户名 admin，密码为刚设置的新密码。"
+	} else {
+		note += "管理台密码已关闭（免密）。"
+	}
+	note += "如果密码是通过 Docker / systemd 环境变量注入的，重启后以环境变量为准。"
+	httputil.WriteJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"enabled": pw != "",
+		"envFile": envPath,
+		"note":    note,
 	})
 }
 

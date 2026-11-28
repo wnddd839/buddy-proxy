@@ -39,7 +39,7 @@
 | `CODEBUDDY_PROXY_API_KEY` | 空 | 客户端主 Key。**留空且未配置 `CODEBUDDY_PROXY_API_KEYS` 时，首次启动自动生成 `cbp_...` 并写入 `~/.codebuddy/proxy.env`** |
 | `CODEBUDDY_PROXY_API_KEYS` | 空 | 多 Key 绑定区域或账号，例如 `cbp_aaa:global,cbp_bbb:domestic,cbp_fixed:account=<id>`。未写后缀只做鉴权；主 Key 也可出现在绑定表 |
 | `CODEBUDDY_PROXY_REQUIRE_API_KEY` | 跟随 API Key | `true` 时 `/v1` 强制鉴权。设了主 Key 或多 Key 就默认为 `true` |
-| `CODEBUDDY_PROXY_ADMIN_PASSWORD` | 空 | 管理台密码。**留空 = 管理台免密**（本地推荐），与 API Key 鉴权相互独立 |
+| `CODEBUDDY_PROXY_ADMIN_PASSWORD` | 空 | 管理台密码。**留空 = 管理台免密**（本地推荐），与 API Key 鉴权相互独立。也可在管理台「客户端接入」页直接设置/关闭 |
 
 管理台「生成 API Key」会覆写 `proxy.env` / `.env` 中的 `CODEBUDDY_PROXY_API_KEY` 并置 `REQUIRE_API_KEY=true`，立即生效、旧**主** Key 失效。`CODEBUDDY_PROXY_API_KEYS` 里的绑定 Key 不受影响。若当前目录已有 `.env` 则仍写该文件（开发方便）；否则写入 `~/.codebuddy/proxy.env`，避免换启动目录就换 Key。
 

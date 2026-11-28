@@ -25,6 +25,7 @@ import {
 } from '@/lib/domain';
 import { normalizeProduct, normalizeSite } from '@/lib/format';
 import { useTheme } from '@/hooks/useTheme';
+import { useUiScale } from '@/hooks/useUiScale';
 import { ToastProvider, useToast } from '@/hooks/useToast';
 import { ConfirmProvider } from '@/hooks/useConfirm';
 import { ToastViewport } from '@/components/ui/ToastViewport';
@@ -77,6 +78,7 @@ function extractModelList(data: unknown): ModelItem[] {
 
 function ConsoleApp() {
   const { theme, isDark, setTheme, toggleDarkMode } = useTheme();
+  const { scale: uiScale, setScale: setUiScale } = useUiScale();
   const { showToast } = useToast();
 
   const initialRoute = useMemo(() => resolveHashToTab(window.location.hash), []);
@@ -511,6 +513,8 @@ function ConsoleApp() {
         isDark={isDark}
         onSetTheme={setTheme}
         onToggleDark={toggleDarkMode}
+        uiScale={uiScale}
+        onSetUiScale={setUiScale}
       >
         {activeTab === 'tab-overview' && (
           <OverviewPage

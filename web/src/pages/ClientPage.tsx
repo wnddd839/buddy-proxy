@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Check, Copy, KeyRound, Plus, RefreshCw, Trash2 } from 'lucide-react';
-import type { AccountSummary, ClientConfigPayload, Site } from '@/types/api';
+import type { AccountSummary, AdminPasswordStatus, ClientConfigPayload, Site } from '@/types/api';
 import { bareModelId, normalizeSite, siteLabel } from '@/lib/format';
 import { apiRequest, copyToClipboard } from '@/lib/api';
 import {
@@ -41,6 +41,18 @@ export function ClientPage({
   const [boundSite, setBoundSite] = useState<Site>('domestic');
   const [boundAccountId, setBoundAccountId] = useState('');
   const [snippetTab, setSnippetTab] = useState<ClientSnippetId>('codex');
+
+  const [pwEnabled, setPwEnabled] = useState<boolean | null>(null);
+  const [pwInput, setPwInput] = useState('');
+  const [pwConfirm, setPwConfirm] = useState('');
+  const [pwSaving, setPwSaving] = useState(false);
+  const [pwDisabling, setPwDisabling] = useState(false);
+
+  useEffect(() => {
+    apiRequest<AdminPasswordStatus>('/direct-admin/api/admin-password')
+      .then((data) => setPwEnabled(!!data.enabled))
+      .catch(() => setPwEnabled(null));
+  }, []);
 
   const baseUrl = config?.baseUrl || config?.apiBase || '';
   const chatUrl =
@@ -169,6 +181,56 @@ export function ClientPage({
       showToast(e instanceof Error ? e.message : String(e), 'error');
     } finally {
       setDeletingKey('');
+    }
+  };
+
+  const handleSavePassword = async () => {
+    if (!pwInput) {
+      showToast('密码不能为空；要免密请用「关闭密码」按钮', 'error');
+      return;
+    }
+    if (pwInput !== pwConfirm) {
+      showToast('两次输入的密码不一致', 'error');
+      return;
+    }
+    setPwSaving(true);
+    try {
+      const data = await apiRequest<AdminPasswordStatus>('/direct-admin/api/admin-password', {
+        method: 'POST',
+        body: JSON.stringify({ password: pwInput }),
+      });
+      setPwEnabled(!!data.enabled);
+      setPwInput('');
+      setPwConfirm('');
+      showToast(data.note || '管理台密码已更新', 'success');
+    } catch (e: unknown) {
+      showToast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setPwSaving(false);
+    }
+  };
+
+  const handleDisablePassword = async () => {
+    const ok = await confirm({
+      title: '关闭管理台密码（免密）？',
+      description:
+        '关闭后任何能访问此地址的人都能直接打开管理台、查看明文 Key 并操作账号池。\n仅在确认监听地址不暴露于不可信网络时使用。',
+      confirmLabel: '确认关闭密码',
+      danger: true,
+    });
+    if (!ok) return;
+    setPwDisabling(true);
+    try {
+      const data = await apiRequest<AdminPasswordStatus>('/direct-admin/api/admin-password', {
+        method: 'POST',
+        body: JSON.stringify({ password: '' }),
+      });
+      setPwEnabled(!!data.enabled);
+      showToast(data.note || '管理台密码已关闭', 'success');
+    } catch (e: unknown) {
+      showToast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setPwDisabling(false);
     }
   };
 
@@ -358,6 +420,78 @@ export function ClientPage({
               {config?.note ||
                 '点击复制时才读取明文 Key。主 Key 默认落盘于 ~/.codebuddy/proxy.env，换目录启动同样沿用。'}
             </p>
+          </Card>
+
+          {/* 管理台密码 */}
+          <Card className="p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-medium text-[var(--fg)]">管理台密码</div>
+              {pwEnabled === null ? (
+                <span className="ds-mono text-[11px] text-[var(--fg-3)]">—</span>
+              ) : pwEnabled ? (
+                <StatusBadge tone="ok">已启用</StatusBadge>
+              ) : (
+                <StatusBadge tone="neutral">未启用（免密）</StatusBadge>
+              )}
+            </div>
+            <p className="text-[11px] text-[var(--fg-3)] m-0 leading-relaxed">
+              启用后浏览器用 Basic Auth 登录，用户名 <span className="ds-mono">admin</span>。
+              密码写入 .env，重启后仍生效；绝不回显已保存的密码。
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label htmlFor="adminPwInput" className="block text-[11px] text-[var(--fg-3)] mb-1">
+                  新密码
+                </label>
+                <input
+                  id="adminPwInput"
+                  type="password"
+                  autoComplete="new-password"
+                  value={pwInput}
+                  onChange={(e) => setPwInput(e.target.value)}
+                  className="ds-input w-full px-2.5 py-1.5 text-xs"
+                />
+              </div>
+              <div>
+                <label htmlFor="adminPwConfirm" className="block text-[11px] text-[var(--fg-3)] mb-1">
+                  确认新密码
+                </label>
+                <input
+                  id="adminPwConfirm"
+                  type="password"
+                  autoComplete="new-password"
+                  value={pwConfirm}
+                  onChange={(e) => setPwConfirm(e.target.value)}
+                  className="ds-input w-full px-2.5 py-1.5 text-xs"
+                />
+              </div>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <Button
+                id="btnSaveAdminPassword"
+                variant="primary"
+                size="sm"
+                loading={pwSaving}
+                disabled={!pwInput || pwInput !== pwConfirm}
+                onClick={handleSavePassword}
+              >
+                保存
+              </Button>
+              {pwEnabled && (
+                <Button
+                  id="btnDisableAdminPassword"
+                  variant="danger"
+                  size="sm"
+                  loading={pwDisabling}
+                  onClick={handleDisablePassword}
+                >
+                  关闭密码（免密）
+                </Button>
+              )}
+              {pwInput && pwInput !== pwConfirm && (
+                <span className="text-[11px] text-[var(--warn)]">两次输入不一致</span>
+              )}
+            </div>
           </Card>
 
           {/* 区域 / 固定账号绑定 Key */}
