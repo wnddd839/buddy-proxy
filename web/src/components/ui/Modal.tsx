@@ -45,7 +45,7 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className={`w-full ${maxWidth} max-h-[88vh] flex flex-col bg-[var(--surface)] border border-[var(--border-strong)] rounded-[var(--radius)] shadow-[var(--shadow-lg)] overflow-hidden ds-page-enter`}
+        className={`w-full ${maxWidth} max-h-[calc(88vh/var(--ui-zoom,1))] flex flex-col bg-[var(--surface)] border border-[var(--border-strong)] rounded-[var(--radius)] shadow-[var(--shadow-lg)] overflow-hidden ds-page-enter`}
       >
         <div className="px-5 py-4 border-b border-[var(--border)] flex items-start justify-between gap-4">
           <div className="min-w-0">

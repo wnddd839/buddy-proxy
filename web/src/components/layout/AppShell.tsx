@@ -3,6 +3,7 @@ import {
   Activity,
   CalendarCheck2,
   Code2,
+  Fingerprint,
   GitFork,
   Globe,
   LayoutDashboard,
@@ -11,17 +12,19 @@ import {
   Moon,
   Palette,
   RefreshCw,
+  ShieldAlert,
   Sun,
   TerminalSquare,
   Users,
   X,
 } from 'lucide-react';
 import { THEME_OPTIONS, type ThemeId } from '@/hooks/useTheme';
+import { UI_SCALE_OPTIONS } from '@/hooks/useUiScale';
 import { Button } from '@/components/ui/Button';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { StatusBadge } from '@/components/ui/StatusBadge';
 import { UpdateWidget } from './UpdateWidget';
-import type { Product, Site } from '@/types/api';
+import type { Product, Site, SystemPromptMode } from '@/types/api';
 
 export type TabId =
   | 'tab-overview'
@@ -30,7 +33,9 @@ export type TabId =
   | 'tab-client'
   | 'tab-models'
   | 'tab-system-prompt'
-  | 'tab-usage';
+  | 'tab-usage'
+  | 'tab-invariants'
+  | 'tab-tok';
 
 interface NavItem {
   id: TabId;
@@ -55,15 +60,22 @@ interface AppShellProps {
   onRefreshStatus: () => void;
   refreshing: boolean;
   attentionCount: number;
+  invariantHits: number | null;
+  invariantEnabled: boolean | null;
+  invariantDropped: number;
+  invariantWriteErrors: number;
+  invariantStale: boolean;
   poolCountLabel: string;
   checkinAutoEnabled: boolean;
-  spMode: string;
+  spMode: SystemPromptMode | null;
   version: string;
   uiRevision: string;
   theme: ThemeId;
   isDark: boolean;
   onSetTheme: (theme: ThemeId) => void;
   onToggleDark: () => void;
+  uiScale: number;
+  onSetUiScale: (scale: number) => void;
   children: React.ReactNode;
 }
 
@@ -83,6 +95,11 @@ export function AppShell({
   onRefreshStatus,
   refreshing,
   attentionCount,
+  invariantHits,
+  invariantEnabled,
+  invariantDropped,
+  invariantWriteErrors,
+  invariantStale,
   poolCountLabel,
   checkinAutoEnabled,
   spMode,
@@ -92,6 +109,8 @@ export function AppShell({
   isDark,
   onSetTheme,
   onToggleDark,
+  uiScale,
+  onSetUiScale,
   children,
 }: AppShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -110,6 +129,38 @@ export function AppShell({
           id: 'tab-usage',
           label: '请求明细',
           icon: Activity,
+        },
+        {
+          id: 'tab-invariants',
+          label: '静默体检',
+          icon: ShieldAlert,
+          badge:
+            invariantEnabled === false ? (
+              <span className="text-[10px] text-[var(--fg-3)]">未启用</span>
+            ) : invariantDropped + invariantWriteErrors > 0 ? (
+              <StatusBadge
+                tone="warn"
+                title="有命中 / 写盘记录被丢弃，命中数不可信（去静默体检看详情）"
+                className="!px-1.5 !py-0 !text-[10px]"
+              >
+                !
+              </StatusBadge>
+            ) : invariantHits === null ? (
+              <span className="ds-mono text-[11px] text-[var(--fg-3)]">—</span>
+            ) : invariantHits > 0 ? (
+              <StatusBadge
+                tone={invariantStale ? 'warn' : 'err'}
+                title={invariantStale ? '最近一次刷新失败，这个数字可能已过期' : '近 24h 命中数'}
+                className="!px-1.5 !py-0 !text-[10px]"
+              >
+                {invariantHits}
+              </StatusBadge>
+            ) : null,
+        },
+        {
+          id: 'tab-tok',
+          label: '词表指纹',
+          icon: Fingerprint,
         },
       ],
     },
@@ -165,7 +216,14 @@ export function AppShell({
             <span className="ds-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--surface-2)] border border-[var(--border)] text-[var(--fg-2)]">
               {spMode}
             </span>
-          ) : null,
+          ) : (
+            <span
+              title="System Prompt 配置尚未加载或加载失败 —— 未知，不是 auto"
+              className="ds-mono text-[10px] text-[var(--fg-3)]"
+            >
+              —
+            </span>
+          ),
         },
       ],
     },
@@ -311,6 +369,17 @@ export function AppShell({
                   </button>
                 );
               })}
+              <div className="mt-1 pt-2 px-2.5 pb-1 border-t border-[var(--border)]">
+                <div className="text-[10px] text-[var(--fg-3)] mb-1.5">界面大小</div>
+                <SegmentedControl<string>
+                  ariaLabel="界面大小"
+                  size="xs"
+                  wrap
+                  value={String(uiScale)}
+                  onChange={(v) => onSetUiScale(Number(v))}
+                  options={UI_SCALE_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+                />
+              </div>
             </div>
           )}
         </div>
@@ -320,11 +389,11 @@ export function AppShell({
   );
 
   return (
-    <div className="min-h-screen md:h-screen md:overflow-hidden flex bg-[var(--canvas)] text-[var(--fg)]">
+    <div className="min-h-[calc(100vh/var(--ui-zoom,1))] md:h-[calc(100vh/var(--ui-zoom,1))] md:overflow-hidden flex bg-[var(--canvas)] text-[var(--fg)]">
       {/* 常驻固定左侧边栏（md >= 768px 始终常驻） */}
       <aside
         id="appSidebar"
-        className="hidden md:flex md:flex-col w-[220px] shrink-0 bg-[var(--sidebar)] border-r border-[var(--border)] h-screen overflow-y-auto"
+        className="hidden md:flex md:flex-col w-[220px] shrink-0 bg-[var(--sidebar)] border-r border-[var(--border)] h-[calc(100vh/var(--ui-zoom,1))] overflow-y-auto"
       >
         {sidebarContent}
       </aside>
@@ -344,7 +413,7 @@ export function AppShell({
       )}
 
       {/* 右侧独立滚动主区域 */}
-      <div className="flex-1 flex flex-col min-w-0 md:h-screen md:overflow-hidden">
+      <div className="flex-1 flex flex-col min-w-0 md:h-[calc(100vh/var(--ui-zoom,1))] md:overflow-hidden">
         {/* 极简轻量化全局顶栏（48px） */}
         <header className="sticky top-0 md:static z-30 min-h-12 px-4 sm:px-7 py-1.5 bg-[var(--canvas)]/92 backdrop-blur-md border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0 flex-wrap">

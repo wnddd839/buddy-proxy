@@ -25,7 +25,7 @@
   <a href="#免责声明与合规">免责声明</a>
 </p>
 
-> **v0.8.0 现已发布**：管理台从 4,000 行手写 HTML 彻底进化为 **Vite + React 19 + TypeScript + Tailwind v4** 打造的 **Atelier / Swiss 四主题工作台**，首屏趋势折线图支持「全部 90 天」历史回看——而它依然是一个开箱即用的单文件 Go 二进制，零外链、离线秒开。详见 [更新日记](CHANGELOG.md)。
+> **[v0.9.0](https://github.com/wnddd839/buddy-proxy/releases/tag/v0.9.0)**：新增「静默体检」和「词表指纹」，帮助排查请求成功返回但行为异常的情况。高分屏可在「外观主题 → 界面大小」选 90%～140%；「客户端接入」页可设置、轮换或关闭管理台密码。详见 [更新日记](CHANGELOG.md)。
 >
 > 同系列姊妹项目 `kiro-proxy` 也已发布，欢迎一起体验。
 
@@ -155,6 +155,8 @@ go run ./cmd/codebuddy-proxy
 2. 回到页面点 **检查登录**，账号余额与状态立即就位；
 3. 去「客户端接入」页复制 **Base URL + API Key**，贴进你常用的客户端就能开聊。
 
+> **管理台密码**：「客户端接入 → 管理台密码」中设置后，使用用户名 `admin` 登录。密码与 API Key 独立；仅在可信本地网络中使用免密。如果密码由 Docker / systemd 环境变量注入，请在部署配置中修改并重启。
+
 > **关于升级**：二进制部署后续直接在管理台侧边栏点「检查更新 / 更新并重启」即可，走官方 Release + `SHA256SUMS.txt` 校验，只替换可执行文件，绝不动你的 `.env`、账号池和历史记录；Linux systemd 托管也可以配合仓库里的 `scripts/update-linux-systemd.sh` 自动备份和健康回滚。Docker 用户执行 `docker compose pull && docker compose up -d`。
 
 ---
@@ -252,7 +254,7 @@ make build      # 构建本地二进制到 bin/
 
 ## 致谢
 
-这个项目从最初的一个小代理一路走到 v0.8，离不开大家在真实生产环境里帮忙踩坑、抓包、提 Issue、交 PR。每一条反馈都在让它变得更稳、更顺手——**真心感谢每一位参与过的朋友！**
+这个项目从最初的一个小代理一路走到 v0.9，离不开大家在真实使用中帮忙复现问题、提 Issue、交 PR。**特别感谢 [@kylstwang](https://github.com/kylstwang) 的高分屏与管理台登录建议（[#78](https://github.com/wnddd839/buddy-proxy/issues/78)），以及 [@240xu](https://github.com/240xu) 贡献的静默失效检测、网关加固和管理台改进（[#79](https://github.com/wnddd839/buddy-proxy/pull/79)）。**
 
 <details>
 <summary>展开查看完整贡献与反馈鸣谢名单（按 Issue / PR 编号）</summary>

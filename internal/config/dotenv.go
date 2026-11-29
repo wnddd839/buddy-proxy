@@ -22,22 +22,26 @@ var envFileMu sync.Mutex
 //  3. ../.env（从子目录运行时即仓库根目录）
 //  4. <可执行文件目录>/.env
 //  5. ~/.codebuddy/proxy.env（与账号池同目录，双击/换目录启动仍固定）
-func LoadDotEnv() (loaded []string, err error) {
-	candidates := make([]string, 0, 5)
-	if custom := strings.TrimSpace(os.Getenv("CODEBUDDY_PROXY_ENV_FILE")); custom != "" {
-		candidates = append(candidates, expandHome(custom))
-	}
-	if cwd, cwdErr := os.Getwd(); cwdErr == nil {
-		candidates = append(candidates, filepath.Join(cwd, ".env"))
-		candidates = append(candidates, filepath.Join(cwd, "..", ".env"))
-	}
-	if exe, exeErr := os.Executable(); exeErr == nil {
-		candidates = append(candidates, filepath.Join(filepath.Dir(exe), ".env"))
-	}
-	candidates = append(candidates, DefaultEnvFilePath())
+func LoadDotEnv() ([]string, error) {
+	return loadDotEnv(currentDotEnvFiles(), setDotEnvValue)
+}
 
+type dotEnvFiles struct {
+	paths    []string
+	explicit bool
+}
+
+func currentDotEnvFiles() dotEnvFiles {
+	paths := envFileCandidates()
+	if custom := strings.TrimSpace(os.Getenv("CODEBUDDY_PROXY_ENV_FILE")); custom != "" {
+		return dotEnvFiles{paths: append([]string{expandHome(custom)}, paths...), explicit: true}
+	}
+	return dotEnvFiles{paths: paths}
+}
+
+func loadDotEnv(files dotEnvFiles, apply func(path, key, value string) error) (loaded []string, err error) {
 	seen := map[string]struct{}{}
-	for _, path := range candidates {
+	for _, path := range files.paths {
 		abs, absErr := filepath.Abs(path)
 		if absErr != nil {
 			continue
@@ -50,7 +54,7 @@ func LoadDotEnv() (loaded []string, err error) {
 		if statErr != nil || info.IsDir() {
 			continue
 		}
-		if loadErr := loadDotEnvFile(abs); loadErr != nil {
+		if loadErr := loadDotEnvFile(abs, apply); loadErr != nil {
 			return loaded, fmt.Errorf("load %s: %w", abs, loadErr)
 		}
 		loaded = append(loaded, abs)
@@ -58,7 +62,7 @@ func LoadDotEnv() (loaded []string, err error) {
 	return loaded, nil
 }
 
-func loadDotEnvFile(path string) error {
+func loadDotEnvFile(path string, apply func(path, key, value string) error) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -91,15 +95,19 @@ func loadDotEnvFile(path string) error {
 		if value == "" {
 			continue
 		}
-		// 不覆盖已有非空进程环境变量；空字符串视为未设置。
-		if cur, exists := os.LookupEnv(key); exists && strings.TrimSpace(cur) != "" {
-			continue
-		}
-		if err := os.Setenv(key, value); err != nil {
+		if err := apply(path, key, value); err != nil {
 			return fmt.Errorf("line %d: set %s: %w", lineNo, key, err)
 		}
 	}
 	return scanner.Err()
+}
+
+func setDotEnvValue(_ string, key, value string) error {
+	// 不覆盖已有非空进程环境变量；空字符串视为未设置。
+	if strings.TrimSpace(os.Getenv(key)) != "" {
+		return nil
+	}
+	return os.Setenv(key, value)
 }
 
 func unquoteEnvValue(value string) string {
@@ -134,15 +142,19 @@ func DefaultEnvFilePath() string {
 // ResolveEnvFilePath 决定生成配置写入哪个 env 文件。
 // 已有 .env / proxy.env 则原地更新；都不存在时写入 DefaultEnvFilePath，避免换启动目录就换一把 Key。
 func ResolveEnvFilePath() string {
-	if custom := strings.TrimSpace(os.Getenv("CODEBUDDY_PROXY_ENV_FILE")); custom != "" {
-		return expandHome(custom)
+	return currentDotEnvFiles().writePath()
+}
+
+func (files dotEnvFiles) writePath() string {
+	if files.explicit {
+		return files.paths[0]
 	}
-	for _, path := range envFileCandidates() {
+	for _, path := range files.paths {
 		if _, err := os.Stat(path); err == nil {
 			return path
 		}
 	}
-	return DefaultEnvFilePath()
+	return files.paths[len(files.paths)-1]
 }
 
 func envFileCandidates() []string {
@@ -215,6 +227,9 @@ func UpsertEnvFile(path string, values map[string]string) error {
 			continue
 		}
 		key = strings.TrimSpace(key)
+		if _, writingPassword := pending[adminPasswordEnvKey]; writingPassword && adminPasswordEnvName(key) == adminPasswordEnvKey {
+			key = adminPasswordEnvKey
+		}
 		if val, hit := pending[key]; hit {
 			out = append(out, key+"="+escapeEnvValue(val))
 			seen[key] = struct{}{}
@@ -227,7 +242,7 @@ func UpsertEnvFile(path string, values map[string]string) error {
 	ordered := []string{
 		"CODEBUDDY_PROXY_API_KEY",
 		"CODEBUDDY_PROXY_API_KEYS",
-		"CODEBUDDY_PROXY_ADMIN_PASSWORD",
+		adminPasswordEnvKey,
 		"CODEBUDDY_PROXY_REQUIRE_API_KEY",
 		"CODEBUDDY_SITE",
 		"CODEBUDDY_PRODUCT",

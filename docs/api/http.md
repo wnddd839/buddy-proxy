@@ -441,6 +441,8 @@ usage chunk 形如：
 | GET | `/direct-admin/api/usage` | 用量汇总 + 分页明细 + 趋势 `series`；默认落盘 `proxy-usage.json`（约 400 条环形缓冲 + 90 日汇总） |
 | GET | `/direct-admin/api/client-config` | 前端配置（baseUrl / apiKey / site / requireApiKey） |
 | POST | `/direct-admin/api/client-config/generate-key` | 生成 `cbp_...` Key，写入 `~/.codebuddy/proxy.env`（或已有 `.env`）并立即生效 |
+| GET | `/direct-admin/api/admin-password` | 管理台密码状态 `{"ok":true,"enabled":bool}`，绝不返回密码本身 |
+| POST | `/direct-admin/api/admin-password` | 设置/清除管理台密码。请求体为 JSON 对象（最多 8 KiB），必须明确提供字符串 `password`；仅 `{"password":""}` 表示关闭（免密）。密码最多 1024 字节，不得含首尾空白或控制字符，否则返回 `400`。主密码由进程环境注入时，设置和关闭均返回 `409`；若关闭后旧版别名或其他 `.env` 会恢复密码，也返回 `409`。成功时写入 `.env` 并立即生效，响应不回显密码 |
 | POST · PUT | `/direct-admin/api/pool-site` | 切换**默认**号池区域 `domestic` / `global`，回写 `.env`。请求仍可用 Key 绑定、`X-Site` 或 `cn:`/`global:` 前缀覆盖 |
 | POST · PUT | `/direct-admin/api/pool-product` | 切换上游产品 `codebuddy` / `workbuddy`，回写 `.env`；国内国际账号共用同一选择 |
 | GET | `/direct-admin/api/checkin-config` | 返回每账号自动签到配置：`auto`（总开关）、`allowDirectFallback`、`checkinRetryMin` / `checkinRetryMax`（失败重试）、`rules[]`、`path`（规则文件路径） |
@@ -667,7 +669,7 @@ Access-Control-Allow-Methods: GET,POST,DELETE,OPTIONS
 - `statsScope` 为 `date:YYYYMMDD` 时，`stats` 来自当天落盘 jsonl 全量（重启不清零）；
   为 `memory` 时是进程内近 24h（重启清零）。
 - `recent` 最多 200 条（最新在前），内存环形缓冲容量 500。
-- `recovered` 统计「11128 被拦截后折叠重放成功」的次数；`stripped` 统计 `strip` 档删掉身份句的事件数。
+- `recovered` 统计「11128 被拦截后折叠重放成功」的次数；`stripped` 统计 `auto` / `strip` 档实际删掉已知指纹的事件数。
 
 ### `GET /direct-admin/api/system-prompt/events`
 
@@ -684,9 +686,9 @@ Access-Control-Allow-Methods: GET,POST,DELETE,OPTIONS
 |---|---|
 | `clientHint` | 从请求头推断的客户端类型（`claude-code` / `opencode` / `deepseek-harness` / `cline` / `cursor` / `codex` / `openai-sdk` / `unknown`）。空表示识别不出。**仅观测，不参与任何决策。** |
 | `sessionSource` | 会话键来源：`header`（客户端显式会话头）/ `cachekey`（`prompt_cache_key`）/ `content`（system+首条 user 哈希）/ `none` |
-| `stripped` / `strippedBytes` | strip 档是否删掉身份句、删了多少字节 |
+| `stripped` / `strippedBytes` | 本次请求是否删掉已知指纹、删了多少字节（`auto` / `strip` 档；含开头身份句与任意位置段落指纹） |
 
-同一尝试若先删掉已知身份句、剩余内容又命中未知 11128 触发折叠降级时，失败尝试事件可同时带 `stripped:true` 与 `degraded:true`，重放成功的第二条事件为 `form:"fold", recovered:true`。
+同一尝试若先删掉已知指纹、剩余内容又命中未知 11128 触发折叠降级时，失败尝试事件可同时带 `stripped:true` 与 `degraded:true`，重放成功的第二条事件为 `form:"fold", recovered:true`。
 
 ### `POST /direct-admin/api/system-prompt`
 

@@ -63,6 +63,7 @@ curl -fsS http://127.0.0.1:32126/readyz
 | listen 失败 | 端口占用；换 `CODEBUDDY_PROXY_PORT` |
 | `/health` 200 但聊天全 502 | `/health` 只表示进程存活。看 `/readyz` 或 `/health?deep=1`；`cause=upstream_infra` 就是上游 chat 后端挂了 |
 | 401 API | Key 不匹配 / `REQUIRE_API_KEY`；管理台重新生成 Key 后客户端需同步更换 |
+| 管理台密码保存返回 409 | 若 Docker / systemd 注入了 `CODEBUDDY_PROXY_ADMIN_PASSWORD`，请修改部署环境并重启；若关闭时提示密码会恢复，请先移除其他 `.env` 或启动环境里的同名设置或旧别名。拒绝时不会改变当前密码 |
 | 无模型 | 未 OAuth；看 accounts path；点管理台「刷新模型」 |
 | 上游 401/403 | 管理台 refresh-token，或重新 OAuth |
 | 11140 / request illegal | site 与账号不匹配；检查账号 `site` 与 `CODEBUDDY_SITE` |
