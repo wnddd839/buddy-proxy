@@ -442,7 +442,7 @@ usage chunk 形如：
 | GET | `/direct-admin/api/client-config` | 前端配置（baseUrl / apiKey / site / requireApiKey） |
 | POST | `/direct-admin/api/client-config/generate-key` | 生成 `cbp_...` Key，写入 `~/.codebuddy/proxy.env`（或已有 `.env`）并立即生效 |
 | GET | `/direct-admin/api/admin-password` | 管理台密码状态 `{"ok":true,"enabled":bool}`，绝不返回密码本身 |
-| POST | `/direct-admin/api/admin-password` | 设置/清除管理台密码，body `{"password":"..."}`；空串 = 关闭（免密）。含控制字符返回 `400`；若进程环境里旧版别名 `CURSOR_DIRECT_ADMIN_PASSWORD` / `CURSOR_GATEWAY_ADMIN_PASSWORD` 非空，关闭返回 `409`（重启后旧变量会重新生效，须手动移除）。写入 `.env` 并立即生效，响应绝不回显密码 |
+| POST | `/direct-admin/api/admin-password` | 设置/清除管理台密码。请求体为 JSON 对象（最多 8 KiB），必须明确提供字符串 `password`；仅 `{"password":""}` 表示关闭（免密）。密码最多 1024 字节，不得含首尾空白或控制字符，否则返回 `400`。主密码由进程环境注入时，设置和关闭均返回 `409`；若关闭后旧版别名或其他 `.env` 会恢复密码，也返回 `409`。成功时写入 `.env` 并立即生效，响应不回显密码 |
 | POST · PUT | `/direct-admin/api/pool-site` | 切换**默认**号池区域 `domestic` / `global`，回写 `.env`。请求仍可用 Key 绑定、`X-Site` 或 `cn:`/`global:` 前缀覆盖 |
 | POST · PUT | `/direct-admin/api/pool-product` | 切换上游产品 `codebuddy` / `workbuddy`，回写 `.env`；国内国际账号共用同一选择 |
 | GET | `/direct-admin/api/checkin-config` | 返回每账号自动签到配置：`auto`（总开关）、`allowDirectFallback`、`checkinRetryMin` / `checkinRetryMax`（失败重试）、`rules[]`、`path`（规则文件路径） |

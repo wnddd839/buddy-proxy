@@ -144,18 +144,30 @@ type Config struct {
 	// 默认开启：token 数来自上游 usage（本来就有），字符成分是本地纯算术，
 	// 实测每请求 < 0.1ms。关闭的场景：怀疑它造成误报、或想彻底去掉这部分开销。
 	TokFingerprintDisabled bool
+
+	adminPasswordEnvFiles dotEnvFiles // 启动时的 env 文件搜索顺序
 }
 
 func Load() Config {
 	// 尽力加载：二进制用户期望 exe/cwd 旁的 .env 自动生效。
-	_, _ = LoadDotEnv()
+	files := currentDotEnvFiles()
+	var passwords adminPasswordValues
+	_, _ = loadDotEnv(files, func(path, key, value string) error {
+		// 文件里的管理台密码不导入进程环境，否则自更新重启会把它误认为外部注入。
+		if passwords.collect(key, value) {
+			return nil
+		}
+		return setDotEnvValue(path, key, value)
+	})
+	_, adminPassword := passwords.effective()
 
 	cfg := Config{
 		Host:                       envOr("CODEBUDDY_PROXY_HOST", "CURSOR_DIRECT_HOST", DefaultHost),
 		Port:                       envInt("CODEBUDDY_PROXY_PORT", "CURSOR_DIRECT_PORT", DefaultPort),
 		APIKey:                     firstEnv("CODEBUDDY_PROXY_API_KEY", "CURSOR_DIRECT_API_KEY", "CURSOR_GATEWAY_API_KEY"),
 		APIKeys:                    ParseAPIKeys(firstEnv("CODEBUDDY_PROXY_API_KEYS")),
-		AdminPassword:              firstEnv("CODEBUDDY_PROXY_ADMIN_PASSWORD", "CURSOR_DIRECT_ADMIN_PASSWORD", "CURSOR_GATEWAY_ADMIN_PASSWORD"),
+		AdminPassword:              adminPassword,
+		adminPasswordEnvFiles:      files,
 		PublicBaseURL:              strings.TrimRight(firstEnv("CODEBUDDY_PROXY_PUBLIC_BASE_URL", "CURSOR_DIRECT_PUBLIC_BASE_URL"), "/"),
 		FailureDumpDir:             firstEnv("CODEBUDDY_PROXY_DUMP_FAILURES"),
 		AccountsPath:               expandHome(envOr("CODEBUDDY_PROXY_ACCOUNTS_PATH", "CURSOR_DIRECT_CODEBUDDY_ACCOUNTS_PATH", defaultAccountsPath())),

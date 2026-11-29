@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -2250,38 +2251,40 @@ func (s *Server) handleTokIdentityCheck(w http.ResponseWriter, r *http.Request) 
 // 空密码 = 关闭登录（免密）。响应绝不回显密码本身。
 func (s *Server) handleAdminPasswordUpdate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Password string `json:"password"`
+		Password *string `json:"password"`
 	}
-	if err := httputil.ReadJSONLimited(r, &body, s.maxJSONBodyBytes); err != nil {
-		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+	reader := http.MaxBytesReader(w, r.Body, min(s.maxJSONBodyBytes, 8<<10))
+	defer reader.Close()
+	raw, err := io.ReadAll(reader)
+	if err != nil || json.Unmarshal(raw, &body) != nil || body.Password == nil {
+		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体必须是含有字符串 password 的 JSON 对象（不超过 8 KiB）"})
 		return
 	}
-	pw := body.Password
-	for _, ch := range pw {
-		if unicode.IsControl(ch) {
-			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "密码不能包含换行或控制字符"})
-			return
-		}
-	}
-	if pw == "" && (os.Getenv("CURSOR_DIRECT_ADMIN_PASSWORD") != "" || os.Getenv("CURSOR_GATEWAY_ADMIN_PASSWORD") != "") {
-		httputil.WriteJSON(w, http.StatusConflict, map[string]any{
-			"ok":    false,
-			"error": "检测到旧版环境变量 CURSOR_DIRECT_ADMIN_PASSWORD / CURSOR_GATEWAY_ADMIN_PASSWORD 仍有值：清空密码后重启，旧变量会重新生效。请先在系统/Docker 环境里手动移除它，再来关闭密码。",
-		})
+	pw := *body.Password
+	if len(pw) > 1024 || strings.TrimSpace(pw) != pw || strings.ContainsFunc(pw, unicode.IsControl) {
+		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "密码最多 1024 字节，不能包含首尾空白或控制字符"})
 		return
 	}
 
-	envPath := config.ResolveEnvFilePath()
 	s.envMu.Lock()
-	if err := config.UpsertEnvFile(envPath, map[string]string{"CODEBUDDY_PROXY_ADMIN_PASSWORD": pw}); err != nil {
+	// 读请求体或等锁期间密码可能已轮换；旧凭证不能再提交修改。
+	if !s.authorizeAdmin(w, r) {
 		s.envMu.Unlock()
-		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "写入 .env 失败: " + err.Error()})
 		return
 	}
-	_ = os.Setenv("CODEBUDDY_PROXY_ADMIN_PASSWORD", pw)
+	envPath, err := s.Svc.Config().PersistAdminPassword(pw)
+	if err == nil {
+		s.Svc.SetAdminPassword(pw)
+	}
 	s.envMu.Unlock()
-
-	s.Svc.SetAdminPassword(pw)
+	if err != nil {
+		status, message := http.StatusInternalServerError, "保存管理台密码失败: "+err.Error()
+		if errors.Is(err, config.ErrAdminPasswordEnvConflict) {
+			status, message = http.StatusConflict, err.Error()
+		}
+		httputil.WriteJSON(w, status, map[string]any{"ok": false, "error": message})
+		return
+	}
 	s.Svc.Log.Warn("admin password updated", "enabled", pw != "", "remote", r.RemoteAddr)
 
 	note := "已写入 " + envPath + "。"
@@ -2290,7 +2293,6 @@ func (s *Server) handleAdminPasswordUpdate(w http.ResponseWriter, r *http.Reques
 	} else {
 		note += "管理台密码已关闭（免密）。"
 	}
-	note += "如果密码是通过 Docker / systemd 环境变量注入的，重启后以环境变量为准。"
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"enabled": pw != "",
