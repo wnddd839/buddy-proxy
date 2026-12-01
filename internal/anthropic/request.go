@@ -131,7 +131,10 @@ func systemText(system any) string {
 	case string:
 		return v
 	case []any:
-		var b strings.Builder
+		// 块之间用换行拼接，与 claude-proxy 的 extractSystemPrompt
+		// （strings.Join(parts, "\n")）保持一致。直接粘连会让相邻块粘成
+		// "…for Claude.You are an agent…"，改变正文边界。
+		parts := make([]string, 0, len(v))
 		for _, raw := range v {
 			block, ok := raw.(map[string]any)
 			if !ok {
@@ -141,9 +144,13 @@ func systemText(system any) string {
 			if typ != "" && typ != "text" {
 				continue
 			}
-			b.WriteString(blockString(block, "text"))
+			text := blockString(block, "text")
+			if text == "" {
+				continue
+			}
+			parts = append(parts, text)
 		}
-		return b.String()
+		return strings.Join(parts, "\n")
 	default:
 		raw, _ := json.Marshal(v)
 		return string(raw)

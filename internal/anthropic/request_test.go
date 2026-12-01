@@ -2,6 +2,7 @@ package anthropic
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -14,7 +15,8 @@ func decodeRequest(t *testing.T, body string) *MessagesRequest {
 	return &req
 }
 
-// system 数组应压成单条 system 消息。
+// system 数组应压成单条 system 消息，块之间以换行分隔
+// （与 claude-proxy 的 extractSystemPrompt 同口径）。
 func TestToChatSystemBlocks(t *testing.T) {
 	req := decodeRequest(t, `{
 		"model":"auto","max_tokens":10,
@@ -26,8 +28,28 @@ func TestToChatSystemBlocks(t *testing.T) {
 	if len(chat.Messages) != 2 {
 		t.Fatalf("messages = %d, want 2: %+v", len(chat.Messages), chat.Messages)
 	}
-	if chat.Messages[0]["role"] != "system" || chat.Messages[0]["content"] != "You are Claude Code. Be brief." {
-		t.Fatalf("system wrong: %+v", chat.Messages[0])
+	want := "You are Claude Code.\n Be brief."
+	if chat.Messages[0]["role"] != "system" || chat.Messages[0]["content"] != want {
+		t.Fatalf("system = %q, want %q", chat.Messages[0]["content"], want)
+	}
+}
+
+// 相邻块不得粘连：没有分隔符会把 "…for Claude." 和 "You are…" 拼成
+// "…for Claude.You are…"，改变正文边界。
+func TestToChatSystemBlocksNotGlued(t *testing.T) {
+	req := decodeRequest(t, `{
+		"model":"auto","max_tokens":10,
+		"system":[{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},
+		          {"type":"text","text":"You are an agent working with the user."}],
+		"messages":[{"role":"user","content":"hi"}]
+	}`)
+	chat := req.ToChat()
+	got, _ := chat.Messages[0]["content"].(string)
+	if strings.Contains(got, "Claude.You") {
+		t.Fatalf("相邻块被粘连: %q", got)
+	}
+	if !strings.Contains(got, "Claude.\nYou are an agent") {
+		t.Fatalf("块之间应有一个换行: %q", got)
 	}
 }
 
