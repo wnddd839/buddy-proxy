@@ -196,6 +196,31 @@ OpenAI **Responses API** 协议翻译层，主要面向 Codex CLI 等以 `/v1/re
 
 图片内容由上游验证；代理不下载远程 URL，也不全量解码图片。模型必须支持视觉，超出上游图片或上下文限制仍会返回错误，不保证任意载荷均可发送。
 
+### `POST /v1/messages`
+
+别名：`POST /messages` · `POST /v1/messages/count_tokens`
+
+Anthropic **Messages API** 协议翻译层，面向 Claude Code 等原生 Anthropic 客户端。鉴权接受 `x-api-key`、`X-API-Key` 或 `Authorization: Bearer`。请求在入口翻译为 Chat Completions 打到上游号池，响应再翻译回 Anthropic 形态，账号池、会话钉号、路由与用量明细与 Chat 入口共用。
+
+**已支持：**
+
+- `system`（string 或 `[{type:"text"}]` 数组 → 单条 system 消息）、`messages[].content`（string 或内容块数组）
+- 内容块：`text`、`image`（base64 / url → `image_url`）、`document`（`source.type=text`）、`tool_use`（→ `assistant.tool_calls`）、`tool_result`（→ `tool` 消息；结果里的图片上移为紧随其后的 user 图片消息）
+- `tools`（`input_schema` → function parameters）、`tool_choice`（`auto` / `any`→`required` / `none`；`{type:"tool"}` 上游不接受强制函数，退回 `auto`）
+- `thinking`：`budget_tokens` ≤1024 → `low`，≤8192 → `medium`，其余 `high`；`type:"disabled"` 不发推理字段。`output_config.effort` 优先
+- 服务端 `web_search*` / `web_fetch*` 工具：桥接为代理内搜索闭环（与 Responses 的内置搜索相同，默认一轮）
+- `max_tokens`、`temperature`、`top_p`、`metadata.user_id`
+- 非流式：`message` 对象，内容块顺序固定 `thinking → text → tool_use`
+- 流式：`message_start → content_block_start/delta/stop → message_delta → message_stop`；`thinking_delta`、`text_delta`、`input_json_delta` 齐全
+
+**降级 / 不支持：**
+
+- 历史 `thinking` / `redacted_thinking` 块不回放（上游无对应字段，签名无法校验）
+- `stop_sequences`、`top_k`：接收但不转发（上游无对应参数）
+- `count_tokens`：上游无计数接口，按字符构成估算
+
+`usage` 保持 Anthropic 口径：`input_tokens` **不含**缓存读取，缓存部分单列在 `cache_read_input_tokens` / `cache_creation_input_tokens`。流式的 `message_start` 在上游返回用量之前即发出，其 `input_tokens` 为 0，真实用量见非流式或用量明细。
+
 ### `POST /v1/images/generations`
 
 别名：`POST /images/generations`

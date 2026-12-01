@@ -37,7 +37,8 @@ func TestAccountChatTestResultJSONOmitsZero(t *testing.T) {
 	}
 }
 
-func TestTestAccountChatPinsAccountWithoutPoolSideEffects(t *testing.T) {
+// 探测固定账号：请求必须打到所选账号，绝不落到其它账号上；失败时该账号移入冷却。
+func TestTestAccountChatPinsAccountAndCoolsOnFailure(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/accounts.json"
 	svc := New(config.Config{Site: "domestic", AccountsPath: path}, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
@@ -89,13 +90,19 @@ func TestTestAccountChatPinsAccountWithoutPoolSideEffects(t *testing.T) {
 	}
 	for _, acc := range store.Accounts {
 		if acc.ID != bad.ID {
+			// 未被探测的账号不得受影响。
+			if acc.FailedRequests != 0 || acc.CooldownUntil != 0 {
+				t.Fatalf("unprobed account must be untouched: %+v", acc)
+			}
 			continue
 		}
-		if acc.FailedRequests != 0 {
-			t.Fatalf("test must not MarkResult: failedRequests=%d", acc.FailedRequests)
+		// 2026-11-30 起失败的探测会把账号移入冷却（与正常请求失败同口径），
+		// 否则管理员看到测试报错后，号池仍把流量派给这个账号。
+		if acc.FailedRequests != 1 {
+			t.Fatalf("failed probe should be recorded once: failedRequests=%d", acc.FailedRequests)
 		}
-		if acc.CooldownUntil != 0 {
-			t.Fatalf("test must not set cooldown: %d", acc.CooldownUntil)
+		if acc.CooldownUntil <= time.Now().UnixMilli() {
+			t.Fatalf("failed probe should cool the account down: cooldownUntil=%d", acc.CooldownUntil)
 		}
 	}
 }
@@ -247,5 +254,68 @@ func TestTestAccountChatSendsSystemFirst(t *testing.T) {
 	// (see provider.EnsureUpstreamMessages); the probe payload must survive.
 	if !strings.Contains(payload.Messages[1].Content, chatTestPrompt) {
 		t.Fatalf("user message lost the probe payload: %s", bodies[0])
+	}
+}
+
+// 管理台点「测试」失败后，账号必须进入冷却 —— 否则号池会继续把真实流量
+// 派给这个已知有问题的账号。时长与正常请求失败同口径（429 → 2 分钟）。
+func TestTestAccountChatFailureCoolsAccountDown(t *testing.T) {
+	dir := t.TempDir()
+	svc := New(config.Config{Site: "global", AccountsPath: dir + "/accounts.json"}, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { _ = svc.Close() })
+
+	bad, _, err := svc.Pool.Upsert(accounts.CreateAccount(accounts.Account{
+		Label: "bad", Site: "global", BearerToken: "token-bad", Enabled: true,
+		AuthStatus: accounts.AuthStatus{UserID: "u-bad"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &scriptedChatTransport{byAuth: map[string]int{
+		"token-bad": http.StatusTooManyRequests,
+	}}
+	svc.Provider.HTTP = &http.Client{Transport: transport}
+
+	out := svc.TestAccountChat(context.Background(), bad, "auto")
+	if out.OK {
+		t.Fatalf("expected failure, got %+v", out)
+	}
+	if out.CooldownFor == "" {
+		t.Fatalf("失败结果应带 cooldownFor: %+v", out)
+	}
+
+	store, err := svc.Pool.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cooled *accounts.Account
+	for i := range store.Accounts {
+		if store.Accounts[i].ID == bad.ID {
+			cooled = &store.Accounts[i]
+		}
+	}
+	if cooled == nil {
+		t.Fatal("account missing from store")
+	}
+	if cooled.CooldownUntil <= time.Now().UnixMilli() {
+		t.Fatalf("测试失败后账号应在冷却中，cooldownUntil=%d now=%d", cooled.CooldownUntil, time.Now().UnixMilli())
+	}
+	if cooled.FailedRequests != 1 || cooled.LastError == "" {
+		t.Fatalf("失败应被记账: failed=%d lastError=%q", cooled.FailedRequests, cooled.LastError)
+	}
+
+	// 账号恢复后再次测试成功：冷却应被清掉。
+	transport.byAuth["token-bad"] = http.StatusOK
+	if ok := svc.TestAccountChat(context.Background(), *cooled, "auto"); !ok.OK {
+		t.Fatalf("expected ok: %+v", ok)
+	}
+	store, err = svc.Pool.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, account := range store.Accounts {
+		if account.ID == bad.ID && account.CooldownUntil > time.Now().UnixMilli() {
+			t.Fatalf("测试成功后冷却应清除，cooldownUntil=%d", account.CooldownUntil)
+		}
 	}
 }

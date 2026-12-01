@@ -922,7 +922,8 @@ func canReuseMessages(messages []map[string]any, keepSystem bool, strip *StripCo
 		if stripOn && (role == "system" || role == "assistant") {
 			skip := role == "assistant" && strip.SkipAssistant
 			if !skip {
-				if out, _, changed := stripText(content, strip); changed || out != content {
+				// 与重建路径同一口径：system 才套用 SystemContains（身份句任意位置）。
+				if out, _, changed := stripTextFor(content, strip, role == "system"); changed || out != content {
 					return false
 				}
 			}
