@@ -6,6 +6,9 @@ const (
 	KindSelection = "selection"
 	KindQuota     = "quota"
 	KindFinding   = "finding"
+	// KindFreeModel 是一份编目里免费状态发生变化的记录
+	//（零倍率 → 收费，或零倍率模型从编目消失）。见 internal/freeguard。
+	KindFreeModel = "free_model"
 )
 
 // UsageSource 取值：只有 actual 参与上下文环比，estimated 不可比。
@@ -152,6 +155,11 @@ type Record struct {
 	Reason          string   `json:"reason,omitempty"`
 	// SkipReason 非空表示这次扣减**被跳过**，值说明原因（DeductSkip*）。
 	SkipReason string `json:"skipReason,omitempty"`
+
+	// free_model：零倍率模型的免费状态变化（见 internal/freeguard）。
+	// 取值是 freeguard.Status 的字符串：free / paid / gone。
+	FreeFrom string `json:"freeFrom,omitempty"`
+	FreeTo   string `json:"freeTo,omitempty"`
 
 	// finding
 	Finding *Finding `json:"finding,omitempty"`

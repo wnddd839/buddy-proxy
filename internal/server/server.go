@@ -26,6 +26,7 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/billing"
 	"github.com/wnddd839/codebuddy-proxy/internal/checkin"
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
+	"github.com/wnddd839/codebuddy-proxy/internal/freeguard"
 	"github.com/wnddd839/codebuddy-proxy/internal/gateway"
 	"github.com/wnddd839/codebuddy-proxy/internal/httputil"
 	"github.com/wnddd839/codebuddy-proxy/internal/invariant"
@@ -1012,7 +1013,15 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error(), "site": site})
 			return
 		}
-		httputil.WriteJSON(w, http.StatusOK, listed)
+		// 管理台需要「曾免费、已下线」的告警：这些模型已不在编目里，
+		// 无法靠模型列表本身体现，所以单独附在响应顶部。
+		httputil.WriteJSON(w, http.StatusOK, struct {
+			modelspkg.ListResult
+			FreeGone []freeguard.EntryView `json:"freeGone,omitempty"`
+		}{
+			ListResult: listed,
+			FreeGone:   s.Svc.FreeGone(site),
+		})
 		return
 	case path == "/direct-admin/api/codebuddy/probe" && r.Method == http.MethodPost:
 		site := config.NormalizeSite(strutil.First(r.URL.Query().Get("site"), s.Svc.ActivePoolSite()))
