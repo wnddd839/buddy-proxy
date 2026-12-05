@@ -2,11 +2,13 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/accounts"
+	"github.com/wnddd839/codebuddy-proxy/internal/freeguard"
 )
 
 // models 端点必须接受 site 参数，并把它透传到上游（两站模型集不同）。
@@ -50,3 +52,14 @@ func TestModelsEndpointNormalizesUnknownSite(t *testing.T) {
 }
 
 var _ = httptest.NewRecorder
+
+// 免费模型失效不是上游故障，非流式必须返回 409。
+func TestWriteChatErrorMapsFreeRevokedTo409(t *testing.T) {
+	srv := &Server{}
+	rec := httptest.NewRecorder()
+	srv.writeChatError(rec, http.StatusBadGateway,
+		fmt.Errorf("%w: global/m —— 上游已把该模型从零倍率改为收费", freeguard.ErrFreeRevoked))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("免费模型失效应返回 409，实际 %d", rec.Code)
+	}
+}

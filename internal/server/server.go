@@ -1768,6 +1768,13 @@ func resolveIncludeUsage(opts *streamOptions) bool {
 }
 
 func (s *Server) writeChatError(w http.ResponseWriter, status int, err error) {
+	// 免费模型失效是配置问题（上游把零倍率改成收费，或模型下线），
+	// 不是上游故障：502 会让人去查网络/上游，409 才对得上「请求与当前
+	// 模型状态冲突」。流式请求的响应头在 CompleteFromPool 返回前就已发出，
+	// 只能以 SSE error 事件表达（与「没有可用账号」等既有错误一致）。
+	if errors.Is(err, freeguard.ErrFreeRevoked) {
+		status = http.StatusConflict
+	}
 	typ, code := openai.ClassifyUpstream(err)
 	cause := openai.ClassifyCause(err)
 	retryAfter := openai.RetryAfter(err)
