@@ -68,6 +68,22 @@ var blockedIdentityPrefixes = map[string][]string{
 	},
 }
 
+// billingHeaderRule 是 Claude Code 计费头的归一化前缀。
+//
+// Claude Code 新版把一行计费头原样拼进 system 的**最前面**：
+//
+//	x-anthropic-billing-header: cc_version=2.1.332.972; cc_entrypoint=cli;
+//
+// 它是「来自 Anthropic 官方 CLI」的指纹，上游 11128 的竞品 CLI 扫描会命中。
+// 2026-11-30 的失败转储里 6/6 份被拦请求的 system 都以它开头，而旧身份句
+// 一句都不在 —— 即新版 Claude Code 的 system 只靠这一行就被识别。
+//
+// 它带版本号，塞不进精确前缀表：由 cutBillingHeader 单独匹配（见该函数）。
+const billingHeaderRule = "x-anthropic-billing-header:cc_version="
+
+// billingHeaderTail 是计费头里版本号之后、入口名之前的不变部分。
+const billingHeaderTail = ";cc_entrypoint="
+
 // blockedContainsRules 是「任意位置命中」的指纹黑名单（归一化形态）。
 //
 // 与 blockedIdentityPrefixes 的区别：身份句只在消息**开头**才拦，而这类
@@ -235,6 +251,65 @@ func mapNormIndex(s string, maxNormBytes, start, end int) (int, int, bool) {
 	return origStart, origEnd, true
 }
 
+// cutBillingHeader 剥掉开头处的 Claude Code 计费头。
+//
+// 只在归一化串的开头匹配（HasPrefix 语义，不是任意子串），避免误伤正文里
+// 「提到」这段文字的内容。版本号与入口名随发布变化，不写死：
+//
+//	x-anthropic-billing-header: cc_version=<数字和点>; cc_entrypoint=<入口名>;
+//
+// 返回剥掉后的余下内容与是否命中。结尾的 ";" 与分隔空白一并吃掉，
+// 使正文从它真正的第一句开头原样开始。
+func cutBillingHeader(s string) (string, bool) {
+	// 探测长度：固定部分之外，给版本号与入口名各留足余量。实测版本号有
+	// "2.1.332.972" 与 "2.1.332.68a" 两种形态（后者以字母结尾），入口名见 "cli"。
+	// 封顶 64 是为了避免对超长正文做无谓归一化；真实的计费头远短于此。
+	const probe = len(billingHeaderRule) + 64 + len(billingHeaderTail) + 32
+	norm := normalizeOnly(s, probe)
+	if !strings.HasPrefix(norm, billingHeaderRule) {
+		return s, false
+	}
+	i := len(billingHeaderRule)
+	// 版本号：至少一个「字母、数字或点」。
+	start := i
+	for i < len(norm) && isVersionByte(norm[i]) {
+		i++
+	}
+	if i == start {
+		return s, false
+	}
+	if !strings.HasPrefix(norm[i:], billingHeaderTail) {
+		return s, false
+	}
+	i += len(billingHeaderTail)
+	// 入口名：字母 / 连字符 / 下划线（cli / sdk / …），至少一个。
+	start = i
+	for i < len(norm) && isEntrypointByte(norm[i]) {
+		i++
+	}
+	if i == start {
+		return s, false
+	}
+	// norm[i] 之后应是结尾分隔符 ";"；它不属于匹配区间，留给调用方按句末标点吃掉。
+	_, end, ok := mapNormIndex(s, probe, 0, i)
+	if !ok {
+		return s, false
+	}
+	return s[end:], true
+}
+
+// isVersionByte 判断版本号里允许出现的字节。
+//
+// 归一化已转小写，所以字母只看 a-z。带字母的版本是真实存在的：
+// 2026-11-30 的失败转储里 cc_version=2.1.332.68a —— 只认数字会让它整条漏剥。
+func isVersionByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || b == '.'
+}
+
+func isEntrypointByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || b == '-' || b == '_'
+}
+
 // stripBlockedIdentity 循环剥离 system 内容开头命中的身份句。
 //
 // 返回剥离后的内容、删除的字节数、是否发生过剥离。
@@ -322,6 +397,19 @@ const maxContainsStripPasses = 256
 
 // stripText 依次执行「开头身份句」与「任意位置指纹」两类剥离。
 func stripText(text string, cfg *StripConfig) (string, int, bool) {
+	return stripTextFor(text, cfg, false)
+}
+
+// stripTextFor 是 stripText 的带角色版本。
+//
+// isSystem=true 时额外套用 SystemContains：身份句在 system **任意位置**出现都剥。
+// 为什么需要它：身份句规则（Rules）只匹配消息开头。Claude Code 的 system 是
+// 多块拼接，首块是环境信息而非身份句，开头匹配够不着 —— 2026-11-30 实测
+// 原生 /v1/messages 路径上每个请求首试都被 11128 拦掉再折叠重试，剥离零命中。
+//
+// 只对 system 生效，不并入 Contains：后者同样作用于 assistant 历史正文，
+// 把身份句放进去会连模型自己说过的话一起删。
+func stripTextFor(text string, cfg *StripConfig, isSystem bool) (string, int, bool) {
 	if cfg == nil || !cfg.Enabled {
 		return text, 0, false
 	}
@@ -333,14 +421,27 @@ func stripText(text string, cfg *StripConfig) (string, int, bool) {
 	if hit2 {
 		text = rest
 	}
-	return text, removed + removed2, hit || hit2
+	removed3, hit3 := 0, false
+	if isSystem && len(cfg.SystemContains) > 0 {
+		if rest3, n, ok := stripBlockedContains(text, cfg.SystemContains); ok {
+			text = rest3
+			removed3, hit3 = n, true
+		}
+	}
+	return text, removed + removed2 + removed3, hit || hit2 || hit3
 }
 
 // cutBlockedPrefix 若 s 归一化后以某条规则开头，返回「切掉该句后」的余下内容。
 //
 // 切法：按 offsets 找到该句在原串中的结束 byte 偏移，然后跳过紧跟的
-// 一个句末标点（. ! ?）与前后空白，余下部分原样返回。
+// 一个句末标点（. ! ? ;）与前后空白，余下部分原样返回。
+//
+// 计费头（版本号可变，见 cutBillingHeader）先于精确规则尝试；未命中时
+// 本函数的行为与此前完全一致。
 func cutBlockedPrefix(s string, rules []string) (string, bool) {
+	if rest, ok := cutBillingHeader(s); ok {
+		return trimSentenceEnd(s, rest), true
+	}
 	maxRuleLen := 0
 	for _, r := range rules {
 		if len(r) > maxRuleLen {
@@ -390,9 +491,41 @@ func cutBlockedPrefix(s string, rules []string) (string, bool) {
 	return s, false
 }
 
+// trimSentenceEnd 吃掉 rest 起点处（相对原串 s）紧跟的句末标点与空白。
+//
+// 与 cutBlockedPrefix 的精确规则分支同一套收尾口径：先跳句内空白，再吃
+// 句末标点，最后跳过后续空白（含换行），其后内容原样保留。
+//
+// 这里连着吃（而不是只吃一个）：计费头的结尾是 "cli;." —— 分号之后还跟一个
+// 句点，只吃一个会在正文前留下 "."。
+func trimSentenceEnd(s, rest string) string {
+	end := len(s) - len(rest)
+	for end < len(s) {
+		r, sz := decodeRune(s[end:])
+		if !normalizedSpace(r) {
+			break
+		}
+		end += sz
+	}
+	for end < len(s) && isSentenceTerminator(s[end]) {
+		end++
+	}
+	for end < len(s) {
+		r, sz := decodeRune(s[end:])
+		if !isTrimmableSpace(r) {
+			break
+		}
+		end += sz
+	}
+	return s[end:]
+}
+
 // isSentenceTerminator 判断是否为剥离时要一并吃掉的句末标点。
+//
+// ; 是 Claude Code 计费头的结尾分隔符（见 billingHeaderRule）：不吃掉它，
+// 剥离后正文会以 ";" 开头。它是句末分隔符，与 . ! ? 同类。
 func isSentenceTerminator(b byte) bool {
-	return b == '.' || b == '!' || b == '?'
+	return b == '.' || b == '!' || b == '?' || b == ';'
 }
 
 // isTrimmableSpace 判断剥离后要跳过的空白。
@@ -435,6 +568,14 @@ func ContainsForSite(site string) []string {
 	return blockedContainsRules[config.NormalizeSite(site)]
 }
 
+// SystemContainsForSite 返回「只在 system 任意位置剥」的身份句（归一化形态）。
+//
+// 与 RulesForSite 用同一份表：同一句身份句，开头命中走前缀剥离（连句末
+// 标点一起切），非开头位置才落到这里。未知站点回落 global。
+func SystemContainsForSite(site string) []string {
+	return RulesForSite(site)
+}
+
 // StripConfig 描述一次请求的剥离配置。
 type StripConfig struct {
 	Enabled bool
@@ -442,6 +583,9 @@ type StripConfig struct {
 	Rules []string
 	// Contains 是「任意位置」命中的指纹段落（归一化形态）。
 	Contains []string
+	// SystemContains 是「仅 system、任意位置」命中的身份句（归一化形态）。
+	// 见 stripTextFor 的说明；为空时行为与此前完全一致。
+	SystemContains []string
 	// SkipAssistant 为 true 时不剥 assistant 正文（只剥 system）。
 	//
 	// 用「跳过」而不是「启用」做字段，是为了让零值保持既有行为：
@@ -507,12 +651,13 @@ func (r *StripReport) Scope() string {
 // 其他类型（nil / 数字 / 未知结构）一律不碰 —— 保守处理，
 // 宁可漏剥也不破坏客户端结构。
 func stripContent(content any, cfg *StripConfig, report *StripReport, isSystem bool) (any, bool) {
-	if cfg == nil || !cfg.Enabled || (len(cfg.Rules) == 0 && len(cfg.Contains) == 0) {
+	if cfg == nil || !cfg.Enabled ||
+		(len(cfg.Rules) == 0 && len(cfg.Contains) == 0 && (!isSystem || len(cfg.SystemContains) == 0)) {
 		return content, false
 	}
 	switch v := content.(type) {
 	case string:
-		out, removed, hit := stripText(v, cfg)
+		out, removed, hit := stripTextFor(v, cfg, isSystem)
 		if !hit {
 			return content, false
 		}
@@ -532,7 +677,7 @@ func stripContent(content any, cfg *StripConfig, report *StripReport, isSystem b
 			if !ok {
 				continue
 			}
-			out, removed, hit := stripText(text, cfg)
+			out, removed, hit := stripTextFor(text, cfg, isSystem)
 			if !hit {
 				continue
 			}

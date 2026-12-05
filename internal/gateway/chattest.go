@@ -2,11 +2,13 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/accounts"
+	"github.com/wnddd839/codebuddy-proxy/internal/billing"
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
 	"github.com/wnddd839/codebuddy-proxy/internal/models"
 	"github.com/wnddd839/codebuddy-proxy/internal/strutil"
@@ -24,15 +26,20 @@ const (
 	chatTestAccountGap     = 350 * time.Millisecond
 )
 
-// AccountChatTestResult is one pinned-account chat probe (read-only; no pool writes).
+// AccountChatTestResult is one pinned-account chat probe.
+//
+// 历史上探测是只读的（no pool writes）。现在失败的探测会把账号移入冷却，
+// 时长与正常请求失败同一口径（resolveFailureCooldown）—— 否则管理员点「测试」
+// 看到报错后，号池仍会把真实流量继续派给这个已知有问题的账号。
 type AccountChatTestResult struct {
-	OK        bool   `json:"ok,omitzero"`
-	AccountID string `json:"accountId"`
-	Label     string `json:"label,omitempty"`
-	Site      string `json:"site"`
-	Model     string `json:"model"`
-	LatencyMs int64  `json:"latencyMs,omitzero"`
-	Message   string `json:"message"`
+	OK          bool   `json:"ok,omitzero"`
+	AccountID   string `json:"accountId"`
+	Label       string `json:"label,omitempty"`
+	Site        string `json:"site"`
+	Model       string `json:"model"`
+	LatencyMs   int64  `json:"latencyMs,omitzero"`
+	Message     string `json:"message"`
+	CooldownFor string `json:"cooldownFor,omitempty"`
 }
 
 type AccountChatTestSummary struct {
@@ -73,8 +80,44 @@ func (s *Service) ResolveChatTestModel(ctx context.Context, site, model string) 
 	return id, nil
 }
 
-// TestAccountChat sends a minimal chat against a pinned account without pool side effects.
+// TestAccountChat sends a minimal chat against a pinned account.
+//
+// 失败时按 resolveFailureCooldown 把账号移入冷却，时长与正常请求失败同口径；
+// 成功时清掉该账号的冷却。探测此前是只读的，结果是管理员点「测试」看到报错后，
+// 号池仍把真实流量派给这个已知有问题的账号。
 func (s *Service) TestAccountChat(ctx context.Context, account accounts.Account, model string) AccountChatTestResult {
+	out := s.probeAccountChat(ctx, account, model)
+	if s.Pool == nil {
+		return out
+	}
+	// 探测走固定账号（不经选号），而 MarkResult 只认 Source=pool：补一个只含
+	// 账号与模型的最小 selection，复用它已有的冷却 / 模型级冷却写入。
+	sel := accounts.Selection{Source: "pool", Account: account, Model: out.Model}
+	if out.OK {
+		if err := s.Pool.MarkResult(sel, true, "", 0, 0); err != nil {
+			s.Log.Warn("chat test success apply failed", "accountId", account.ID, "error", err.Error())
+		}
+		return out
+	}
+	if account.ID == "" || strings.HasPrefix(out.Message, "account has no credentials") {
+		return out
+	}
+	cooldown := s.resolveFailureCooldown(ctx, account, errors.New(out.Message))
+	if cooldown <= 0 {
+		return out
+	}
+	sel.ModelRateLimited = billing.IsModelRateLimitError(errors.New(out.Message))
+	if err := s.Pool.MarkResult(sel, false, out.Message, cooldown, 0); err != nil {
+		s.Log.Warn("chat test cooldown apply failed", "accountId", account.ID, "error", err.Error())
+		return out
+	}
+	s.recordRateLimit(account, errors.New(out.Message))
+	out.CooldownFor = cooldown.String()
+	return out
+}
+
+// probeAccountChat 发探测请求并返回结果，不写号池。
+func (s *Service) probeAccountChat(ctx context.Context, account accounts.Account, model string) AccountChatTestResult {
 	site := config.NormalizeSite(strutil.First(account.Site, s.Config().Site))
 	model = strings.TrimSpace(model)
 	if model == "" {

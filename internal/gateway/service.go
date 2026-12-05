@@ -690,6 +690,8 @@ func applyStripConfig(chatOpts *provider.ChatOptions, mode, site string, stripEn
 		Enabled:  true,
 		Rules:    provider.RulesForSite(site),
 		Contains: provider.ContainsForSite(site),
+		// 身份句在 system 任意位置出现都剥（只作用于 system）。
+		SystemContains: provider.SystemContainsForSite(site),
 		// 关掉 assistant 剥离时只跳过 assistant，system 仍照剥。
 		SkipAssistant: !stripAssistant,
 	}

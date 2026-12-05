@@ -103,6 +103,10 @@ func New(cfg config.Config, svc *gateway.Service) *Server {
 	mux.HandleFunc("POST /chat/completions", s.handleChatAuth)
 	mux.HandleFunc("POST /v1/responses", s.handleResponsesAuth)
 	mux.HandleFunc("POST /responses", s.handleResponsesAuth)
+	// Anthropic Messages API（Claude Code 等）：见 messages.go。
+	mux.HandleFunc("POST /v1/messages", s.handleMessagesAuth)
+	mux.HandleFunc("POST /messages", s.handleMessagesAuth)
+	mux.HandleFunc("POST /v1/messages/count_tokens", s.handleMessagesCountTokens)
 	mux.HandleFunc("POST /v1/images/generations", s.handleImagesAuth)
 	mux.HandleFunc("POST /images/generations", s.handleImagesAuth)
 	mux.HandleFunc("POST /v1/images/edits", s.handleImageEditsAuth)
@@ -168,7 +172,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 func (s *Server) handleOptions(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Site")
+	// anthropic-version / anthropic-beta 是 Claude Code 等 Messages 客户端的必发头。
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, X-Site, anthropic-version, anthropic-beta, x-app")
 	w.Header().Set("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -2153,10 +2158,11 @@ func (s *Server) handleSystemDryRun(w http.ResponseWriter, r *http.Request) {
 	if (mode == config.SystemPromptModeAuto || mode == config.SystemPromptModeStrip) &&
 		keepSystem && stripEnabled {
 		strip = &provider.StripConfig{
-			Enabled:       true,
-			Rules:         provider.RulesForSite(site),
-			Contains:      provider.ContainsForSite(site),
-			SkipAssistant: cfg.SystemStripAssistantDisabled,
+			Enabled:        true,
+			Rules:          provider.RulesForSite(site),
+			Contains:       provider.ContainsForSite(site),
+			SystemContains: provider.SystemContainsForSite(site),
+			SkipAssistant:  cfg.SystemStripAssistantDisabled,
 		}
 	}
 

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -312,5 +313,130 @@ func TestStripModeEmptyRulesDisables(t *testing.T) {
 	}
 	if !strings.Contains(out[0]["content"].(string), "Claude Code") {
 		t.Fatal("内容不得改动")
+	}
+}
+
+// 身份句不在 system 开头（Claude Code 的 system 首块是环境信息）时也必须剥掉。
+//
+// 2026-11-30 线上实测：原生 /v1/messages 路径上每个请求首试都被 11128 拦掉再
+// 折叠重试，剥离零命中 —— 开头规则够不着拼接在后面的身份句。
+func TestStripIdentityAnywhereInSystem(t *testing.T) {
+	const identity = "You are Claude Code, Anthropic's official CLI for Claude."
+	cfg := &StripConfig{
+		Enabled:        true,
+		Rules:          RulesForSite("global"),
+		SystemContains: SystemContainsForSite("global"),
+	}
+	in := []map[string]any{
+		// 首块不是身份句：开头规则不命中。
+		{"role": "system", "content": "You are an interactive CLI tool.\n\n" + identity + "\n\nHere is useful information about the environment."},
+		{"role": "user", "content": "hi"},
+	}
+	report := &StripReport{}
+	out := EnsureUpstreamMessagesWith(in, true, cfg, report)
+
+	if !report.Stripped || report.SystemBytes == 0 {
+		t.Fatalf("system 里的身份句应被剥掉: %+v", report)
+	}
+	got, _ := out[0]["content"].(string)
+	if strings.Contains(got, "Claude Code") {
+		t.Fatalf("身份句仍在出站 system 里: %q", got)
+	}
+	for _, keep := range []string{"You are an interactive CLI tool.", "information about the environment"} {
+		if !strings.Contains(got, keep) {
+			t.Fatalf("前后文被误删，缺 %q: %q", keep, got)
+		}
+	}
+}
+
+// 同一句身份句出现在 assistant 历史里时不得删除：那是模型自己说过的话，
+// 只有 system 位才是上游 11128 的身份扫描面需要预处理的部分。
+func TestStripIdentityAnywhereLeavesAssistantAlone(t *testing.T) {
+	const identity = "You are Claude Code, Anthropic's official CLI for Claude."
+	cfg := &StripConfig{
+		Enabled:        true,
+		Rules:          RulesForSite("global"),
+		SystemContains: SystemContainsForSite("global"),
+	}
+	in := []map[string]any{
+		{"role": "user", "content": "quote the identity"},
+		// 非开头的 assistant 正文：开头规则不命中，验证 SystemContains 不外溢。
+		{"role": "assistant", "content": "Sure, it says: " + identity},
+	}
+	report := &StripReport{}
+	out := EnsureUpstreamMessagesWith(in, true, cfg, report)
+
+	if report.Stripped {
+		t.Fatalf("assistant 正文不应被 SystemContains 改动: %+v", report)
+	}
+	if got, _ := out[1]["content"].(string); got != "Sure, it says: "+identity {
+		t.Fatalf("assistant 被改了: %q", got)
+	}
+}
+
+// 没挂 SystemContains 的调用方（旧配置）行为必须不变。
+func TestStripWithoutSystemContainsIsUnchanged(t *testing.T) {
+	const identity = "You are Claude Code, Anthropic's official CLI for Claude."
+	cfg := &StripConfig{Enabled: true, Rules: RulesForSite("global")}
+	in := []map[string]any{
+		{"role": "system", "content": "intro " + identity},
+		{"role": "user", "content": "hi"},
+	}
+	report := &StripReport{}
+	out := EnsureUpstreamMessagesWith(in, true, cfg, report)
+	if report.Stripped {
+		t.Fatalf("旧配置不应新增剥离行为: %+v", report)
+	}
+	if got, _ := out[0]["content"].(string); got != "intro "+identity {
+		t.Fatalf("旧配置输出变了: %q", got)
+	}
+}
+
+// 快路径不得绕过 SystemContains：canReuseMessages 与重建路径的判定必须同口径，
+// 否则命中新规则的 system 会被原样复用（strip 未执行）。
+func TestStripIdentityAnywhereFastPathAgreesWithRebuild(t *testing.T) {
+	const identity = "You are Claude Code, Anthropic's official CLI for Claude."
+	cfg := &StripConfig{
+		Enabled:        true,
+		Rules:          RulesForSite("global"),
+		SystemContains: SystemContainsForSite("global"),
+	}
+	// 身份句在 system 非开头：旧规则下快路径会直接复用原 map。
+	in := []map[string]any{
+		{"role": "system", "content": "intro " + identity},
+		{"role": "user", "content": "hi"},
+	}
+	if canReuseMessages(in, true, cfg, true) {
+		t.Fatal("命中 SystemContains 的 system 不得走快路径")
+	}
+	report := &StripReport{}
+	out := EnsureUpstreamMessagesWithReplay(in, true, cfg, report, true)
+	if !report.Stripped {
+		t.Fatalf("快路径判定回退后应实际剥离: %+v", report)
+	}
+	if got, _ := out[0]["content"].(string); strings.Contains(got, "Claude Code") {
+		t.Fatalf("身份句仍在: %q", got)
+	}
+
+	// 数组形态（Claude Code 原生）：身份句在其中一个 text part 的非开头位置。
+	parts := []any{
+		map[string]any{"type": "text", "text": "intro " + identity},
+		map[string]any{"type": "text", "text": "trailer"},
+	}
+	arrIn := []map[string]any{
+		{"role": "system", "content": parts},
+		{"role": "user", "content": "hi"},
+	}
+	arrReport := &StripReport{}
+	arrOut := EnsureUpstreamMessagesWithReplay(arrIn, true, cfg, arrReport, true)
+	if !arrReport.Stripped || arrReport.SystemBytes == 0 {
+		t.Fatalf("数组形态 system 的身份句也应剥掉: %+v", arrReport)
+	}
+	raw, _ := json.Marshal(arrOut[0]["content"])
+	if strings.Contains(string(raw), "Claude Code") {
+		t.Fatalf("数组形态身份句仍在: %s", raw)
+	}
+	if !strings.Contains(string(raw), "intro") || !strings.Contains(string(raw), "trailer") {
+		t.Fatalf("数组形态前后文被误删: %s", raw)
 	}
 }
