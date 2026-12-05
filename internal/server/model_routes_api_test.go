@@ -4,8 +4,40 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
+
+	"github.com/wnddd839/codebuddy-proxy/internal/modelroute"
 )
+
+func TestModelRoutesSaveSameSiteFallbacksInOrder(t *testing.T) {
+	srv := testServer(t, false, "", "")
+	const first = `{"fromSite":"domestic","match":"x","site":"domestic","target":"a"}`
+	const second = `{"fromSite":"domestic","match":"x","site":"domestic","target":"b"}`
+	const duplicate = `{"fromSite":"CN","match":" X ","site":"China","target":" B "}`
+	const path = "/direct-admin/api/model-routes"
+	save := func(rules string) *httptest.ResponseRecorder {
+		return doAdminRequest(t, srv, http.MethodPost, path, `{"rules":[`+rules+`]}`)
+	}
+	if rec := save(first + "," + second); rec.Code != http.StatusOK {
+		t.Fatalf("save same-site chain: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := save(first + "," + second + "," + duplicate); rec.Code != http.StatusBadRequest {
+		t.Fatalf("want duplicate rejected: %d %s", rec.Code, rec.Body.String())
+	}
+	var chain modelroute.Store
+	rec := doAdminGet(t, srv, path)
+	if err := json.Unmarshal(rec.Body.Bytes(), &chain); err != nil {
+		t.Fatal(err)
+	}
+	var targets []string
+	for _, rule := range chain.Rules {
+		targets = append(targets, rule.Target)
+	}
+	if !slices.Equal(targets, []string{"a", "b"}) {
+		t.Fatalf("want [a b], got %v", targets)
+	}
+}
 
 // rules / titleRoute 必须「给了才改」：漏传一个字段不能把另一块清空。
 // 旧实现是整体写入，只发 titleRoute 会把 rules 写成 nil（静默清空）。

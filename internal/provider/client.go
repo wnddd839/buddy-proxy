@@ -1287,6 +1287,10 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 	headers, trace := c.BuildProtocolDirectHeaders(opts)
 	req.Header = headers
 
+	if opts.IOReport != nil {
+		effort, _ := body["reasoning_effort"].(string)
+		opts.IOReport.UpstreamReasoningEfforts = append(opts.IOReport.UpstreamReasoningEfforts, effort)
+	}
 	resp, err := c.For(opts.Proxy).Do(req)
 	if err != nil {
 		return Result{}, fmt.Errorf("CodeBuddy chat completion transport error: %w [region=%s site=%s endpoint=%s domain=%s model=%s]", err, region, config.NormalizeSite(opts.Site), endpoint, domain, model)

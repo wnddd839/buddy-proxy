@@ -56,7 +56,7 @@ func TestResolveFirstWins(t *testing.T) {
 func TestValidateRejects(t *testing.T) {
 	cases := [][]Rule{
 		{{FromSite: "domestic", Match: "", Site: "global", Target: "x"}},
-		{{FromSite: "domestic", Match: "dup", Site: "global", Target: "a"}, {FromSite: "domestic", Match: "DUP", Site: "global", Target: "b"}},
+		{{FromSite: "domestic", Match: "dup", Site: "global", Target: "a"}, {FromSite: "domestic", Match: "DUP", Site: "global", Target: "a"}},
 		{{FromSite: "domestic", Match: "x", Site: "global", Target: ""}},
 		{{Match: "x", Site: "global", Target: "y"}},                     // 缺 fromSite
 		{{FromSite: "domestic", Match: "x", Target: "y"}},               // 缺目标站点

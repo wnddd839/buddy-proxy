@@ -151,10 +151,9 @@ func ValidateTitleRoute(route *TitleRoute) error {
 }
 
 // Validate 校验规则集：源站点/目标站点必须合法、match 非空、target 非空，
-// 同 fromSite+match+site 只能有一条（避免同一跳重复）。
+// 同 fromSite+match+site+target 只能有一条（避免同一跳重复）。
 func Validate(rules []Rule) error {
-	// 同 fromSite+match 允许多条（备用链，各跳站点不同），但同跳站点只能一条。
-	pairSeen := make(map[string]struct{}, len(rules))
+	hopSeen := make(map[[4]string]struct{}, len(rules))
 	for i, rule := range rules {
 		match := strings.ToLower(strings.TrimSpace(rule.Match))
 		if match == "" {
@@ -174,14 +173,15 @@ func Validate(rules []Rule) error {
 		if !isKnownSite(site) {
 			return fmt.Errorf("modelroute: 模型 %q 的 site %q 无效（只能是 domestic 或 global）", rule.Match, rule.Site)
 		}
-		pair := canonicalSite(from) + "|" + match + "|" + canonicalSite(site)
-		if _, dup := pairSeen[pair]; dup {
-			return fmt.Errorf("modelroute: %q → %q 这条路由重复配置了", rule.Match, rule.Site)
-		}
-		pairSeen[pair] = struct{}{}
-		if strings.TrimSpace(rule.Target) == "" {
+		target := strings.ToLower(strings.TrimSpace(rule.Target))
+		if target == "" {
 			return fmt.Errorf("modelroute: 模型 %q 缺少 target", rule.Match)
 		}
+		hop := [4]string{canonicalSite(from), match, canonicalSite(site), target}
+		if _, dup := hopSeen[hop]; dup {
+			return fmt.Errorf("modelroute: %q → %q 这条路由重复配置了", rule.Match, canonicalSite(site)+"/"+target)
+		}
+		hopSeen[hop] = struct{}{}
 		if _, ok := normalizeMode(rule.Mode); !ok {
 			return fmt.Errorf("modelroute: 模型 %q 的 mode %q 无效（只能是 always 或 onExhausted）", rule.Match, rule.Mode)
 		}

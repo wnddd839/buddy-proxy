@@ -97,6 +97,11 @@ func TestCheckinLogEndpointReturnsEntries(t *testing.T) {
 
 func TestAccountSummaryIncludesCheckinFields(t *testing.T) {
 	srv, logStore, _ := checkinTestServer(t, []accounts.Account{checkinAccount("a1")})
+	srv.Svc.Provider.HTTP = &http.Client{Transport: stubProbeTransport{status: http.StatusUnauthorized, body: "Authorization Required"}}
+	if rec := doAdminRequest(t, srv, http.MethodPost, "/direct-admin/api/checkin-config",
+		`{"rules":[{"accountId":"a1","enabled":true,"start":"09:00"}]}`); rec.Code != http.StatusOK {
+		t.Fatalf("save checkin rule: %d %s", rec.Code, rec.Body.String())
+	}
 	day := time.Now().In(checkinTimezone()).Format("2006-01-02")
 	if err := logStore.Append(checkin.Entry{
 		AccountID: "a1", Day: day, At: time.Now().UnixMilli(), OK: true, Credits: 100,
@@ -104,25 +109,35 @@ func TestAccountSummaryIncludesCheckinFields(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rec := doAdminGet(t, srv, "/direct-admin/api/codebuddy/accounts")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("want 200, got %d body=%s", rec.Code, rec.Body.String())
-	}
-	var body struct {
-		Accounts []accounts.Summary `json:"accounts"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if len(body.Accounts) != 1 {
-		t.Fatalf("want 1 account, got %d", len(body.Accounts))
-	}
-	got := body.Accounts[0]
-	if got.CheckinToday != "done" {
-		t.Fatalf("checkinToday want done, got %q", got.CheckinToday)
-	}
-	if got.CheckinCount48h != 1 {
-		t.Fatalf("checkinCount48h want 1, got %d", got.CheckinCount48h)
+	for _, path := range []string{"/direct-admin/api/codebuddy/accounts", "/direct-admin/api/status", "/direct-admin/api/status?fresh=1"} {
+		t.Run(path, func(t *testing.T) {
+			rec := doAdminGet(t, srv, path)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("want 200, got %d body=%s", rec.Code, rec.Body.String())
+			}
+			raw := rec.Body.Bytes()
+			if path != "/direct-admin/api/codebuddy/accounts" {
+				var status struct {
+					Accounts json.RawMessage `json:"accounts"`
+				}
+				if err := json.Unmarshal(raw, &status); err != nil {
+					t.Fatal(err)
+				}
+				raw = status.Accounts
+			}
+			var body accounts.StoreSummary
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Fatal(err)
+			}
+			if len(body.Accounts) != 1 {
+				t.Fatalf("want 1 account, got %d", len(body.Accounts))
+			}
+			got := body.Accounts[0]
+			if got.CheckinToday != "done" || got.CheckinCount48h != 1 || got.CheckinNextAt <= 0 {
+				t.Fatalf("want done, one entry and next run, got today=%q count=%d next=%d",
+					got.CheckinToday, got.CheckinCount48h, got.CheckinNextAt)
+			}
+		})
 	}
 }
 
