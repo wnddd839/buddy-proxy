@@ -590,3 +590,18 @@ describe('免费模型展示名', () => {
     expect(models).toContain('data-copy={m.id}');
   });
 });
+
+describe('免费模型守卫展示（free model guard）', () => {
+  it('卡片读 freeStatus 并显示「已撤销」，下线告警显示「已下线」', () => {
+    expect(models).toContain('freeStatus');
+    expect(models).toContain('已撤销');
+    expect(models).toContain('免费模型已下线');
+    expect(domain).toContain('freeStatus');
+    expect(apiTypes).toContain('freeStatus');
+  });
+
+  it('App 把后端 freeGone 透传给模型页', () => {
+    expect(app).toContain('freeGone');
+    expect(app).toContain('freeAlerts={freeGone}');
+  });
+});

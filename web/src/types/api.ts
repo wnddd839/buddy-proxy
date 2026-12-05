@@ -283,6 +283,8 @@ export interface ModelItem {
   creditMultiplier?: number | null;
   description?: string;
   sites?: Site[];
+  /** 管理台免费状态标注：free=当前免费，revoked=曾免费但已被改为收费。 */
+  freeStatus?: 'free' | 'revoked' | 'gone';
 }
 
 export interface ModelRouteRule {

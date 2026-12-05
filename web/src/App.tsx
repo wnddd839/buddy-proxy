@@ -112,6 +112,9 @@ function ConsoleApp() {
   const [modelsList, setModelsList] = useState<ModelItem[]>([]);
   const [modelsRaw, setModelsRaw] = useState('[]');
   const [modelsError, setModelsError] = useState('');
+  // 免费模型失效告警：曾零倍率、现已从上游编目消失的模型。它们不在
+  // 编目里，后端用 freeGone 单独列出，否则界面完全看不到。
+  const [freeGone, setFreeGone] = useState<Array<{ site: Site; modelId: string }>>([]);
 
   const [routesPayload, setRoutesPayload] = useState<ModelRoutesPayload | null>(null);
   const [routesError, setRoutesError] = useState('');
@@ -329,6 +332,18 @@ function ConsoleApp() {
         ].filter(Boolean);
         if (failures.length) throw new Error(failures.join('；'));
         if (seq !== modelsSeqRef.current) return;
+        const goneAlerts: Array<{ site: Site; modelId: string }> = [];
+        for (const [site, payload] of [
+          ['domestic', dom],
+          ['global', glob],
+        ] as Array<[Site, unknown]>) {
+          const gone = (payload as { freeGone?: Array<{ modelId?: string }> }).freeGone;
+          if (!Array.isArray(gone)) continue;
+          for (const g of gone) {
+            if (g?.modelId) goneAlerts.push({ site, modelId: g.modelId });
+          }
+        }
+        setFreeGone(goneAlerts);
         const merged = mergeModelLists(dom, glob);
         setModelsRaw(JSON.stringify({ domestic: dom, global: glob }, null, 2));
         setModelsList(merged);
@@ -339,6 +354,13 @@ function ConsoleApp() {
         if (seq !== modelsSeqRef.current) return;
         setModelsRaw(JSON.stringify(data, null, 2));
         setModelsList(extractModelList(data));
+        const tgt: Site = target === 'global' ? 'global' : 'domestic';
+        const gone = (data as { freeGone?: Array<{ modelId?: string }> }).freeGone;
+        setFreeGone(
+          Array.isArray(gone)
+            ? gone.flatMap((g) => (g?.modelId ? [{ site: tgt, modelId: g.modelId }] : []))
+            : [],
+        );
       }
       // 范围标签跟着「真的拉到了哪一份」走。先切标签会让界面在失败时
       // 显示「国际站」却挂着国内站的列表。
@@ -585,6 +607,7 @@ function ConsoleApp() {
             accounts={allAccounts}
             quotaFloorSaved={quotaFloorSaved || 0}
             models={modelsList}
+            freeAlerts={freeGone}
             modelsRaw={modelsRaw}
             modelsError={modelsError}
             modelsScope={modelsScope}
