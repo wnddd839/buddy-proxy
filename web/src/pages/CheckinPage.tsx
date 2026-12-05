@@ -135,13 +135,14 @@ export function CheckinPage({
     return accounts.filter((a) => normalizeSite(a.site) === siteFilter);
   }, [accounts, siteFilter]);
 
-  // 统计数字
+  // 今日结果用已保存的规则统计，不随尚未保存的草稿变动。
   const summary = useMemo(() => {
+    const scheduled = new Set((config?.rules || []).filter((r) => r.enabled).map((r) => r.accountId));
     let done = 0;
     let none = 0;
     let failed = 0;
     for (const a of visibleAccounts) {
-      if (!a.enabled) continue;
+      if (!a.enabled || !scheduled.has(a.id)) continue;
       const st = a.checkinToday || 'none';
       if (st === 'done' || st === 'already') done++;
       else if (st === 'failed') failed++;
@@ -153,7 +154,7 @@ export function CheckinPage({
       return siteById[r.accountId] === siteFilter;
     }).length;
     return { done, none, failed, enabledRules };
-  }, [visibleAccounts, draft, siteFilter, siteById]);
+  }, [visibleAccounts, config, draft, siteFilter, siteById]);
 
   // 24h 时间轴分布点（优先用服务端 checkinNextAt，其次用草稿固定/窗口中心时刻）
   const timelinePoints = useMemo(() => {
@@ -170,6 +171,7 @@ export function CheckinPage({
     }> = [];
 
     for (const a of visibleAccounts) {
+      if (!a.enabled) continue;
       const r = ruleById.get(a.id);
       const st = a.checkinToday || 'none';
       const status: 'done' | 'failed' | 'pending' =

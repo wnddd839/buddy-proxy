@@ -10,8 +10,7 @@ import (
 // 客户端显式关掉思考时，reasoningTier 必须为空 —— 否则 I12 会把
 // 「客户端自己关的」误判成「上游退化」。
 //
-// 评审 Important 5：chat_journal 原来只算 effortTier(effectiveEffort(...))，
-// 不看 opts.Thinking。客户端同时发 reasoning_effort:"high" 与
+// 客户端同时发 reasoning_effort:"high" 与
 // thinking:{"type":"disabled"} 时会被记成 tier=high 并纳入 I12，
 // 而模型正确地不思考。
 func TestReasoningTierEmptyWhenThinkingDisabled(t *testing.T) {

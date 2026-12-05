@@ -460,7 +460,7 @@ export function UsagePage({ active }: UsagePageProps) {
         </div>
 
         <div className="overflow-x-auto max-h-[420px]">
-          <table className="w-full text-left border-collapse text-xs min-w-[1240px]" aria-label="请求明细">
+          <table className="w-full text-left border-collapse text-xs min-w-[1360px]" aria-label="请求明细">
             <thead className="sticky top-0 z-10 bg-[var(--surface-2)]">
               <tr className="border-b border-[var(--border)] text-[11px] uppercase tracking-wider text-[var(--fg-3)]">
                 <th className="py-2.5 px-3 font-medium">时间</th>
@@ -476,6 +476,12 @@ export function UsagePage({ active }: UsagePageProps) {
                   title="上游 SSE 帧里回显的 model 字段。与「模型」列不一致即说明上游换了模型；auto 一族由上游解析，属正常"
                 >
                   上游模型
+                </th>
+                <th
+                  className="py-2.5 px-3 font-medium"
+                  title="实际发给上游的 reasoning_effort，按尝试排序；不代表上游采纳的档位"
+                >
+                  上游思考档位
                 </th>
                 <th
                   className="py-2.5 px-3 font-medium"
@@ -497,7 +503,7 @@ export function UsagePage({ active }: UsagePageProps) {
             <tbody id="usageRows" className="divide-y divide-[var(--border)]">
               {!rows.length ? (
                 <tr>
-                  <td colSpan={14} className="py-10 text-center text-[var(--fg-3)]">
+                  <td colSpan={15} className="py-10 text-center text-[var(--fg-3)]">
                     {loadError
                       ? `加载失败：${loadError}`
                       : !view
@@ -510,6 +516,7 @@ export function UsagePage({ active }: UsagePageProps) {
                   const totalTok = usageRowTotalTokens(row);
                   const hit = formatHitRate(usageRowHitRate(row));
                   const account = row.accountLabel || shortId(row.accountId);
+                  const efforts = row.upstreamReasoningEfforts?.map((effort) => effort || '未传档位');
                   return (
                     <tr
                       key={`${row.proxyRequestId || 'r'}-${row.at}-${idx}`}
@@ -566,6 +573,12 @@ export function UsagePage({ active }: UsagePageProps) {
                       </td>
                       <td className="py-2.5 px-3 ds-mono text-[var(--fg-2)]">{hit}</td>
                       <td className="py-2.5 px-3">{renderUpstreamModelCell(row)}</td>
+                      <td
+                        className="py-2.5 px-3 ds-mono text-[var(--fg-2)]"
+                        title={`客户端：${row.reasoningEffort || '未传档位'}；思考 Token：${row.reasoningTokens ?? '—'}`}
+                      >
+                        {efforts?.length ? efforts.join(' → ') : '—'}
+                      </td>
                       <td className="py-2.5 px-3">{renderTokRatioCell(row)}</td>
                       <td className="py-2.5 px-3 ds-mono text-[var(--fg-2)]">
                         {row.credit != null ? String(row.credit) : '—'}

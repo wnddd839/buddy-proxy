@@ -86,8 +86,7 @@ func TestChainMatchingRules(t *testing.T) {
 	}
 }
 
-// Validate：同源站+同 match 允许多条（备用链，各跳站点不同），
-// 同源站+同 match+同目标站点 拒绝；fromSite / site 必填且必须合法。
+// Validate：只有源站点、源模型、目标站点、目标模型全相同时才判重。
 func TestValidateChain(t *testing.T) {
 	// 同源站+同 match，不同目标站点：合法（备用链）
 	if err := Validate([]Rule{
@@ -103,17 +102,17 @@ func TestValidateChain(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("双向配置应合法: %v", err)
 	}
-	// 同源站+同 match+同目标站点：拒绝
+	// 完全相同的路由：拒绝
 	if err := Validate([]Rule{
 		{FromSite: "domestic", Match: "x", Site: "global", Target: "a"},
-		{FromSite: "domestic", Match: "x", Site: "global", Target: "b"},
+		{FromSite: "domestic", Match: "x", Site: "global", Target: "a"},
 	}); err == nil {
-		t.Fatal("同源站+同 match+同目标站点应拒绝")
+		t.Fatal("完全相同的路由应拒绝")
 	}
 	// 大小写变体同样算重复
 	if err := Validate([]Rule{
 		{FromSite: "domestic", Match: "x", Site: "global", Target: "a"},
-		{FromSite: "DOMESTIC", Match: "X", Site: "Global", Target: "b"},
+		{FromSite: "DOMESTIC", Match: "X", Site: "Global", Target: " A "},
 	}); err == nil {
 		t.Fatal("大小写变体也应拒绝")
 	}

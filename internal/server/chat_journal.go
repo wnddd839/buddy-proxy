@@ -27,21 +27,10 @@ func (s *Server) recordChatJournal(
 	if s == nil || s.Svc == nil {
 		return
 	}
-	// reasoningRequested 是「客户端到底有没有要求思考」的唯一权威判定：
-	// provider.ReasoningRequested 会看 thinking:{type:disabled}，
-	// 而 effortTier 只看档位字符串。
-	//
-	// 为什么必须先用它过滤 tier：客户端同时发 reasoning_effort:"high" 与
-	// thinking:{"type":"disabled"} 时，只看档位会记成 tier=high 并纳入 I12 ——
-	// 但模型正确地不思考（客户端自己关的），会被误判成「退化」。
-	// （评审 Important 5）
+	// 显式传 thinking:{type:disabled} 时，别把不思考误判成退化。
 	reasoningRequested := provider.ReasoningRequested(provider.ChatOptions{
 		ReasoningEffort: opts.ReasoningEffort, Reasoning: opts.Reasoning, Thinking: opts.Thinking,
 	})
-	reasoningTier := ""
-	if reasoningRequested {
-		reasoningTier = effortTier(effectiveEffort(opts.ReasoningEffort, opts.Reasoning))
-	}
 
 	input := gateway.ChatRecordInput{
 		Started:        started,
@@ -63,12 +52,7 @@ func (s *Server) recordChatJournal(
 		ErrMsg:             strings.TrimSpace(errMsg),
 		Usage:              usage,
 		ReasoningRequested: reasoningRequested,
-		// 原值 + 实际档位并排落盘：前者回答「客户端要了什么」，
-		// 后者回答「上游真按哪档跑」——拼错的档位只有并排才看得出来。
-		//
-		// tier 只在**真的要求了思考**时才有值（见上方 reasoningRequested 的注释）。
-		ReasoningEffort: effectiveEffort(opts.ReasoningEffort, opts.Reasoning),
-		ReasoningTier:   reasoningTier,
+		ReasoningEffort:    effectiveEffort(opts.ReasoningEffort, opts.Reasoning),
 	}
 	if result != nil {
 		input.Trace = result.Trace
@@ -89,6 +73,10 @@ func (s *Server) recordChatJournal(
 		// payload 之后置位）。没有它，I3/I4 分不开「没发」与「发出去但丢光了」。
 		if outcome.IO != nil {
 			input.OutObserved = outcome.IO.OutObserved
+			attempts := outcome.IO.UpstreamReasoningEfforts
+			if reasoningRequested && len(attempts) > 0 {
+				input.ReasoningTier = attempts[len(attempts)-1]
+			}
 		}
 	}
 	if result != nil {
@@ -121,21 +109,5 @@ func effectiveEffort(flat string, obj map[string]any) string {
 			}
 		}
 	}
-	return ""
-}
-
-// effortTier 把客户端原值换算成上游实际档位（low/high/max）。
-// 与 provider.ApplyReasoningFields 写进 body 的值保持一致；
-// 客户端没传或明确关掉思考时返回空，避免把「不思考」记成某一档。
-func effortTier(raw string) string {
-	if strings.TrimSpace(raw) == "" {
-		return ""
-	}
-	wire, _ := provider.CanonicalReasoningEffort(raw)
-	switch wire {
-	case provider.EffortLow, provider.EffortHigh, provider.EffortMax:
-		return wire
-	}
-	// none/off/disabled 之类：上游确实不思考，不归入任何档位。
 	return ""
 }

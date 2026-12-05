@@ -149,7 +149,7 @@ func DailyCheckinForAccount(ctx context.Context, client *provider.Client, accoun
 		if isCheckinAlreadyDone(payload) {
 			result.OK = true
 			result.AlreadyCheckedIn = true
-			result.Message = checkinMessage(payload)
+			result.Message = "今日已签到"
 			return result
 		}
 		result.Message = err.Error()
@@ -162,7 +162,7 @@ func DailyCheckinForAccount(ctx context.Context, client *provider.Client, accoun
 		if int(code) == checkinAlreadyCode {
 			result.OK = true
 			result.AlreadyCheckedIn = true
-			result.Message = checkinMessage(payload)
+			result.Message = "今日已签到"
 			return result
 		}
 		msg := checkinMessage(payload)

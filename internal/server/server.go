@@ -739,6 +739,10 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			payload["accountUsages"] = usages
 			payload["creditsRefreshed"] = true
 		}
+		if summary, ok := payload["accounts"].(accounts.StoreSummary); ok {
+			s.injectCheckinSummary(&summary)
+			payload["accounts"] = summary
+		}
 		httputil.WriteJSON(w, http.StatusOK, payload)
 		return
 	case path == "/direct-admin/api/concurrency" && r.Method == http.MethodGet:
@@ -1785,7 +1789,7 @@ func queryTruthy(value string) bool {
 }
 
 // summarizeStore 是 accounts.SummarizeStore 的包装，额外注入签到状态。
-// 所有对外返回账号摘要的地方都走它，避免某个端点漏掉签到字段。
+// 已经由网关构造的账号摘要可直接调用 injectCheckinSummary。
 func (s *Server) summarizeStore(store accounts.Store, path string) accounts.StoreSummary {
 	payload := accounts.SummarizeStore(store, path)
 	s.injectCheckinSummary(&payload)

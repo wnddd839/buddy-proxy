@@ -308,7 +308,7 @@ func TestDailyCheckinForAccountCode10001(t *testing.T) {
 			})
 		case "/v2/billing/meter/daily-checkin":
 			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": checkinAlreadyCode, "msg": "今天已签到，请明天再来"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": checkinAlreadyCode, "msg": "签到失败，请稍后重试"})
 		default:
 			http.NotFound(w, r)
 		}
@@ -317,7 +317,7 @@ func TestDailyCheckinForAccountCode10001(t *testing.T) {
 
 	client := provider.NewClient(config.Config{})
 	result := DailyCheckinForAccount(t.Context(), client, testCheckinAccount(srv.URL, "global"), config.Config{})
-	if !result.OK || !result.AlreadyCheckedIn {
+	if !result.OK || !result.AlreadyCheckedIn || result.Message != "今日已签到" {
 		t.Fatalf("already code=%+v", result)
 	}
 }

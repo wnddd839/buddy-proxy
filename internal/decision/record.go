@@ -108,10 +108,8 @@ type Record struct {
 	// 「模型想了很多但答得短」与「模型压根没想」—— 这两件事对用户
 	// 是完全不同的体验（后者就是「逐渐不思考、废话变多」）。
 	ReasoningTokens int64 `json:"reasoningTokens,omitempty"`
-	// ReasoningTier 是收敛后**上游实际生效**的档位（low/high/max；空 = 未声明）。
-	//
-	// 与 UsageRecord 的 ReasoningEffort（客户端原值）分开：未知档位会被
-	// 网关回落成 high，只看原值无法判断「客户端到底有没有要求思考」。
+	// ReasoningTier 是客户端要求思考时最后一次出站发出的档位，不是上游回执。
+	// I12 只对有基线的档位进行比较。
 	ReasoningTier string `json:"reasoningTier,omitempty"`
 	UsageSource   string `json:"usageSource,omitempty"`
 	Canceled      bool   `json:"canceled,omitempty"`

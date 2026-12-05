@@ -9,7 +9,7 @@ import "github.com/wnddd839/codebuddy-proxy/internal/tokfp"
 // 唯一能证明「网关内部减少了历史」的证据，是**送进来的消息条数与字节数**
 // 与**发给上游的消息条数与字节数**之间的差。
 //
-// 只统计条数与字节数，不存内容，也不做任何语义判断。
+// 不存消息内容，也不做任何语义判断。
 type MessagesIO struct {
 	InMessages  int `json:"inMessages,omitempty"`
 	OutMessages int `json:"outMessages,omitempty"`
@@ -39,6 +39,9 @@ type MessagesIO struct {
 	// 从未构造过出站 payload，此时 OutMessages=0 不代表「发出去了但丢光了」，
 	// 而是「根本没发」。I3/I4 必须靠这个标志区分两者。
 	OutObserved bool `json:"outObserved,omitempty"`
+	// UpstreamReasoningEfforts 按 HTTP 出站尝试顺序记录实际的 reasoning_effort；
+	// 空字符串表示这一次未发该字段。与最终轮的消息统计不同，重试不覆盖前值。
+	UpstreamReasoningEfforts []string `json:"-"`
 }
 
 // FillMessagesIO 把 in / out 两侧的统计写进 dst（dst 为 nil 时是空操作）。

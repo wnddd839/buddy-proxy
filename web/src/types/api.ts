@@ -431,6 +431,10 @@ export interface UsageEntry {
   promptTokens?: number;
   completionTokens?: number;
   cachedTokens?: number;
+  reasoningTokens?: number;
+  reasoningEffort?: string;
+  /** 按尝试顺序记录发给上游的 reasoning_effort，空串表示该次未发字段。 */
+  upstreamReasoningEfforts?: string[];
   credit?: number | null;
   durationMs?: number;
   systemForm?: string;
