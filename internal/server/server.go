@@ -26,6 +26,7 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/billing"
 	"github.com/wnddd839/codebuddy-proxy/internal/checkin"
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
+	"github.com/wnddd839/codebuddy-proxy/internal/freeguard"
 	"github.com/wnddd839/codebuddy-proxy/internal/gateway"
 	"github.com/wnddd839/codebuddy-proxy/internal/httputil"
 	"github.com/wnddd839/codebuddy-proxy/internal/invariant"
@@ -1012,7 +1013,15 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error(), "site": site})
 			return
 		}
-		httputil.WriteJSON(w, http.StatusOK, listed)
+		// 管理台需要「曾免费、已下线」的告警：这些模型已不在编目里，
+		// 无法靠模型列表本身体现，所以单独附在响应顶部。
+		httputil.WriteJSON(w, http.StatusOK, struct {
+			modelspkg.ListResult
+			FreeGone []freeguard.EntryView `json:"freeGone,omitempty"`
+		}{
+			ListResult: listed,
+			FreeGone:   s.Svc.FreeGone(site),
+		})
 		return
 	case path == "/direct-admin/api/codebuddy/probe" && r.Method == http.MethodPost:
 		site := config.NormalizeSite(strutil.First(r.URL.Query().Get("site"), s.Svc.ActivePoolSite()))
@@ -1759,6 +1768,13 @@ func resolveIncludeUsage(opts *streamOptions) bool {
 }
 
 func (s *Server) writeChatError(w http.ResponseWriter, status int, err error) {
+	// 免费模型失效是配置问题（上游把零倍率改成收费，或模型下线），
+	// 不是上游故障：502 会让人去查网络/上游，409 才对得上「请求与当前
+	// 模型状态冲突」。流式请求的响应头在 CompleteFromPool 返回前就已发出，
+	// 只能以 SSE error 事件表达（与「没有可用账号」等既有错误一致）。
+	if errors.Is(err, freeguard.ErrFreeRevoked) {
+		status = http.StatusConflict
+	}
 	typ, code := openai.ClassifyUpstream(err)
 	cause := openai.ClassifyCause(err)
 	retryAfter := openai.RetryAfter(err)

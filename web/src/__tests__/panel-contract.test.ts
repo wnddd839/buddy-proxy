@@ -577,3 +577,31 @@ describe('浏览器验证修复', () => {
     expect(shell).toContain('配置尚未加载或加载失败');
   });
 });
+
+describe('免费模型展示名', () => {
+  it('免费模型展示名必须带 -free，避免与同名计费版混淆', () => {
+    // 国际站 deepseek-v4.1-flash(免费) 与 deepseek-v4.1-flash-sg(计费)
+    // displayName 相同；不标后缀就分不出哪个不花钱。
+    expect(models).toContain("const baseName = bareModelId(m.displayName || m.name || id);");
+    expect(models).toContain('free && !/-free$/i.test(baseName)');
+    expect(models).toContain('`${baseName}-free`');
+    // 只改显示：复制与请求仍用真实 id
+    expect(models).toContain('copyToClipboard(m.id)');
+    expect(models).toContain('data-copy={m.id}');
+  });
+});
+
+describe('免费模型守卫展示（free model guard）', () => {
+  it('卡片读 freeStatus 并显示「已撤销」，下线告警显示「已下线」', () => {
+    expect(models).toContain('freeStatus');
+    expect(models).toContain('已撤销');
+    expect(models).toContain('免费模型已下线');
+    expect(domain).toContain('freeStatus');
+    expect(apiTypes).toContain('freeStatus');
+  });
+
+  it('App 把后端 freeGone 透传给模型页', () => {
+    expect(app).toContain('freeGone');
+    expect(app).toContain('freeAlerts={freeGone}');
+  });
+});

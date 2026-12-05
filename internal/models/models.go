@@ -50,6 +50,9 @@ type Model struct {
 	MaxAllowedSize    int            `json:"maxAllowedSize,omitzero"`
 	Verified          bool           `json:"verified"`
 	Source            string         `json:"source"`
+	// FreeStatus 是管理台展示用的免费状态标注（free / revoked），
+	// 由 gateway 依据 freeguard 快照填充；不是上游返回的字段。
+	FreeStatus string `json:"freeStatus,omitempty"`
 }
 
 // ContextLength 优先用上游 maxInputTokens，缺省回落到 maxAllowedSize。

@@ -20,7 +20,9 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/billing"
 	"github.com/wnddd839/codebuddy-proxy/internal/concurrency"
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
+	"github.com/wnddd839/codebuddy-proxy/internal/decision"
 	"github.com/wnddd839/codebuddy-proxy/internal/egress"
+	"github.com/wnddd839/codebuddy-proxy/internal/freeguard"
 	"github.com/wnddd839/codebuddy-proxy/internal/invariant"
 	"github.com/wnddd839/codebuddy-proxy/internal/modelroute"
 	"github.com/wnddd839/codebuddy-proxy/internal/models"
@@ -137,6 +139,11 @@ type Service struct {
 	// 请求路径只读它，绝不在请求上触发编目拉取（那会把上游调用塞进热路径）。
 	effortsMu sync.RWMutex
 	efforts   map[string]provider.EffortProfile
+	// freeGuard 记录每个 (site, model) 的免费状态，用于两件事：
+	//   1. 编目刷新时发现「零倍率 → 收费」或「零倍率模型消失」并上报；
+	//   2. 请求路径上拒绝已被撤销的免费模型，避免静默转为扣费。
+	// nil 安全：测试里可以不起它。
+	freeGuard *freeguard.State
 	Pins      *sessionpin.Table
 	// Conversations 让钉住的会话在账号不变时复用上游 X-Conversation-ID。
 	Conversations *sessionpin.ConversationTable
@@ -170,6 +177,15 @@ func (s *Service) SetInvariants(sink *invariant.Sink) {
 }
 
 // InvariantSink 返回当前的执行器（未启用时为 nil）。
+// FreeGuard 暴露免费状态快照。nil 安全：未初始化时返回 nil，
+// 调用方必须容忍（Lookup 对 nil 接收者安全）。
+func (s *Service) FreeGuard() *freeguard.State {
+	if s == nil {
+		return nil
+	}
+	return s.freeGuard
+}
+
 func (s *Service) InvariantSink() *invariant.Sink {
 	if s == nil {
 		return nil
@@ -205,6 +221,7 @@ func New(cfg config.Config, logger *slog.Logger) *Service {
 		Started:     time.Now(),
 		oauth:       &OAuthSession{Status: "idle"},
 		Pins:        sessionpin.New(0),
+		freeGuard:   freeguard.New(),
 		// 与账号钉相同 TTL（45 分钟空闲）；账号切换后 ID 会轮换。
 		Conversations: sessionpin.NewConversationTable(0),
 		Journal:       journal,
@@ -797,6 +814,23 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 			}
 		}
 	}
+	// 免费模型守卫：请求的目标模型若「曾被确认免费、现在已收费或已下线」，
+	// 直接阻断。放在模型路由之后是因为这里拿到的才是最终要发的模型名；
+	// 放在选号之前是为了不浪费一次账号消耗。
+	//
+	// 三种情况必须放行（见 internal/freeguard 的契约）：
+	//   - 从未观测过（未知 ≠ 撤销）；
+	//   - 仍为免费；
+	//   - 本轮是重试/固定账号路径（不能夹断已在途的请求链）。
+	if opts.FixedAccount == false && opts.RetryDepth == 0 {
+		guardSite := config.NormalizeSite(s.requestSite(opts))
+		if revoked, reason := s.freeGuard.Revoked(guardSite, opts.Model); revoked {
+			return CompleteResult{}, fmt.Errorf(
+				"%w: %s/%s —— %s，请先在管理台核对再继续",
+				freeguard.ErrFreeRevoked, guardSite, opts.Model, reason)
+		}
+	}
+
 	// 会话标题请求改写：dsh 宿主每新建一个会话就发一次标题请求，走当前
 	// 选中的付费模型。把它改写到轻量模型上，每个新会话省一次主模型计费。
 	//
@@ -1712,7 +1746,7 @@ func (s *Service) listModelsForSite(ctx context.Context, activeSite string, fres
 	cacheKey := strings.Join([]string{activeSite, product, account.ID, site, baseURL, internet, account.Proxy}, "|")
 	if !fresh {
 		if cached, ok := s.cachedModels(cacheKey); ok {
-			return cached, nil
+			return s.annotateFreeStatus(site, cached), nil
 		}
 	}
 
@@ -1738,6 +1772,9 @@ func (s *Service) listModelsForSite(ctx context.Context, activeSite string, fres
 			Fresh:               fresh,
 		})
 		if out.OK && len(out.Models) > 0 {
+			// 免费状态快照：必须用「本次真实拉到的编目」更新，且要在
+			// 写入缓存之前 —— 缓存命中路径不该重复产出变化事件。
+			s.observeFreeCatalog(site, out.Models)
 			s.storeModelsCache(cacheKey, out)
 			s.noteModelEfforts(site, out)
 		}
@@ -1747,7 +1784,7 @@ func (s *Service) listModelsForSite(ctx context.Context, activeSite string, fres
 	if listed.OK && len(listed.Models) > 0 {
 		s.noteModelEfforts(site, listed)
 	}
-	return listed, err
+	return s.annotateFreeStatus(site, listed), err
 }
 
 func (s *Service) cachedModels(key string) (models.ListResult, bool) {
@@ -2464,4 +2501,81 @@ func (s *Service) nextSelectableAccount(site, model string, excludeIDs []string)
 		return account.ID, true
 	}
 	return "", false
+}
+
+// observeFreeCatalog 把一份新编目喂给 freeguard，并把变化上报为
+// decision 记录（I13 断言会据此产出 violation）。
+//
+// 只在**真实拉取**路径调用：缓存命中不重复上报，否则同一份变化会
+// 每 60 秒刷一次告警。
+// annotateFreeStatus 给编目里的模型打上展示用的免费状态标注。
+//
+// 返回新切片：缓存里存的是原始编目，标注不能写回缓存 —— 否则模型被撤销后，
+// 缓存里还会留着 "free"，管理台要等缓存过期才看得见。
+func (s *Service) annotateFreeStatus(site string, listed models.ListResult) models.ListResult {
+	if s == nil || s.freeGuard == nil || len(listed.Models) == 0 {
+		return listed
+	}
+	out := make([]models.Model, len(listed.Models))
+	copy(out, listed.Models)
+	for i := range out {
+		if revoked, _ := s.freeGuard.Revoked(site, out[i].ModelID); revoked {
+			out[i].FreeStatus = "revoked"
+			continue
+		}
+		if st, known := s.freeGuard.Lookup(site, out[i].ModelID); known && st == freeguard.StatusFree {
+			out[i].FreeStatus = "free"
+		}
+	}
+	listed.Models = out
+	return listed
+}
+
+// FreeGone 返回该站点里「曾免费、现已从编目消失」的模型。
+// 已撤销（转收费）的模型仍在编目里，由 freeStatus=revoked 标注；
+// 下线的不在编目里，只能单独列出，否则管理台完全看不到。
+func (s *Service) FreeGone(site string) []freeguard.EntryView {
+	if s == nil || s.freeGuard == nil {
+		return nil
+	}
+	var out []freeguard.EntryView
+	for _, e := range s.freeGuard.Snapshot(config.NormalizeSite(site)) {
+		if e.Status == freeguard.StatusGone {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (s *Service) observeFreeCatalog(site string, list []models.Model) {
+	if s == nil || s.freeGuard == nil {
+		return
+	}
+	converted := make([]freeguard.Model, 0, len(list))
+	for _, m := range list {
+		converted = append(converted, freeguard.Model{
+			ModelID:          m.ModelID,
+			CreditMultiplier: m.CreditMultiplier,
+		})
+	}
+	for _, ch := range s.freeGuard.Observe(site, converted) {
+		if ch.To != freeguard.StatusPaid && ch.To != freeguard.StatusGone {
+			continue
+		}
+		if s.Log != nil {
+			s.Log.Warn("free model revoked",
+				"site", ch.Site, "model", ch.ModelID,
+				"from", string(ch.From), "to", string(ch.To))
+		}
+		if sink := s.InvariantSink(); sink != nil {
+			sink.Submit(decision.Record{
+				Kind:     decision.KindFreeModel,
+				At:       time.Now().UnixMilli(),
+				Site:     ch.Site,
+				Model:    ch.ModelID,
+				FreeFrom: string(ch.From),
+				FreeTo:   string(ch.To),
+			})
+		}
+	}
 }
