@@ -359,9 +359,14 @@ export function ModelsPage({
     return models.map((m) => {
       const raw = m.modelId || m.upstreamId || m.id || m.name || m.model || 'model';
       const id = bareModelId(raw);
-      const displayName = bareModelId(m.displayName || m.name || id);
+      const baseName = bareModelId(m.displayName || m.name || id);
       const credits = m.credits ? String(m.credits) : '';
       const free = m.free === true || /x0(\.0+)?\s*credits/i.test(credits);
+      // 免费模型的展示名统一带 -free：国际站同名的一对
+      // deepseek-v4.1-flash（免费）/ -sg（计费）displayName 相同，不标就分不出。
+      // 只改显示，id 与请求仍是上游原名；上游转成计费后后缀自动消失。
+      const displayName =
+        free && !/-free$/i.test(baseName) ? `${baseName}-free` : baseName;
       const mult = m.creditMultiplier ?? null;
       const sites = Array.isArray(m.sites) ? m.sites : undefined;
       const avail = computeModelAvailability(id, sites, accounts, quotaFloorSaved);

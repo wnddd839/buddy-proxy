@@ -577,3 +577,16 @@ describe('浏览器验证修复', () => {
     expect(shell).toContain('配置尚未加载或加载失败');
   });
 });
+
+describe('免费模型展示名', () => {
+  it('免费模型展示名必须带 -free，避免与同名计费版混淆', () => {
+    // 国际站 deepseek-v4.1-flash(免费) 与 deepseek-v4.1-flash-sg(计费)
+    // displayName 相同；不标后缀就分不出哪个不花钱。
+    expect(models).toContain("const baseName = bareModelId(m.displayName || m.name || id);");
+    expect(models).toContain('free && !/-free$/i.test(baseName)');
+    expect(models).toContain('`${baseName}-free`');
+    // 只改显示：复制与请求仍用真实 id
+    expect(models).toContain('copyToClipboard(m.id)');
+    expect(models).toContain('data-copy={m.id}');
+  });
+});
