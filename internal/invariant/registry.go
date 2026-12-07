@@ -130,5 +130,6 @@ func DefaultRegistry() *Registry {
 	registerSessionTok(r)
 	registerTokAbs(r)
 	registerReasoning(r)
+	registerFreeCheck(r)
 	return r
 }

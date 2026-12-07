@@ -50,6 +50,9 @@ type Model struct {
 	MaxAllowedSize    int            `json:"maxAllowedSize,omitzero"`
 	Verified          bool           `json:"verified"`
 	Source            string         `json:"source"`
+	// FreeStatus 是管理台展示用的免费状态标注（free / revoked），
+	// 由 gateway 依据 freeguard 快照填充；不是上游返回的字段。
+	FreeStatus string `json:"freeStatus,omitempty"`
 }
 
 // ContextLength 优先用上游 maxInputTokens，缺省回落到 maxAllowedSize。
@@ -64,6 +67,20 @@ type ListResult struct {
 	ModelsSource     string  `json:"modelsSource"`
 	UpstreamEndpoint string  `json:"upstreamEndpoint,omitempty"`
 	Message          string  `json:"message,omitempty"`
+}
+
+// AuthoritativeCatalog 报告一个编目来源是否是完整、可用于免费状态判定的列表。
+//
+// console / v3_config 是上游完整编目；upstream（/v2/models 等兼容回退）
+// 可能只返回公开子集，site_catalog 则是全部来源失败时的单条 auto 兜底。
+// 后两者若喂给 freeguard，会把真实存在但没出现在列表里的免费模型误判成
+// 「已下线」，进而阻断请求并刷 I13。
+func AuthoritativeCatalog(source string) bool {
+	switch source {
+	case "console", "v3_config":
+		return true
+	}
+	return false
 }
 
 type ListOptions struct {

@@ -80,6 +80,8 @@ interface ModelsPageProps {
   /** 编目拉取失败的原因（空串 = 没失败）。失败时不能显示「暂无模型数据」。 */
   modelsError: string;
   modelsScope: 'domestic' | 'global' | 'both';
+  /** 曾零倍率、现已从上游编目消失的模型（后端 freeGone 给出）。 */
+  freeAlerts?: Array<{ site: string; modelId: string }>;
   onRefreshModels: (scope?: 'domestic' | 'global' | 'both') => Promise<void>;
   routesPayload: ModelRoutesPayload | null;
   routesError: string;
@@ -93,6 +95,7 @@ export function ModelsPage({
   modelsRaw,
   modelsError,
   modelsScope,
+  freeAlerts = [],
   onRefreshModels,
   routesPayload,
   routesError,
@@ -359,13 +362,28 @@ export function ModelsPage({
     return models.map((m) => {
       const raw = m.modelId || m.upstreamId || m.id || m.name || m.model || 'model';
       const id = bareModelId(raw);
-      const displayName = bareModelId(m.displayName || m.name || id);
+      const baseName = bareModelId(m.displayName || m.name || id);
       const credits = m.credits ? String(m.credits) : '';
       const free = m.free === true || /x0(\.0+)?\s*credits/i.test(credits);
+      // 免费模型的展示名统一带 -free：国际站同名的一对
+      // deepseek-v4.1-flash（免费）/ -sg（计费）displayName 相同，不标就分不出。
+      // 只改显示，id 与请求仍是上游原名；上游转成计费后后缀自动消失。
+      const displayName =
+        free && !/-free$/i.test(baseName) ? `${baseName}-free` : baseName;
       const mult = m.creditMultiplier ?? null;
       const sites = Array.isArray(m.sites) ? m.sites : undefined;
       const avail = computeModelAvailability(id, sites, accounts, quotaFloorSaved);
-      return { id, displayName, credits, free, mult, sites, description: m.description || '', avail };
+      return {
+        id,
+        displayName,
+        credits,
+        free,
+        mult,
+        sites,
+        description: m.description || '',
+        avail,
+        freeStatus: m.freeStatus,
+      };
     });
   }, [models, accounts, quotaFloorSaved]);
 
@@ -684,6 +702,26 @@ export function ModelsPage({
           </div>
         )}
 
+        {freeAlerts.length > 0 && (
+          <div
+            role="alert"
+            className="ds-surface-2 px-3 py-2 text-xs leading-relaxed text-[var(--err)] bg-[var(--err-bg)] border-l-2 border-[var(--err)]"
+          >
+            <div className="font-medium">免费模型已下线（{freeAlerts.length}）</div>
+            <div className="mt-1 flex flex-wrap gap-1.5">
+              {freeAlerts.map((a) => (
+                <code key={`${a.site}:${a.modelId}`} className="ds-mono">
+                  {a.modelId}（{a.site === 'global' ? '国际站' : '国内站'}）
+                </code>
+              ))}
+            </div>
+            <div className="mt-1 text-[var(--fg-2)]">
+              这些模型此前为零倍率，现已从上游编目消失。指向它们的请求会被直接阻断；
+              请把相关路由与会话标题模型改到其他免费模型。
+            </div>
+          </div>
+        )}
+
         <div id="modelChips">
           {!visibleModels.length ? (
             modelsError && !models.length ? (
@@ -739,7 +777,15 @@ export function ModelsPage({
 
                   <div className="flex items-center justify-between gap-1.5 flex-wrap pt-1 border-t border-[var(--border)]">
                     <div className="flex items-center gap-1 flex-wrap">
-                      {m.free ? (
+                      {m.freeStatus === 'revoked' ? (
+                        <StatusBadge
+                          tone="err"
+                          className="!text-[10px] !px-1.5 !py-0"
+                          title="曾为零倍率，上游已改为收费；指向它的请求会被直接阻断"
+                        >
+                          已撤销
+                        </StatusBadge>
+                      ) : m.free ? (
                         <StatusBadge tone="ok" className="!text-[10px] !px-1.5 !py-0">
                           免费
                         </StatusBadge>

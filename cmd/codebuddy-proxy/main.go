@@ -57,6 +57,9 @@ func main() {
 	}
 	srv := server.New(cfg, svc)
 	go srv.Checkin.Run(watchCtx)
+	// 免费模型守卫：主动刷新编目。只靠管理台/客户端触发的话，进程重启后
+	// 可能长时间不知道某个免费模型已经被撤销。
+	go svc.RunFreeCatalogRefresh(watchCtx, 0)
 
 	printStartupBanner(cfg, generatedKey)
 	logger.Debug("codebuddy proxy starting",

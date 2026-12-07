@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
+	"github.com/wnddd839/codebuddy-proxy/internal/freeguard"
 	"github.com/wnddd839/codebuddy-proxy/internal/gateway"
 	"github.com/wnddd839/codebuddy-proxy/internal/httputil"
 	"github.com/wnddd839/codebuddy-proxy/internal/openai"
@@ -129,7 +130,11 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request, keySite
 		s.recordChatJournal(chatStarted, proxyRequestID, completeOpts, providerModel.PublicModel, false, false, err.Error(), provider.Usage{}, nil)
 		finish(false, 0, 0, 0, 0, err.Error(), provider.Usage{})
 		typ, _ := openai.ClassifyUpstream(err)
-		s.writeResponsesError(w, http.StatusBadGateway, typ, err.Error())
+		status := http.StatusBadGateway
+		if errors.Is(err, freeguard.ErrFreeRevoked) {
+			status = http.StatusConflict
+		}
+		s.writeResponsesError(w, status, typ, err.Error())
 		return
 	}
 	s.recordChatJournal(chatStarted, proxyRequestID, completeOpts, providerModel.PublicModel, false, true, "", result.Turn.Usage, &result)

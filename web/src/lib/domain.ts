@@ -300,6 +300,9 @@ export function mergeModelLists(
           if (existing.creditMultiplier == null && m.creditMultiplier != null) {
             existing.creditMultiplier = m.creditMultiplier;
           }
+          if (!existing.freeStatus && m.freeStatus) existing.freeStatus = m.freeStatus;
+          // 撤销告警优先：另一站同名模型仍免费时，不能让标注退回 free。
+          if (m.freeStatus === 'revoked') existing.freeStatus = 'revoked';
           if (!existing.description && m.description) existing.description = m.description;
         }
       }
