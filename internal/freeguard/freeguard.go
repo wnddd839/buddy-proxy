@@ -119,7 +119,14 @@ func (s *State) Observe(site string, list []Model) []Change {
 		seen[k] = struct{}{}
 		next := StatusFromMultiplier(m.CreditMultiplier)
 		if next == StatusUnknown {
-			// 未知不覆盖已知：保留上一轮的结论。
+			// 未知不覆盖已知价格，但「出现在编目里」本身是事实：
+			// 曾消失的模型重新出现时必须清掉 gone，否则会一直被当成
+			// 下线阻断。价格保留上一轮结论，等下一次明确值再更新。
+			if prev, ok := s.entries[k]; ok && prev.gone {
+				prev.gone = false
+				prev.seenAt = now
+				s.entries[k] = prev
+			}
 			continue
 		}
 		prev, ok := s.entries[k]

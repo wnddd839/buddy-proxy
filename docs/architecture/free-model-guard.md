@@ -54,23 +54,29 @@
 ### 3.2 网关接线（`internal/gateway/service.go`）
 
 - `Service.freeGuard *freeguard.State`，构造时 `freeguard.New()`。
-- **编目喂入**：`listModelsForSite` 只在**真实拉取成功**后调用
+- **编目喂入**：`listModelsForSite` 只在**真实拉取成功且来源完整**时调用
   `observeFreeCatalog`，且在写缓存之前 —— 缓存命中不会重复上报。
+  只接受 `console` / `v3_config` 两种完整来源；`/v2/models` 兼容回退和
+  `site_catalog` 的 `auto` 兜底不喂，否则会把真实存在的模型误判成下线。
+- **后台刷新**：`RunFreeCatalogRefresh` 启动时拉一次各站编目，之后每
+  5 分钟刷新；不依赖管理台或客户端流量，进程重启后也能尽快建立基线。
+- **持久化**：快照原子写入 `<accounts 同目录>/freeguard-state.json`，只存
+  曾免费过的条目；启动时加载。否则进程重启后，「曾免费、重启前已改成
+  收费」的模型会被当成「一直收费」而放行。
 - **上报**：`observeFreeCatalog` 对 `paid` / `gone` 变化写
   `decision.Record{Kind: KindFreeModel, FreeFrom, FreeTo}` 到既有
   invariant sink，并打一条 `slog.Warn`。
-- **请求阻断**：`CompleteFromPool` 在模型路由改写之后、选号之前检查：
+- **请求阻断**：`CompleteFromPool` 在模型路由与会话标题改写之后、选号
+  之前调用 `checkFreeGuard`。检查按 **(site, model) 目标去重**：
 
-  ```go
-  if !opts.FixedAccount && opts.RetryDepth == 0 {
-      if revoked, reason := s.freeGuard.Revoked(site, opts.Model); revoked {
-          return CompleteResult{}, fmt.Errorf("%w: ...", freeguard.ErrFreeRevoked)
-      }
-  }
-  ```
+  - 首次指向某目标：查；
+  - 路由 fallback / onExhausted 跳转、会话标题改写换了目标：再查一次
+    （这些递归的 `RetryDepth` 已大于 0，旧实现会漏掉）；
+  - 同一目标的重试（传输层 / 11128 / 空回合）：不重复查，避免夹断
+    已在途的请求链；
+  - `FixedAccount` 也检查：账号绑定不改变「模型已开始收费」的事实。
 
-  三种情况必须放行：从未观测（未知）、仍免费、递归重试/固定账号路径
-  （不能夹断已在途的请求链）。
+  三种情况必须放行：从未观测（未知）、仍免费、同一目标的重试。
 - **管理台标注**：`annotateFreeStatus` 在返回编目时复制一份并写
   `FreeStatus`（`free` / `revoked`），不改缓存；`FreeGone` 单独返回
   已下线条目（它们不在编目里，无法靠列表本身体现）。
@@ -105,21 +111,32 @@
 | 从未观测过的新模型 | 正常请求 | 正常请求（未知 ≠ 撤销） |
 | 上游改回免费 | — | 阻断自动解除，I13 不再新增 |
 
-阻断只发生在**新请求入口**。已经在途的流式响应、重试链、固定账号请求
+阻断只发生在**新请求入口**。已经在途的流式响应、同一目标的重试链
 不会被中途切断。
 
-HTTP 表达：非流式请求返回 **409 Conflict**（配置冲突，不是上游故障）。
-流式请求在网关内部检查前就已建立 `200` SSE，因此以 `error` 事件表达失败
-（与「没有可用账号」等既有启动前错误一致），客户端仍拿不到任何生成结果。
-判定本身在 `CompleteFromPool` 内部，与入口形式无关。
+轮询语义：上游变化到下一次后台刷新之间最多有 5 分钟窗口；进程刚重启、
+首次刷新还没完成时有秒级窗口。这两个窗口内状态仍按上一份快照（含磁盘
+基线）判定；磁盘上从未出现过的新模型仍按未知放行，直到首次刷新完成。
+
+HTTP 表达：非流式 Chat Completions 与 Responses 请求返回 **409 Conflict**
+（配置冲突，不是上游故障）。流式请求在网关内部检查前就已建立 `200` SSE，
+因此以 `error` 事件表达失败（与「没有可用账号」等既有启动前错误一致），
+客户端仍拿不到任何生成结果。判定本身在 `CompleteFromPool` 内部，与入口
+形式无关。
 
 ## 5. 测试
 
 - `internal/freeguard/freeguard_test.go`、`fg_snapshot_test.go`：
-  判定口径、撤销/下线/恢复、未知不覆盖、站点隔离、nil 安全、快照。
+  判定口径、撤销/下线/恢复、未知不覆盖、站点隔离、nil 安全、快照；
+  `fg_reappear_test.go`：消失后以未知倍率重现不再按 gone 阻断；
+  `persist_test.go`：保存/加载往返、缺失/损坏文件、空路径。
+- `internal/models/authoritative_test.go`：只有完整来源可用于判定。
 - `internal/invariant/checks_free_test.go`：I13 命中与不误报。
 - `internal/gateway/fg_gateway_test.go`：请求入口阻断/放行、站点隔离、
   阻断后不触达上游。
+- `internal/gateway/fg_guard_flow_test.go`：按目标去重 —— 路由/标题改写
+  换目标会复查、同一目标重试不夹断、固定账号也检查；不完整编目不喂。
+- `internal/gateway/fg_persist_test.go`：`New` 加载磁盘基线后继续阻断。
 - `internal/gateway/fg_catalog_test.go`：编目变化产出 I13、首次观测不报。
 - `internal/gateway/fg_admin_test.go`：`freeStatus` 标注、标注不污染缓存、
   `FreeGone` 只列下线。
@@ -134,8 +151,13 @@ HTTP 表达：非流式请求返回 **409 Conflict**（配置冲突，不是上�
 - 看告警：管理台「观测」页的 I13；日志关键字 `free model revoked`。
 - 处理方式：上游若已收费而仍要使用，把相关路由/会话标题模型改到其他
   免费模型；确认不使用就删掉指向它的路由。守卫本身不做自动改路由。
-- 状态在内存里：进程重启后历史清空，要等第一次真实编目刷新重新建立
-  「免费」基线；之后的变化才可能触发阻断/I13。这是刻意取舍 ——
-  不能把「重启后没见过」当成「已撤销」。
+- 状态持久化到 `freeguard-state.json`，重启不丢「曾免费」基线；磁盘上
+  没有的历史仍按未知处理，启动时的后台刷新会马上补齐。轮询间隔 5 分钟，
+  意味着上游修改后最迟 5 分钟内发现；要更快只能缩短轮询。
+- 编目按站点共享（同一站点不同账号视为同一份模型集）。如果上游按账号
+  返回不同模型集，当前实现可能把某账号看不到的模型误判成下线；生产环境
+  使用 `v3_config`，两站模型集实测一致。
+- 只信任 `console` / `v3_config` 两种完整编目来源；兼容回退（`/v2/models`）
+  和 `site_catalog` 的 `auto` 兜底不参与免费判定。
 - 不重命名网关里的模型：`-free` 只是前端显示，请求与复制仍是上游原 id。
 - 不新造监控：I13 走既有 `decision.Record` → invariant sink → 观测页链路。
