@@ -386,6 +386,28 @@ func (s *Service) SetSystemEchoUser(on bool) config.Config {
 	})
 }
 
+// SetDeepSeekOfficialStrict 热切换 DeepSeek 官方严格模式。
+func (s *Service) SetDeepSeekOfficialStrict(on bool) config.Config {
+	return s.updateConfig(func(c *config.Config) {
+		c.DeepSeekOfficialStrict = on
+	})
+}
+
+// ValidateToolChoice 在严格模式下提前校验 tool_choice；供 server 在建立 SSE 前返回 400。
+func (s *Service) ValidateToolChoice(opts CompleteOptions) error {
+	if s == nil || !s.Config().DeepSeekOfficialStrict {
+		return nil
+	}
+	return provider.ValidateOfficialToolChoice(provider.ChatOptions{
+		Model:           opts.Model,
+		ToolChoice:      opts.ToolChoice,
+		Thinking:        opts.Thinking,
+		Reasoning:       opts.Reasoning,
+		ReasoningEffort: opts.ReasoningEffort,
+		OfficialStrict:  true,
+	})
+}
+
 // SetPlanFirst 热切换「先计划再执行」两段式开关。
 func (s *Service) SetPlanFirst(on bool) config.Config {
 	return s.updateConfig(func(c *config.Config) {
@@ -622,6 +644,7 @@ func (s *Service) chatOptionsFromAccount(account accounts.Account, opts Complete
 		IOReport: systemIOFor(opts),
 		// 历史 thinking 回传：默认开（DeepSeek 规范要求带 tools 时回传）。
 		ReasoningReplay: !s.Config().ReasoningReplayDisabled,
+		OfficialStrict:  s.Config().DeepSeekOfficialStrict,
 		// 该模型的档位画像（快照里没有时 Known=false，退回全局三档）。
 		EffortProfile: s.effortProfileFor(site, opts.Model),
 	}
@@ -1109,7 +1132,7 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 		s.Pins.Remember(pinKey, account.ID)
 	}
 	s.recordSystemPromptAttempt(opts, account, site, att, nil, false)
-	if s.reasoning != nil && !s.Config().ReasoningReplayDisabled && !s.Config().ReasoningCacheDisabled && opts.SessionKey != "" {
+	if s.reasoning != nil && !s.Config().ReasoningReplayDisabled && !s.Config().ReasoningCacheDisabled && opts.SessionKey != "" && hasTools(opts.Tools) {
 		prevHash := ""
 		if n := len(opts.Messages); n > 0 {
 			prevHash = messageFingerprint(opts.Messages[n-1])

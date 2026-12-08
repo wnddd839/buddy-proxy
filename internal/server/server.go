@@ -481,6 +481,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 		SiteExplicit:  siteExplicit,
 	}
 
+	if err := s.Svc.ValidateToolChoice(completeOpts); err != nil {
+		finish(false, 0, 0, 0, 0, err.Error(), provider.Usage{})
+		s.writeChatError(w, http.StatusBadRequest, err)
+		return
+	}
+
 	if body.Stream {
 		s.streamChat(w, r, providerModel, completeOpts, chatStarted, proxyRequestID, resolveIncludeUsage(body.StreamOptions), searchRequested, finish)
 		return
@@ -1216,6 +1222,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			"strip":                    !cfg.SystemStripDisabled,
 			"stripAssistant":           !cfg.SystemStripAssistantDisabled,
 			"echoUser":                 cfg.SystemEchoUser,
+			"deepSeekOfficialStrict":   cfg.DeepSeekOfficialStrict,
 			"contextCalibration":       cfg.PlanFirst,
 			"contextCalibrationEffort": config.NormalizePlanFirstEffort(cfg.PlanFirstEffort),
 			// 旧面板兼容字段；新面板只读上面的 contextCalibration。
@@ -1768,6 +1775,16 @@ func resolveIncludeUsage(opts *streamOptions) bool {
 }
 
 func (s *Server) writeChatError(w http.ResponseWriter, status int, err error) {
+	if errors.Is(err, provider.ErrToolChoiceConflictsWithThinking) {
+		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
+			"error": map[string]any{
+				"message": err.Error(),
+				"type":    "invalid_request_error",
+				"code":    "tool_choice_conflicts_with_thinking",
+			},
+		})
+		return
+	}
 	typ, code := openai.ClassifyUpstream(err)
 	cause := openai.ClassifyCause(err)
 	retryAfter := openai.RetryAfter(err)
@@ -2426,6 +2443,7 @@ func (s *Server) handleSystemPromptMode(w http.ResponseWriter, r *http.Request) 
 		PlanFirstEffort          string `json:"planFirstEffort"`
 		ContextCalibration       *bool  `json:"contextCalibration"`
 		ContextCalibrationEffort string `json:"contextCalibrationEffort"`
+		DeepSeekOfficialStrict   *bool  `json:"deepSeekOfficialStrict"`
 	}
 	if err := httputil.ReadJSONLimited(r, &body, s.maxJSONBodyBytes); err != nil {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
@@ -2453,9 +2471,9 @@ func (s *Server) handleSystemPromptMode(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
-	if mode == "" && body.Strip == nil && body.StripAssistant == nil && body.EchoUser == nil && calibration == nil && effort == "" {
+	if mode == "" && body.Strip == nil && body.StripAssistant == nil && body.EchoUser == nil && calibration == nil && effort == "" && body.DeepSeekOfficialStrict == nil {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
-			"ok": false, "error": "至少要传 mode / strip / stripAssistant / echoUser / contextCalibration / contextCalibrationEffort 之一",
+			"ok": false, "error": "至少要传 mode / strip / stripAssistant / echoUser / contextCalibration / contextCalibrationEffort / deepSeekOfficialStrict 之一",
 		})
 		return
 	}
@@ -2481,6 +2499,9 @@ func (s *Server) handleSystemPromptMode(w http.ResponseWriter, r *http.Request) 
 	}
 	if effort != "" {
 		updates["CODEBUDDY_PROXY_CONTEXT_CALIBRATION_EFFORT"] = config.NormalizePlanFirstEffort(effort)
+	}
+	if body.DeepSeekOfficialStrict != nil {
+		updates["CODEBUDDY_PROXY_DEEPSEEK_OFFICIAL_STRICT"] = boolEnvValue(*body.DeepSeekOfficialStrict)
 	}
 	if err := config.UpsertEnvFile(envPath, updates); err != nil {
 		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
@@ -2515,6 +2536,9 @@ func (s *Server) handleSystemPromptMode(w http.ResponseWriter, r *http.Request) 
 	if effort != "" {
 		s.Svc.SetContextCalibrationEffort(effort)
 	}
+	if body.DeepSeekOfficialStrict != nil {
+		s.Svc.SetDeepSeekOfficialStrict(*body.DeepSeekOfficialStrict)
+	}
 	cfg := s.Svc.Config()
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":                       true,
@@ -2522,6 +2546,7 @@ func (s *Server) handleSystemPromptMode(w http.ResponseWriter, r *http.Request) 
 		"strip":                    !cfg.SystemStripDisabled,
 		"stripAssistant":           !cfg.SystemStripAssistantDisabled,
 		"echoUser":                 cfg.SystemEchoUser,
+		"deepSeekOfficialStrict":   cfg.DeepSeekOfficialStrict,
 		"contextCalibration":       cfg.PlanFirst,
 		"contextCalibrationEffort": config.NormalizePlanFirstEffort(cfg.PlanFirstEffort),
 		// 旧面板兼容字段。

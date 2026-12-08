@@ -105,6 +105,12 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request, keySite
 		SiteExplicit:  siteExplicit,
 	}
 
+	if err := s.Svc.ValidateToolChoice(completeOpts); err != nil {
+		finish(false, 0, 0, 0, 0, err.Error(), provider.Usage{})
+		s.writeResponsesError(w, http.StatusBadRequest, "tool_choice_conflicts_with_thinking", err.Error())
+		return
+	}
+
 	responseID := "resp_" + strutil.RandomHex(12)
 
 	// 内置 web_search：上游 chat 不认该工具，由代理在服务端执行搜索并按需多轮闭环。

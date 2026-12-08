@@ -352,6 +352,8 @@ export interface SystemPromptOverview {
   strip?: boolean;
   stripAssistant?: boolean;
   echoUser?: boolean;
+  /** DeepSeek 官方严格模式；默认开启。 */
+  deepSeekOfficialStrict?: boolean;
   /** 上下文校准开关（内部实现是两段式 Plan-First）；默认关闭。 */
   contextCalibration?: boolean;
   /** 计划段 reasoning_effort。 */

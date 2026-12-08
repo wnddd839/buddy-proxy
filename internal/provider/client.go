@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -168,6 +169,9 @@ type ChatOptions struct {
 	// ReasoningReplay 为 true 时把历史 assistant 消息的 reasoning_content
 	// 原样回传（DeepSeek 规范：带 tools 时必须回传，否则 400）。
 	ReasoningReplay bool
+	// OfficialStrict 为 true 时按 DeepSeek 官方语义构造上游请求：
+	// 默认 thinking enabled/high、官方 effort 映射、严格 tool_choice 校验。
+	OfficialStrict bool
 	// EffortProfile 是该模型声明的思考档位（来自 /models 的 reasoning 字段）。
 	// Known=false 时档位收敛退回全局三档逻辑，与旧行为一致。
 	EffortProfile EffortProfile
@@ -575,6 +579,134 @@ func isPortalDomain(domain string) bool {
 	}
 }
 
+// ErrToolChoiceConflictsWithThinking 表示客户端在思考模式下要求了官方不支持的
+// tool_choice（required 或指定函数）。DeepSeek 官方会返回 400。
+var ErrToolChoiceConflictsWithThinking = errors.New("思考模式下不支持 tool_choice=required 或指定函数；请改用 auto，或显式关闭思考（thinking.type=disabled）")
+
+// NormalizeDeepSeekEffort 按官方 Chat Completions 枚举收敛档位。
+// 官方别名：minimal→low、medium/xhigh→high、ultra→max；none 关闭思考。
+func NormalizeDeepSeekEffort(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "none":
+		return "none"
+	case "minimal", "low":
+		return "low"
+	case "medium", "xhigh", "high":
+		return "high"
+	case "max", "ultra":
+		return "max"
+	}
+	return ""
+}
+
+// ThinkingEnabled 按官方优先级判断这次请求是否要求思考。
+// thinking 对象存在时以它为准；否则 effort 决定；都没传时严格模式按官方默认开启。
+func ThinkingEnabled(opts ChatOptions) bool {
+	if opts.Thinking != nil {
+		switch strings.ToLower(strings.TrimSpace(fmt.Sprint(opts.Thinking["type"]))) {
+		case "disabled", "none", "off":
+			return false
+		case "enabled", "adaptive":
+			return true
+		}
+	}
+	effort := strings.TrimSpace(opts.ReasoningEffort)
+	if effort == "" && opts.Reasoning != nil {
+		if raw, ok := opts.Reasoning["effort"]; ok {
+			effort = strings.TrimSpace(fmt.Sprint(raw))
+		}
+	}
+	switch strings.ToLower(effort) {
+	case "none", "disabled", "off":
+		return false
+	case "":
+		return opts.OfficialStrict
+	default:
+		return true
+	}
+}
+
+// ValidateOfficialToolChoice 在严格模式下拒绝思考 + required/指定函数。
+func ValidateOfficialToolChoice(opts ChatOptions) error {
+	if !opts.OfficialStrict || !ThinkingEnabled(opts) {
+		return nil
+	}
+	switch v := opts.ToolChoice.(type) {
+	case string:
+		if strings.EqualFold(strings.TrimSpace(v), "required") {
+			return ErrToolChoiceConflictsWithThinking
+		}
+	case map[string]any:
+		if strings.EqualFold(strings.TrimSpace(fmt.Sprint(v["type"])), "function") {
+			return ErrToolChoiceConflictsWithThinking
+		}
+	}
+	return nil
+}
+
+// NormalizeToolChoiceOfficial 保留官方支持的 none/auto/required 与指定函数对象。
+func NormalizeToolChoiceOfficial(value any) any {
+	switch v := value.(type) {
+	case nil:
+		return nil
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" || trimmed == "<nil>" {
+			return nil
+		}
+		return trimmed
+	case map[string]any:
+		typ := strings.ToLower(strings.TrimSpace(fmt.Sprint(v["type"])))
+		switch typ {
+		case "auto", "none", "required":
+			return typ
+		case "function":
+			return v
+		}
+		return v
+	}
+	return nil
+}
+
+// applyOfficialReasoningFields 按官方字段构造 thinking / reasoning_effort。
+func applyOfficialReasoningFields(body map[string]any, opts ChatOptions) {
+	effort := strings.TrimSpace(opts.ReasoningEffort)
+	if effort == "" && opts.Reasoning != nil {
+		if raw, ok := opts.Reasoning["effort"]; ok {
+			effort = strings.TrimSpace(fmt.Sprint(raw))
+		}
+	}
+	effort = NormalizeDeepSeekEffort(effort)
+
+	thinkingType := ""
+	if opts.Thinking != nil {
+		thinkingType = strings.ToLower(strings.TrimSpace(fmt.Sprint(opts.Thinking["type"])))
+	}
+	switch thinkingType {
+	case "disabled", "none", "off":
+		body["thinking"] = map[string]any{"type": "disabled"}
+		return
+	case "enabled", "adaptive":
+		body["thinking"] = map[string]any{"type": "enabled"}
+		if effort == "" || effort == "none" {
+			effort = "high"
+		}
+	default:
+		if effort == "" {
+			// 官方默认：未传 thinking/effort ⇒ 开启、high。
+			body["thinking"] = map[string]any{"type": "enabled"}
+			effort = "high"
+		}
+		if effort == "none" {
+			body["reasoning_effort"] = "none"
+			return
+		}
+	}
+	if effort != "" {
+		body["reasoning_effort"] = effort
+	}
+}
+
 // NormalizeToolChoice 将 OpenAI 风格 tool_choice 转为 CodeBuddy protocol_direct 接受的字符串。
 // 对象形式会导致上游 11101（tool_choice 类型不匹配）。
 //
@@ -624,6 +756,10 @@ func EffectiveToolChoice(value any, opts ChatOptions) any {
 //	这与官方「thinking mode 默认开启、默认 high」不符 ——
 //	上游这条 relay 在缺省时并没有打开思考，所以**必须显式传**。
 func ApplyReasoningFields(body map[string]any, opts ChatOptions) {
+	if opts.OfficialStrict {
+		applyOfficialReasoningFields(body, opts)
+		return
+	}
 	// 对象形式原样透传（部分模型可能认），但不再作为「是否发 reasoning_effort」的开关。
 	if opts.Reasoning != nil {
 		body["reasoning"] = opts.Reasoning
@@ -891,9 +1027,6 @@ func canReuseMessages(messages []map[string]any, keepSystem bool, strip *StripCo
 			if _, isStr := v.(string); !isStr {
 				return false
 			}
-			if v == "" {
-				return false // 重建路径不写空串
-			}
 		}
 	}
 	return true
@@ -915,6 +1048,19 @@ func canReuseMessages(messages []map[string]any, keepSystem bool, strip *StripCo
 // 剥离发生在 trim 判空**之后**：剥空的 system 仍会作为空 content 消息保留，
 // 不会被这里丢弃 —— 实测上游接受空 system，且保留它可避免 global 站补
 // canonical 的兜底注入。
+func hasAnyTools(tools any) bool {
+	switch v := tools.(type) {
+	case nil:
+		return false
+	case []map[string]any:
+		return len(v) > 0
+	case []any:
+		return len(v) > 0
+	default:
+		return true
+	}
+}
+
 func EnsureUpstreamMessagesWith(messages []map[string]any, keepSystem bool, strip *StripConfig, report *StripReport) []map[string]any {
 	return EnsureUpstreamMessagesWithReplay(messages, keepSystem, strip, report, true)
 }
@@ -982,7 +1128,7 @@ func EnsureUpstreamMessagesWithReplay(messages []map[string]any, keepSystem bool
 		// system 与 assistant 正文），所以它既不参与剥离，也不该被剥离影响。
 		if reasoningReplay && role == "assistant" {
 			if thinking, ok := message["reasoning_content"]; ok {
-				if text, ok := thinking.(string); ok && text != "" {
+				if text, ok := thinking.(string); ok {
 					item["reasoning_content"] = text
 				}
 			}
@@ -1130,13 +1276,17 @@ func flattenContent(content any) any {
 
 func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error) {
 	started := time.Now()
+	if err := ValidateOfficialToolChoice(opts); err != nil {
+		return Result{}, err
+	}
 	model := strings.TrimSpace(opts.Model)
 	if model == "" {
 		model = "auto"
 	}
 	// CodeBuddy protocol_direct 拒绝非流式 chat（11101）。始终上游流式；
 	// 需要 JSON 的调用方仍通过 readSSE 聚合成 Turn。
-	messages := EnsureUpstreamMessagesWithReplay(opts.Messages, opts.KeepSystem, opts.Strip, opts.StripReport, opts.ReasoningReplay)
+	replayReasoning := opts.ReasoningReplay && hasAnyTools(opts.Tools)
+	messages := EnsureUpstreamMessagesWithReplay(opts.Messages, opts.KeepSystem, opts.Strip, opts.StripReport, replayReasoning)
 	// 临时开关：system 原样保留，同时复制一份进第一条 user。
 	// 放在剥离之后 —— 确保复制的是已剥离干净的版本，否则 user 副本
 	// 会带上刚删掉的指纹，等于让剥离白做。
@@ -1203,11 +1353,12 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 		body["top_p"] = *opts.TopP
 	}
 	if opts.MaxCompletionTokens > 0 {
-		// 上游协议只保证识别 max_tokens；保留同值的新字段以兼容其他网关。
 		body["max_tokens"] = opts.MaxCompletionTokens
-		body["max_completion_tokens"] = opts.MaxCompletionTokens
+		if !opts.OfficialStrict {
+			body["max_completion_tokens"] = opts.MaxCompletionTokens
+		}
 	}
-	if opts.Tools != nil {
+	if hasAnyTools(opts.Tools) {
 		// 客户端可能送来「裸属性字典」形状的 parameters（顶层直接是属性名、
 		// required:true 写在属性里）。这种定义上游会以 400 code 11129
 		// 「invalid function call parameters」拒收——实测 automation_task_create
@@ -1219,7 +1370,11 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 			body["tools"] = opts.Tools
 		}
 	}
-	if choice := EffectiveToolChoice(opts.ToolChoice, opts); choice != nil {
+	if opts.OfficialStrict {
+		if choice := NormalizeToolChoiceOfficial(opts.ToolChoice); choice != nil {
+			body["tool_choice"] = choice
+		}
+	} else if choice := EffectiveToolChoice(opts.ToolChoice, opts); choice != nil {
 		body["tool_choice"] = choice
 	}
 	ApplyReasoningFields(body, opts)

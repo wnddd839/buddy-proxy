@@ -28,6 +28,7 @@
 | `CODEBUDDY_PROXY_REASONING_CACHE_OFF` | `0` | 关掉网关侧 thinking 缓存（跳过式）。默认开启：客户端丢 `reasoning_content` 时按 `(site, session, tool_call_id/content hash)` 补回；关掉后只依赖客户端回传 |
 | `CODEBUDDY_PROXY_CONTEXT_CALIBRATION` | `0` | **上下文校准**（内部实现为 Plan-First 两段式）开关。开启后带 tools 的请求先跑一次只出 JSON 计划的调用，再执行；计划失败自动回退单段。管理台 06 面板可热切换 |
 | `CODEBUDDY_PROXY_CONTEXT_CALIBRATION_EFFORT` | `low` | 上下文校准计划段的 `reasoning_effort`：`low` / `high` / `max`。执行段仍用客户端原值 |
+| `CODEBUDDY_PROXY_DEEPSEEK_OFFICIAL_STRICT` | `1` | **DeepSeek 官方严格模式**（默认开启）。开启后上游请求按官方语义：未指定时默认 `thinking enabled + high`；`required`/指定函数 + 思考直接 400；Chat 只发 `max_tokens`，不发 `reasoning` 对象；`tools` 为空时省略字段。关闭回退 CodeBuddy/WorkBuddy 兼容 |
 | `CODEBUDDY_PROXY_STALL_TIMEOUT_MS` | `600000` | 上游流「连续无字节」看门狗：首字节前阈值。收到任意字节后切到 `STALL_AFTER_FIRST_BYTE_MS`。非正值/非法回退默认 |
 | `CODEBUDDY_PROXY_STALL_AFTER_FIRST_BYTE_MS` | `600000` | 首字节（含 thinking / 心跳）后的看门狗阈值。长思考静默不被误杀；不是总时长上限 |
 | `CODEBUDDY_PROXY_SYSTEM_PROMPT_MODE` | `auto` | system 提示词策略 `auto` / `keep` / `fold`，管理台 06 面板可热切换并写回本文件 |

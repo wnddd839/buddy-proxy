@@ -73,7 +73,7 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
   // spStripAssistant / spEchoUser）。提交中禁用全部开关，避免连点
   // 造成「界面显示 A、服务端实际 B」的分叉。
   const [switchingStrip, setSwitchingStrip] = useState<
-    'strip' | 'stripAssistant' | 'echoUser' | 'contextCalibration' | 'contextCalibrationEffort' | null
+    'strip' | 'stripAssistant' | 'echoUser' | 'contextCalibration' | 'contextCalibrationEffort' | 'deepSeekOfficialStrict' | null
   >(null);
 
   const [viewTab, setViewTab] = useState<'realtime' | 'history'>('realtime');
@@ -329,6 +329,35 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
           'success',
         );
       }
+      await readAfterWrite();
+    } catch (e: unknown) {
+      showToast(e instanceof Error ? e.message : String(e), 'error');
+      await readAfterWrite();
+    } finally {
+      setSwitchingStrip(null);
+    }
+  };
+
+  const handleSwitchDeepSeekOfficialStrict = async (value: boolean) => {
+    if (switchingStrip) return;
+    setSwitchingStrip('deepSeekOfficialStrict');
+    overviewSeqRef.current++;
+    try {
+      const data = await apiRequest<{ deepSeekOfficialStrict?: boolean }>(
+        '/direct-admin/api/system-prompt',
+        { method: 'POST', body: JSON.stringify({ deepSeekOfficialStrict: value }) },
+      );
+      setOverview((prev) =>
+        prev
+          ? { ...prev, deepSeekOfficialStrict: data.deepSeekOfficialStrict ?? prev.deepSeekOfficialStrict }
+          : prev,
+      );
+      showToast(
+        value
+          ? 'DeepSeek 官方严格模式已开启（默认 thinking enabled + high；required/指定函数 + 思考直接 400）'
+          : 'DeepSeek 官方严格模式已关闭（回退 CodeBuddy/WorkBuddy 兼容）',
+        'success',
+      );
       await readAfterWrite();
     } catch (e: unknown) {
       showToast(e instanceof Error ? e.message : String(e), 'error');
@@ -744,6 +773,20 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
               onChange={(e) => handleSwitchStrip('echoUser', e.target.checked)}
             />
             额外把 system 复制进 user（实验）
+          </label>
+          <label
+            className="inline-flex items-center gap-2 text-xs text-[var(--fg-2)] cursor-pointer"
+            title="开启后上游请求按 DeepSeek 官方语义：客户端未指定时默认 thinking enabled + high；required/指定函数 + 思考直接 400；只发 max_tokens。关闭回退 CodeBuddy/WorkBuddy 兼容。"
+          >
+            <input
+              id="spDeepSeekOfficialStrict"
+              type="checkbox"
+              className="accent-[var(--accent)]"
+              checked={overview?.deepSeekOfficialStrict === true}
+              disabled={!overview || switchingStrip !== null}
+              onChange={(e) => handleSwitchDeepSeekOfficialStrict(e.target.checked)}
+            />
+            DeepSeek 官方严格模式
           </label>
           <label
             className="inline-flex items-center gap-2 text-xs text-[var(--fg-2)] cursor-pointer"

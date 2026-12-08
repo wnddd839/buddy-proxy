@@ -14,6 +14,7 @@ type contextCalibrationState struct {
 	EchoUser                 *bool  `json:"echoUser"`
 	ContextCalibration       *bool  `json:"contextCalibration"`
 	ContextCalibrationEffort string `json:"contextCalibrationEffort"`
+	DeepSeekOfficialStrict   *bool  `json:"deepSeekOfficialStrict"`
 }
 
 func readContextCalibrationState(t *testing.T, srv *Server) contextCalibrationState {
@@ -27,6 +28,31 @@ func readContextCalibrationState(t *testing.T, srv *Server) contextCalibrationSt
 		t.Fatal(err)
 	}
 	return got
+}
+
+func TestSystemPromptDeepSeekOfficialStrictAPIRoundTrip(t *testing.T) {
+	srv := systemPromptTestServer(t)
+	got := readContextCalibrationState(t, srv)
+	if got.DeepSeekOfficialStrict == nil {
+		t.Fatal("缺少 deepSeekOfficialStrict 字段")
+	}
+	rec := doAdminRequest(t, srv, http.MethodPost, "/direct-admin/api/system-prompt",
+		`{"deepSeekOfficialStrict":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("开启失败 %d: %s", rec.Code, rec.Body.String())
+	}
+	got = readContextCalibrationState(t, srv)
+	if got.DeepSeekOfficialStrict == nil || !*got.DeepSeekOfficialStrict {
+		t.Fatalf("开启后应为 true，实际 %v", got.DeepSeekOfficialStrict)
+	}
+	if rec := doAdminRequest(t, srv, http.MethodPost, "/direct-admin/api/system-prompt",
+		`{"deepSeekOfficialStrict":false}`); rec.Code != http.StatusOK {
+		t.Fatalf("关闭失败 %d", rec.Code)
+	}
+	got = readContextCalibrationState(t, srv)
+	if got.DeepSeekOfficialStrict == nil || *got.DeepSeekOfficialStrict {
+		t.Fatalf("关闭后应为 false，实际 %v", got.DeepSeekOfficialStrict)
+	}
 }
 
 func TestSystemPromptContextCalibrationAPIRoundTrip(t *testing.T) {

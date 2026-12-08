@@ -580,8 +580,10 @@ describe('浏览器验证修复', () => {
 
 describe('Plan-First 实验开关', () => {
   it('06 面板包含 planFirst 勾选与档位选择，类型包含字段', () => {
+    expect(systemPrompt).toContain('spDeepSeekOfficialStrict');
     expect(systemPrompt).toContain('spContextCalibration');
     expect(systemPrompt).toContain('contextCalibrationEffort');
+    expect(apiTypes).toContain('deepSeekOfficialStrict');
     expect(apiTypes).toContain('contextCalibration');
   });
 });

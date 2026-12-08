@@ -103,15 +103,15 @@ func TestReasoningReplayOnlyOnAssistant(t *testing.T) {
 	}
 }
 
-// 空串不注入：上游对空 reasoning_content 的行为未测，不制造噪声。
-func TestReasoningReplaySkipsEmptyThinking(t *testing.T) {
+// 严格官方语义：带 tools 时历史原样回放，空串也保留。
+func TestReasoningReplayPreservesEmptyThinking(t *testing.T) {
 	msgs := []map[string]any{
 		{"role": "assistant", "content": "hi", "reasoning_content": ""},
 	}
 	out := EnsureUpstreamMessagesWithReplay(msgs, true, nil, nil, true)
 	for _, m := range out {
-		if _, ok := m["reasoning_content"]; ok {
-			t.Fatal("空 reasoning_content 不该被注入")
+		if got, ok := m["reasoning_content"]; !ok || got != "" {
+			t.Fatalf("空 reasoning_content 应保留为空串，实际 ok=%v got=%v", ok, got)
 		}
 	}
 }

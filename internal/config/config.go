@@ -133,6 +133,10 @@ type Config struct {
 	// 零值 = 开启：客户端已回传 reasoning_content 时缓存只是兜底，
 	// 客户端丢字段时用它把历史 thinking 补回去。
 	ReasoningCacheDisabled bool
+	// DeepSeekOfficialStrict 是「DeepSeek 官方严格模式」（默认开启）。
+	// 开启后上游请求按官方语义构造：默认 thinking enabled/high、官方 effort、
+	// required/指定函数 + 思考直接 400、只发 max_tokens。
+	DeepSeekOfficialStrict bool
 	// PlanFirst 是「上下文校准」开关（默认关闭）。
 	// 对外名称：上下文校准（Context Calibration）；内部实现是两段式 Plan-First。
 	PlanFirst bool
@@ -212,6 +216,7 @@ func Load() Config {
 		SystemPromptMode:           NormalizeSystemPromptMode(firstEnv("CODEBUDDY_PROXY_SYSTEM_PROMPT_MODE")),
 		ReasoningReplayDisabled:    envBool("CODEBUDDY_PROXY_REASONING_REPLAY_OFF", "", false),
 		ReasoningCacheDisabled:     envBool("CODEBUDDY_PROXY_REASONING_CACHE_OFF", "", false),
+		DeepSeekOfficialStrict:     envBool("CODEBUDDY_PROXY_DEEPSEEK_OFFICIAL_STRICT", "", true),
 		PlanFirst:                  envBool("CODEBUDDY_PROXY_CONTEXT_CALIBRATION", "CODEBUDDY_PROXY_PLAN_FIRST", false),
 		PlanFirstEffort:            NormalizePlanFirstEffort(envOr("CODEBUDDY_PROXY_CONTEXT_CALIBRATION_EFFORT", "CODEBUDDY_PROXY_PLAN_FIRST_EFFORT", "low")),
 		// 两个都是「跳过式」开关：只有显式写 0/false 才关闭剥离。
