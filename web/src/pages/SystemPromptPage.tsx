@@ -73,7 +73,7 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
   // spStripAssistant / spEchoUser）。提交中禁用全部开关，避免连点
   // 造成「界面显示 A、服务端实际 B」的分叉。
   const [switchingStrip, setSwitchingStrip] = useState<
-    'strip' | 'stripAssistant' | 'echoUser' | 'planFirst' | 'planFirstEffort' | null
+    'strip' | 'stripAssistant' | 'echoUser' | 'contextCalibration' | 'contextCalibrationEffort' | null
   >(null);
 
   const [viewTab, setViewTab] = useState<'realtime' | 'history'>('realtime');
@@ -292,17 +292,17 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
     }
   };
 
-  const handleSwitchPlanFirst = async (
-    patch: { planFirst?: boolean; planFirstEffort?: 'low' | 'high' | 'max' },
+  const handleSwitchContextCalibration = async (
+    patch: { contextCalibration?: boolean; contextCalibrationEffort?: 'low' | 'high' | 'max' },
   ) => {
     if (switchingStrip) return;
-    const which = patch.planFirst !== undefined ? 'planFirst' : 'planFirstEffort';
+    const which = patch.contextCalibration !== undefined ? 'contextCalibration' : 'contextCalibrationEffort';
     setSwitchingStrip(which);
     overviewSeqRef.current++;
     try {
       const data = await apiRequest<{
-        planFirst?: boolean;
-        planFirstEffort?: 'low' | 'high' | 'max';
+        contextCalibration?: boolean;
+        contextCalibrationEffort?: 'low' | 'high' | 'max';
       }>('/direct-admin/api/system-prompt', {
         method: 'POST',
         body: JSON.stringify(patch),
@@ -311,21 +311,21 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
         prev
           ? {
               ...prev,
-              planFirst: data.planFirst ?? prev.planFirst,
-              planFirstEffort: data.planFirstEffort ?? prev.planFirstEffort,
+              contextCalibration: data.contextCalibration ?? prev.contextCalibration,
+              contextCalibrationEffort: data.contextCalibrationEffort ?? prev.contextCalibrationEffort,
             }
           : prev,
       );
-      if (patch.planFirst !== undefined) {
+      if (patch.contextCalibration !== undefined) {
         showToast(
-          patch.planFirst
-            ? '先计划再执行已开启（每个带工具的请求多一次计划调用）'
-            : '先计划再执行已关闭',
+          patch.contextCalibration
+            ? '上下文校准已开启（每个带工具的请求多一次计划调用）'
+            : '上下文校准已关闭',
           'success',
         );
       } else {
         showToast(
-          `计划档位已切换：${data.planFirstEffort ?? patch.planFirstEffort}`,
+          `校准档位已切换：${data.contextCalibrationEffort ?? patch.contextCalibrationEffort}`,
           'success',
         );
       }
@@ -747,30 +747,30 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
           </label>
           <label
             className="inline-flex items-center gap-2 text-xs text-[var(--fg-2)] cursor-pointer"
-            title="实验开关。开启后，带工具的请求会先发一次只出 JSON 计划的调用，再执行；计划段失败会自动回退为普通单段请求。默认关闭。"
+            title="先写一份 JSON 计划，再按计划执行（内部称 Plan-First）。开启后，带工具的请求会多一次计划调用；计划段失败会自动回退为普通单段请求。默认关闭。"
           >
             <input
-              id="spPlanFirst"
+              id="spContextCalibration"
               type="checkbox"
               className="accent-[var(--accent)]"
-              checked={overview?.planFirst === true}
+              checked={overview?.contextCalibration === true}
               disabled={!overview || switchingStrip !== null}
-              onChange={(e) => handleSwitchPlanFirst({ planFirst: e.target.checked })}
+              onChange={(e) => handleSwitchContextCalibration({ contextCalibration: e.target.checked })}
             />
-            先计划再执行（实验）
+            上下文校准
           </label>
           <label
             className="inline-flex items-center gap-2 text-xs text-[var(--fg-2)]"
-            title="计划段的 reasoning_effort；执行段仍用客户端原值。"
+            title="上下文校准计划段的 reasoning_effort；执行段仍用客户端原值。"
           >
-            计划档位
+            校准档位
             <select
-              id="spPlanFirstEffort"
-              value={overview?.planFirstEffort || 'low'}
+              id="spContextCalibrationEffort"
+              value={overview?.contextCalibrationEffort || 'low'}
               disabled={!overview || switchingStrip !== null}
               onChange={(e) =>
-                handleSwitchPlanFirst({
-                  planFirstEffort: e.target.value as 'low' | 'high' | 'max',
+                handleSwitchContextCalibration({
+                  contextCalibrationEffort: e.target.value as 'low' | 'high' | 'max',
                 })
               }
               className="ds-input px-1.5 py-0.5 text-xs"

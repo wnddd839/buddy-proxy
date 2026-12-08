@@ -11,6 +11,11 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/provider"
 )
 
+const (
+	reasoningCacheMaxEntryBytes = 64 << 10 // 单条 thinking 上限 64KB
+	reasoningCacheMaxBytes      = 64 << 20 // 总内存上限 64MB
+)
+
 // reasoningCache 保存上游返回过的 thinking，用于在客户端丢掉
 // reasoning_content 时把它补回历史。
 //
@@ -20,23 +25,28 @@ import (
 //
 // key 分两类：
 //   - tool:<tool_call_id>  —— 工具轮，ID 由上游生成，最可靠；
-//   - content:<fnv64(text)> —— 没有工具调用的 assistant 轮次，用正文指纹。
+//   - content:<fnv64(text+prevHash)> —— 无工具调用的 assistant 轮次，
+//     带上一轮消息指纹，避免同一句 "Done." 在多轮里互相覆盖。
 //
 // 只注入 assistant 消息；已有非空 reasoning_content 不覆盖；不带 tools 的
 // 请求不注入（官方明确不拼上下文，注入只会白烧 token）。
 type reasoningCache struct {
-	mu      sync.Mutex
-	entries map[string]reasoningEntry
-	max     int
-	ttl     time.Duration
-	now     func() time.Time
-	hits    atomic.Int64
-	misses  atomic.Int64
+	mu       sync.Mutex
+	entries  map[string]reasoningEntry
+	bytes    int
+	max      int
+	maxBytes int
+	ttl      time.Duration
+	now      func() time.Time
+	hits     atomic.Int64
+	misses   atomic.Int64
 }
 
 type reasoningEntry struct {
 	thinking  string
+	size      int
 	createdAt time.Time
+	lastUsed  time.Time
 	expiresAt time.Time
 }
 
@@ -44,6 +54,7 @@ type reasoningCacheStats struct {
 	Hits    int64 `json:"hits"`
 	Misses  int64 `json:"misses"`
 	Entries int   `json:"entries"`
+	Bytes   int   `json:"bytes"`
 }
 
 func newReasoningCache(max int, ttl time.Duration) *reasoningCache {
@@ -54,10 +65,11 @@ func newReasoningCache(max int, ttl time.Duration) *reasoningCache {
 		ttl = 45 * time.Minute
 	}
 	return &reasoningCache{
-		entries: map[string]reasoningEntry{},
-		max:     max,
-		ttl:     ttl,
-		now:     time.Now,
+		entries:  map[string]reasoningEntry{},
+		max:      max,
+		maxBytes: reasoningCacheMaxBytes,
+		ttl:      ttl,
+		now:      time.Now,
 	}
 }
 
@@ -71,9 +83,20 @@ func reasoningNamespace(site, sessionKey string) string {
 	return site + "\x00" + sessionKey
 }
 
-func reasoningContentKey(text string) string {
+func reasoningContentKey(text, prevHash string) string {
 	h := fnv.New64a()
-	_, _ = h.Write([]byte(text))
+	_, _ = h.Write([]byte(strings.TrimSpace(text)))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(prevHash))
+	return fmt.Sprintf("%d", h.Sum64())
+}
+
+func messageFingerprint(m map[string]any) string {
+	if m == nil {
+		return ""
+	}
+	h := fnv.New64a()
+	fmt.Fprintf(h, "%v\x00%v\x00%v", m["role"], m["content"], m["tool_call_id"])
 	return fmt.Sprintf("%d", h.Sum64())
 }
 
@@ -81,20 +104,33 @@ func (c *reasoningCache) put(sessionKey, sub, thinking string) {
 	if c == nil || sessionKey == "" || thinking == "" {
 		return
 	}
+	size := len(thinking)
+	if size > reasoningCacheMaxEntryBytes {
+		return
+	}
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.entries) >= c.max {
-		c.pruneLocked(now)
-		if len(c.entries) >= c.max {
-			c.evictOldestLocked()
-		}
+	key := reasoningCacheKey(sessionKey, sub)
+	if old, ok := c.entries[key]; ok {
+		c.bytes -= old.size
+		delete(c.entries, key)
 	}
-	c.entries[reasoningCacheKey(sessionKey, sub)] = reasoningEntry{
+	c.pruneLocked(now)
+	for (len(c.entries) >= c.max || c.bytes+size > c.maxBytes) && len(c.entries) > 0 {
+		c.evictOldestLocked()
+	}
+	if c.bytes+size > c.maxBytes {
+		return
+	}
+	c.entries[key] = reasoningEntry{
 		thinking:  thinking,
+		size:      size,
 		createdAt: now,
+		lastUsed:  now,
 		expiresAt: now.Add(c.ttl),
 	}
+	c.bytes += size
 }
 
 func (c *reasoningCache) get(sessionKey, sub string) (string, bool) {
@@ -108,13 +144,15 @@ func (c *reasoningCache) get(sessionKey, sub string) (string, bool) {
 	e, ok := c.entries[key]
 	if !ok || !now.Before(e.expiresAt) {
 		if ok {
+			c.bytes -= e.size
 			delete(c.entries, key)
 		}
 		c.misses.Add(1)
 		return "", false
 	}
-	// 命中后滑动续期：活跃会话的 thinking 不该在 45 分钟内被清掉。
+	// 命中后滑动续期；eviction 按 lastUsed，活跃长会话不会被优先淘汰。
 	e.expiresAt = now.Add(c.ttl)
+	e.lastUsed = now
 	c.entries[key] = e
 	c.hits.Add(1)
 	return e.thinking, true
@@ -123,6 +161,7 @@ func (c *reasoningCache) get(sessionKey, sub string) (string, bool) {
 func (c *reasoningCache) pruneLocked(now time.Time) {
 	for k, e := range c.entries {
 		if !now.Before(e.expiresAt) {
+			c.bytes -= e.size
 			delete(c.entries, k)
 		}
 	}
@@ -132,18 +171,24 @@ func (c *reasoningCache) evictOldestLocked() {
 	var oldestKey string
 	var oldest time.Time
 	for k, e := range c.entries {
-		if oldestKey == "" || e.createdAt.Before(oldest) {
+		used := e.lastUsed
+		if used.IsZero() {
+			used = e.createdAt
+		}
+		if oldestKey == "" || used.Before(oldest) {
 			oldestKey = k
-			oldest = e.createdAt
+			oldest = used
 		}
 	}
 	if oldestKey != "" {
+		c.bytes -= c.entries[oldestKey].size
 		delete(c.entries, oldestKey)
 	}
 }
 
 // rememberTurn 把一次成功回合的 thinking 写入缓存。
-func (c *reasoningCache) rememberTurn(sessionKey string, turn provider.Turn) {
+// prevHash 是这次响应之前最后一条消息的指纹，用来区分重复正文的轮次。
+func (c *reasoningCache) rememberTurn(sessionKey string, turn provider.Turn, prevHash string) {
 	if c == nil || sessionKey == "" || turn.Thinking == "" {
 		return
 	}
@@ -153,7 +198,7 @@ func (c *reasoningCache) rememberTurn(sessionKey string, turn provider.Turn) {
 		}
 	}
 	if text := strings.TrimSpace(turn.Text); text != "" {
-		c.put(sessionKey, "content:"+reasoningContentKey(text), turn.Thinking)
+		c.put(sessionKey, "content:"+reasoningContentKey(text, prevHash), turn.Thinking)
 	}
 }
 
@@ -162,7 +207,7 @@ func (c *reasoningCache) hydrateMessages(sessionKey string, messages []map[strin
 	if c == nil || sessionKey == "" || !hasTools {
 		return
 	}
-	for _, m := range messages {
+	for i, m := range messages {
 		if fmt.Sprint(m["role"]) != "assistant" {
 			continue
 		}
@@ -176,7 +221,11 @@ func (c *reasoningCache) hydrateMessages(sessionKey string, messages []map[strin
 			continue
 		}
 		if text, ok := m["content"].(string); ok {
-			if thinking, ok := c.get(sessionKey, "content:"+reasoningContentKey(text)); ok {
+			prevHash := ""
+			if i > 0 {
+				prevHash = messageFingerprint(messages[i-1])
+			}
+			if thinking, ok := c.get(sessionKey, "content:"+reasoningContentKey(text, prevHash)); ok {
 				m["reasoning_content"] = thinking
 			}
 		}
@@ -189,12 +238,27 @@ func (c *reasoningCache) stats() reasoningCacheStats {
 	}
 	c.mu.Lock()
 	n := len(c.entries)
+	bytes := c.bytes
 	c.mu.Unlock()
 	return reasoningCacheStats{
 		Hits:    c.hits.Load(),
 		Misses:  c.misses.Load(),
 		Entries: n,
+		Bytes:   bytes,
 	}
+}
+
+// cloneMessages 做浅拷贝，缓存注入只改副本，不污染调用方消息/跨站重试。
+func cloneMessages(in []map[string]any) []map[string]any {
+	out := make([]map[string]any, len(in))
+	for i, m := range in {
+		c := make(map[string]any, len(m)+1)
+		for k, v := range m {
+			c[k] = v
+		}
+		out[i] = c
+	}
+	return out
 }
 
 // hasTools 判断请求是否真的带了工具。空数组按「没带」处理。

@@ -401,6 +401,15 @@ func (s *Service) SetPlanFirstEffort(effort string) config.Config {
 	})
 }
 
+// SetContextCalibration / SetContextCalibrationEffort 是对外名称「上下文校准」的入口。
+func (s *Service) SetContextCalibration(on bool) config.Config {
+	return s.SetPlanFirst(on)
+}
+
+func (s *Service) SetContextCalibrationEffort(effort string) config.Config {
+	return s.SetPlanFirstEffort(effort)
+}
+
 // SetTokFingerprintEnabled 热切换分词器指纹检测（默认开）。
 func (s *Service) SetTokFingerprintEnabled(on bool) config.Config {
 	return s.updateConfig(func(c *config.Config) {
@@ -566,9 +575,16 @@ func (s *Service) chatOptionsFromAccount(account accounts.Account, opts Complete
 	if product == "workbuddy" || baseURL == "" {
 		baseURL = config.ProductPortalBaseURL(site, product)
 	}
+	messages := opts.Messages
+	if s.reasoning != nil && !s.Config().ReasoningReplayDisabled && !s.Config().ReasoningCacheDisabled &&
+		opts.SessionKey != "" && hasTools(opts.Tools) {
+		// 在副本上注入：不污染调用方消息，也不把旧站点的 thinking 带到路由 fallback。
+		messages = cloneMessages(opts.Messages)
+		s.reasoning.hydrateMessages(reasoningNamespace(site, opts.SessionKey), messages, true)
+	}
 	return provider.ChatOptions{
 		Model:               opts.Model,
-		Messages:            opts.Messages,
+		Messages:            messages,
 		Stream:              opts.Stream,
 		Tools:               opts.Tools,
 		ToolChoice:          opts.ToolChoice,
@@ -874,11 +890,6 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 	// TestCompleteFromPoolFillsInboundIO 会立刻抓到。
 	ensureIO(opts)
 	primeInboundIO(opts)
-	if s.reasoning != nil && !s.Config().ReasoningCacheDisabled && opts.SessionKey != "" {
-		// 放在 inbound IO 统计之后：补回的 thinking 不是客户端输入，不该计入 In。
-		cacheSession := reasoningNamespace(config.NormalizeSite(site), opts.SessionKey)
-		s.reasoning.hydrateMessages(cacheSession, opts.Messages, hasTools(opts.Tools))
-	}
 	selection, err := s.Pool.Select(accounts.SelectOptions{
 		AccountID:     opts.AccountID,
 		Site:          site,
@@ -1098,9 +1109,12 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 		s.Pins.Remember(pinKey, account.ID)
 	}
 	s.recordSystemPromptAttempt(opts, account, site, att, nil, false)
-	if s.reasoning != nil && !s.Config().ReasoningCacheDisabled && opts.SessionKey != "" {
-		cacheSession := reasoningNamespace(config.NormalizeSite(site), opts.SessionKey)
-		s.reasoning.rememberTurn(cacheSession, result.Turn)
+	if s.reasoning != nil && !s.Config().ReasoningReplayDisabled && !s.Config().ReasoningCacheDisabled && opts.SessionKey != "" {
+		prevHash := ""
+		if n := len(opts.Messages); n > 0 {
+			prevHash = messageFingerprint(opts.Messages[n-1])
+		}
+		s.reasoning.rememberTurn(reasoningNamespace(config.NormalizeSite(site), opts.SessionKey), result.Turn, prevHash)
 	}
 	// 实际发给上游的模型：opts.Model 此时已是改写后的值（模型路由 / 标题改写）。
 	// 与客户端请求的模型不同时才有意义，Server 层据此记 routedModel。

@@ -85,3 +85,60 @@ func TestResponsesMissingReasoningStaysMissing(t *testing.T) {
 		t.Fatal("没有 reasoning item 时不能凭空造字段")
 	}
 }
+
+// 空的 user message 不产出 chat message，但必须切断 reasoning 配对。
+func TestResponsesReasoningDoesNotCrossEmptyUser(t *testing.T) {
+	raw := `{"model":"auto","input":[
+		{"type":"reasoning","id":"rs_1","content":[{"type":"reasoning_text","text":"旧思考"}]},
+		{"type":"message","role":"user","content":""},
+		{"type":"function_call","call_id":"call_1","name":"shell","arguments":"{}"}
+	]}`
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+		t.Fatal(err)
+	}
+	messages, _, _ := req.ToMessages()
+	if len(messages) != 1 {
+		t.Fatalf("messages=%d: %+v", len(messages), messages)
+	}
+	if _, ok := messages[0]["reasoning_content"]; ok {
+		t.Fatal("空 user 之后的 assistant 不能拿到之前的 reasoning")
+	}
+}
+
+// item_reference 跳过时同样切断配对。
+func TestResponsesReasoningDoesNotCrossItemReference(t *testing.T) {
+	raw := `{"model":"auto","input":[
+		{"type":"reasoning","id":"rs_1","content":[{"type":"reasoning_text","text":"旧思考"}]},
+		{"type":"item_reference","id":"ref_1"},
+		{"type":"function_call","call_id":"call_1","name":"shell","arguments":"{}"}
+	]}`
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+		t.Fatal(err)
+	}
+	messages, _, _ := req.ToMessages()
+	if len(messages) != 1 {
+		t.Fatalf("messages=%d: %+v", len(messages), messages)
+	}
+	if _, ok := messages[0]["reasoning_content"]; ok {
+		t.Fatal("item_reference 之后的 assistant 不能拿到之前的 reasoning")
+	}
+}
+
+// 连续多个 reasoning item 应合并保留。
+func TestResponsesReasoningItemsConcatenate(t *testing.T) {
+	raw := `{"model":"auto","input":[
+		{"type":"reasoning","id":"rs_1","content":[{"type":"reasoning_text","text":"第一段"}]},
+		{"type":"reasoning","id":"rs_2","content":[{"type":"reasoning_text","text":"第二段"}]},
+		{"type":"function_call","call_id":"call_1","name":"shell","arguments":"{}"}
+	]}`
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(raw), &req); err != nil {
+		t.Fatal(err)
+	}
+	messages, _, _ := req.ToMessages()
+	if got := messages[0]["reasoning_content"]; got != "第一段\n第二段" {
+		t.Fatalf("reasoning 合并结果=%v", got)
+	}
+}

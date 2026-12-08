@@ -133,7 +133,8 @@ type Config struct {
 	// 零值 = 开启：客户端已回传 reasoning_content 时缓存只是兜底，
 	// 客户端丢字段时用它把历史 thinking 补回去。
 	ReasoningCacheDisabled bool
-	// PlanFirst 是「先计划再执行」两段式开关（默认关闭）。
+	// PlanFirst 是「上下文校准」开关（默认关闭）。
+	// 对外名称：上下文校准（Context Calibration）；内部实现是两段式 Plan-First。
 	PlanFirst bool
 	// PlanFirstEffort 是计划段的 reasoning_effort（low/high/max，默认 low）。
 	PlanFirstEffort string
@@ -211,8 +212,8 @@ func Load() Config {
 		SystemPromptMode:           NormalizeSystemPromptMode(firstEnv("CODEBUDDY_PROXY_SYSTEM_PROMPT_MODE")),
 		ReasoningReplayDisabled:    envBool("CODEBUDDY_PROXY_REASONING_REPLAY_OFF", "", false),
 		ReasoningCacheDisabled:     envBool("CODEBUDDY_PROXY_REASONING_CACHE_OFF", "", false),
-		PlanFirst:                  envBool("CODEBUDDY_PROXY_PLAN_FIRST", "", false),
-		PlanFirstEffort:            NormalizePlanFirstEffort(envOr("CODEBUDDY_PROXY_PLAN_FIRST_EFFORT", "", "low")),
+		PlanFirst:                  envBool("CODEBUDDY_PROXY_CONTEXT_CALIBRATION", "CODEBUDDY_PROXY_PLAN_FIRST", false),
+		PlanFirstEffort:            NormalizePlanFirstEffort(envOr("CODEBUDDY_PROXY_CONTEXT_CALIBRATION_EFFORT", "CODEBUDDY_PROXY_PLAN_FIRST_EFFORT", "low")),
 		// 两个都是「跳过式」开关：只有显式写 0/false 才关闭剥离。
 		// 不配置 = 开启，与 v0.7.7 行为一致。
 		SystemStripDisabled:          envBool("CODEBUDDY_PROXY_SYSTEM_STRIP_OFF", "", false),
@@ -484,11 +485,11 @@ func OptionalSite(value string) string {
 // 空值/未知值一律 low；none 不允许（计划段需要思考）。
 func NormalizePlanFirstEffort(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "high":
+	case "high", "medium", "xhigh":
 		return "high"
-	case "max":
+	case "max", "ultra":
 		return "max"
-	default:
+	default: // minimal / low / 空 / 未知
 		return "low"
 	}
 }

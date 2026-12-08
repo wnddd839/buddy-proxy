@@ -658,6 +658,8 @@ Access-Control-Allow-Methods: GET,POST,DELETE,OPTIONS
 {
   "ok": true,
   "mode": "auto",
+  "contextCalibration": false,
+  "contextCalibrationEffort": "low",
   "stats": {"total":0,"keep":0,"fold":0,"stripped":0,"degraded":0,"blocked":0,"ok":0,"failed":0,"recovered":0},
   "statsScope": "date:20261115",
   "recent": [],
@@ -666,6 +668,7 @@ Access-Control-Allow-Methods: GET,POST,DELETE,OPTIONS
 ```
 
 - `mode` 取值：`auto` / `keep` / `fold` / `strip`。
+- `contextCalibration` / `contextCalibrationEffort`：上下文校准（Plan-First 两段式）开关与计划段档位；`POST` 同名字段切换，旧字段 `planFirst` / `planFirstEffort` 仍兼容。
 - `statsScope` 为 `date:YYYYMMDD` 时，`stats` 来自当天落盘 jsonl 全量（重启不清零）；
   为 `memory` 时是进程内近 24h（重启清零）。
 - `recent` 最多 200 条（最新在前），内存环形缓冲容量 500。

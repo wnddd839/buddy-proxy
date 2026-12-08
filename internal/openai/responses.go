@@ -107,7 +107,11 @@ func (r *ResponsesRequest) ToMessages() (messages []map[string]any, tools any, t
 			typ := responsesItemType(item)
 			if typ == "reasoning" {
 				if text := responsesReasoningText(item); text != "" {
-					pendingReasoning = text
+					// 连续多个 reasoning item 合并保留，不静默丢前面的内容。
+					if pendingReasoning != "" {
+						pendingReasoning += "\n"
+					}
+					pendingReasoning += text
 				}
 				continue
 			}
@@ -117,10 +121,9 @@ func (r *ResponsesRequest) ToMessages() (messages []map[string]any, tools any, t
 				continue
 			}
 			if len(messages) == before {
-				// 空的 assistant item 也算消费了 reasoning，不能留给后面的无关消息。
-				if typ == "message" && normalizeResponsesRole(item.Role) == "assistant" {
-					pendingReasoning = ""
-				}
+				// 任何没产出消息的 item（空 user/assistant、item_reference、未知类型）
+				// 都会切断配对，不能让 reasoning 跨过它挂到后面的 assistant。
+				pendingReasoning = ""
 				continue
 			}
 			last := messages[len(messages)-1]

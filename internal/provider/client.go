@@ -578,6 +578,19 @@ func isPortalDomain(domain string) bool {
 // NormalizeToolChoice 将 OpenAI 风格 tool_choice 转为 CodeBuddy protocol_direct 接受的字符串。
 // 对象形式会导致上游 11101（tool_choice 类型不匹配）。
 //
+// EffectiveToolChoice 在思考模式下把 "required" 收敛为 "auto"。
+//
+// DeepSeek 官方：思考模式下 required / 指定函数形式不支持，API 返回 400。
+// 网关不能因为客户端发 required 就让每个请求都失败；统一降级为 auto。
+// 非思考模式保持原值（required 在那里合法）。
+func EffectiveToolChoice(value any, opts ChatOptions) any {
+	choice := NormalizeToolChoice(value)
+	if s, ok := choice.(string); ok && s == "required" && ReasoningRequested(opts) {
+		return "auto"
+	}
+	return choice
+}
+
 // ApplyReasoningFields 将客户端思考档位写入上游 body。
 //
 // 2026-11-18 实测订正（覆盖此前 2026-11-12 的注释，那条结论不成立）：
@@ -1040,6 +1053,16 @@ func mergeConsecutiveToolAssistants(msgs []map[string]any) []map[string]any {
 		if len(out) > 0 && isEmptyToolAssistant(out[len(out)-1]) && isEmptyToolAssistant(msg) {
 			prev := out[len(out)-1]
 			prev["tool_calls"] = append(asAnySlice(prev["tool_calls"]), asAnySlice(msg["tool_calls"])...)
+			// 合并工具消息时不能丢掉后一条的 thinking：官方要求所有轮次回传。
+			prevThinking, _ := prev["reasoning_content"].(string)
+			nextThinking, _ := msg["reasoning_content"].(string)
+			switch {
+			case nextThinking == "":
+			case prevThinking == "":
+				prev["reasoning_content"] = nextThinking
+			case prevThinking != nextThinking:
+				prev["reasoning_content"] = prevThinking + "\n" + nextThinking
+			}
 			continue
 		}
 		out = append(out, msg)
@@ -1196,7 +1219,7 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 			body["tools"] = opts.Tools
 		}
 	}
-	if choice := NormalizeToolChoice(opts.ToolChoice); choice != nil {
+	if choice := EffectiveToolChoice(opts.ToolChoice, opts); choice != nil {
 		body["tool_choice"] = choice
 	}
 	ApplyReasoningFields(body, opts)

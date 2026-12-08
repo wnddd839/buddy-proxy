@@ -51,6 +51,10 @@ func TestPlanFirstEligible(t *testing.T) {
 		{"思考被关闭", func(o *gateway.CompleteOptions) {
 			o.Thinking = map[string]any{"type": "disabled"}
 		}},
+		{"flat effort=none", func(o *gateway.CompleteOptions) { o.ReasoningEffort = "none" }},
+		{"object effort=none", func(o *gateway.CompleteOptions) {
+			o.Reasoning = map[string]any{"effort": "none"}
+		}},
 	}
 	for _, c := range cases {
 		o := planTestOpts()
@@ -73,7 +77,10 @@ func TestValidatePlan(t *testing.T) {
 	for _, bad := range []string{
 		"",
 		"not json",
-		`{"goal":"x","allowed_files":[]}`,
+		`{"goal":"x","allowed_files":[],"steps":["s"],"done_when":"d"}`,
+		`{"goal":"x","allowed_files":[""],"steps":["s"],"done_when":"d"}`,
+		`{"goal":"x","allowed_files":["f"],"steps":[],"done_when":"d"}`,
+		`{"goal":"x","allowed_files":["f"],"steps":["s"]}`,
 		`{"steps":["x"]}`,
 	} {
 		if _, ok := validatePlan(bad); ok {
@@ -112,5 +119,24 @@ func TestBuildPlanOptsIsolatesCallbacksAndOutcome(t *testing.T) {
 	}
 	if len(opts.Messages) != 1 {
 		t.Fatal("不能改写调用方消息切片")
+	}
+}
+
+func TestPlanFirstCircuitBreaker(t *testing.T) {
+	srv := systemPromptTestServer(t)
+	srv.Svc.SetContextCalibration(true)
+	opts := planTestOpts()
+	if !srv.planFirstEligible(opts) {
+		t.Fatal("开启后应 eligible")
+	}
+	for i := 0; i < planFirstFailureThreshold; i++ {
+		srv.notePlanFirstResult(false)
+	}
+	if srv.planFirstEligible(opts) {
+		t.Fatal("连续失败后应进入冷却")
+	}
+	srv.notePlanFirstResult(true)
+	if !srv.planFirstEligible(opts) {
+		t.Fatal("成功后应解除冷却")
 	}
 }

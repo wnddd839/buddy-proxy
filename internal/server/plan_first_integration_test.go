@@ -80,6 +80,9 @@ func TestPlanFirstRunsTwoStageRequest(t *testing.T) {
 	if calls != 2 {
 		t.Fatalf("应两次上游调用，实际 %d", calls)
 	}
+	if !strings.Contains(bodies[0], `"tool_choice":"none"`) {
+		t.Fatalf("计划段必须关闭工具调用: %s", bodies[0])
+	}
 	if !strings.Contains(bodies[1], "allowed_files") {
 		t.Fatalf("执行段缺少计划消息: %s", bodies[1])
 	}
@@ -113,8 +116,45 @@ func TestPlanFirstFailsOpenOnInvalidPlan(t *testing.T) {
 	}
 	tr.mu.Lock()
 	calls := tr.calls
+	bodies := append([]string{}, tr.bodies...)
 	tr.mu.Unlock()
 	if calls != 2 {
 		t.Fatalf("计划失败后应只再打一次执行段，实际 %d 次", calls)
+	}
+	if len(bodies) < 2 || strings.Contains(bodies[1], "allowed_files") {
+		t.Fatalf("fail-open 执行段不应带计划消息: %v", bodies)
+	}
+}
+
+func TestPlanFirstRejectsTruncatedPlan(t *testing.T) {
+	const truncatedSSE = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"goal\\\":\\\"改 README\\\",\\\"allowed_files\\\":[\\\"README.md\\\"],\\\"steps\\\":[\\\"读\\\"],\\\"done_when\\\":\\\"ok\\\"}\"}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n" +
+		"data: [DONE]\n\n"
+	const finalSSE2 = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: [DONE]\n\n"
+
+	srv := systemPromptTestServer(t)
+	srv.Svc.SetContextCalibration(true)
+	tr := &planFirstTransport{responses: []string{truncatedSSE, finalSSE2}}
+	srv.Svc.Provider.HTTP = &http.Client{Transport: tr}
+
+	opts := planTestOpts()
+	opts.Site = "domestic"
+	opts.SessionKey = "plan-first-truncated"
+	opts.RequestID = "req-truncated"
+	res, err := srv.completeWithRequestedSearch(context.Background(), opts, false)
+	if err != nil || res.Turn.Text != "done" {
+		t.Fatalf("err=%v text=%q", err, res.Turn.Text)
+	}
+	tr.mu.Lock()
+	calls := tr.calls
+	bodies := append([]string{}, tr.bodies...)
+	tr.mu.Unlock()
+	if calls != 2 {
+		t.Fatalf("截断计划应 fail-open 只打执行段，实际 %d 次", calls)
+	}
+	if len(bodies) < 2 || strings.Contains(bodies[1], "allowed_files") {
+		t.Fatalf("截断计划不应注入执行段: %v", bodies)
 	}
 }

@@ -25,6 +25,9 @@
 | `CODEBUDDY_PROXY_MAX_BODY_MB` | `64` | 公开推理接口 JSON 上限，单位 MiB；非正值或溢出回退默认。管理接口仍为 64 MiB，图片 multipart 限制不变 |
 | `CODEBUDDY_PROXY_SERVER_IDLE_TIMEOUT_MS` | `120000` | HTTP keep-alive 空闲超时（毫秒）；非正值回退默认，不是 SSE 总时长或上游首包超时 |
 | `CODEBUDDY_PROXY_HTTP_TIMEOUT_MS` | `120000` | 上游**响应头**超时（毫秒）；流式 body 无总时长上限，`http.Client.Timeout` 恒为 0 |
+| `CODEBUDDY_PROXY_REASONING_CACHE_OFF` | `0` | 关掉网关侧 thinking 缓存（跳过式）。默认开启：客户端丢 `reasoning_content` 时按 `(site, session, tool_call_id/content hash)` 补回；关掉后只依赖客户端回传 |
+| `CODEBUDDY_PROXY_CONTEXT_CALIBRATION` | `0` | **上下文校准**（内部实现为 Plan-First 两段式）开关。开启后带 tools 的请求先跑一次只出 JSON 计划的调用，再执行；计划失败自动回退单段。管理台 06 面板可热切换 |
+| `CODEBUDDY_PROXY_CONTEXT_CALIBRATION_EFFORT` | `low` | 上下文校准计划段的 `reasoning_effort`：`low` / `high` / `max`。执行段仍用客户端原值 |
 | `CODEBUDDY_PROXY_STALL_TIMEOUT_MS` | `600000` | 上游流「连续无字节」看门狗：首字节前阈值。收到任意字节后切到 `STALL_AFTER_FIRST_BYTE_MS`。非正值/非法回退默认 |
 | `CODEBUDDY_PROXY_STALL_AFTER_FIRST_BYTE_MS` | `600000` | 首字节（含 thinking / 心跳）后的看门狗阈值。长思考静默不被误杀；不是总时长上限 |
 | `CODEBUDDY_PROXY_SYSTEM_PROMPT_MODE` | `auto` | system 提示词策略 `auto` / `keep` / `fold`，管理台 06 面板可热切换并写回本文件 |
