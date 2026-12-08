@@ -135,3 +135,51 @@ func TestReasoningReplayInFoldMode(t *testing.T) {
 		t.Fatal("折叠模式下历史 thinking 也应回传")
 	}
 }
+
+// 官方规则：带 tools 时，所有历史 assistant 轮次都要回放 reasoning_content，
+// 包括该轮没有实际 tool_call 的情况。这个测试锁住现有行为。
+func TestReasoningReplayKeepsThinkingWithoutToolCalls(t *testing.T) {
+	const thinking = "先读文件，再决定改哪里。"
+	msgs := []map[string]any{
+		{"role": "user", "content": "改一下 README"},
+		{"role": "assistant", "content": "我先看看。", "reasoning_content": thinking},
+		{"role": "user", "content": "继续"},
+	}
+	out := EnsureUpstreamMessagesWithReplay(msgs, true, nil, nil, true)
+	var found bool
+	for _, m := range out {
+		if m["role"] == "assistant" {
+			if got, ok := m["reasoning_content"]; ok && got == thinking {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("没有 tool_call 的 assistant 轮次也必须回放 reasoning_content")
+	}
+}
+
+// 同一请求里多条 assistant（工具轮 + 最终回答轮）都要保留自己的 thinking。
+func TestReasoningReplayKeepsEveryAssistantThinking(t *testing.T) {
+	msgs := []map[string]any{
+		{"role": "assistant", "content": "a1", "reasoning_content": "t1", "tool_calls": []any{
+			map[string]any{"id": "call_1", "type": "function", "function": map[string]any{"name": "shell", "arguments": "{}"}},
+		}},
+		{"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+		{"role": "assistant", "content": "a2", "reasoning_content": "t2"},
+	}
+	out := EnsureUpstreamMessagesWithReplay(msgs, true, nil, nil, true)
+	count := 0
+	for _, m := range out {
+		if m["role"] != "assistant" {
+			continue
+		}
+		count++
+		if _, ok := m["reasoning_content"]; !ok {
+			t.Fatalf("assistant %d 丢了 reasoning_content", count)
+		}
+	}
+	if count != 2 {
+		t.Fatalf("assistant 数量不对: %d", count)
+	}
+}
