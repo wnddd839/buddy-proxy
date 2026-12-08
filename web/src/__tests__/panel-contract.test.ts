@@ -582,6 +582,8 @@ describe('Plan-First 实验开关', () => {
   it('06 面板包含 planFirst 勾选与档位选择，类型包含字段', () => {
     expect(systemPrompt).toContain('spDeepSeekOfficialStrict');
     expect(systemPrompt).toContain('spContextCalibration');
+    expect(systemPrompt).toContain('计划段思考强度');
+    expect(systemPrompt).toContain('执行段仍用客户端自己的 reasoning_effort');
     expect(systemPrompt).toContain('contextCalibrationEffort');
     expect(apiTypes).toContain('deepSeekOfficialStrict');
     expect(apiTypes).toContain('contextCalibration');

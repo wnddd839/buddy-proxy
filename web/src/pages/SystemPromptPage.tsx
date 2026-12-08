@@ -790,7 +790,7 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
           </label>
           <label
             className="inline-flex items-center gap-2 text-xs text-[var(--fg-2)] cursor-pointer"
-            title="先写一份 JSON 计划，再按计划执行（内部称 Plan-First）。开启后，带工具的请求会多一次计划调用；计划段失败会自动回退为普通单段请求。默认关闭。"
+            title="只约束输出 schema：先写一份 JSON 计划（goal / allowed_files / steps / done_when），再执行。不保证模型思考，也不替代工具思考门禁。开启后每个带工具的请求会多一次计划调用；计划段失败自动回退单段。默认关闭。"
           >
             <input
               id="spContextCalibration"
@@ -800,13 +800,13 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
               disabled={!overview || switchingStrip !== null}
               onChange={(e) => handleSwitchContextCalibration({ contextCalibration: e.target.checked })}
             />
-            上下文校准
+            上下文校准（Schema 级 Plan-First）
           </label>
           <label
             className="inline-flex items-center gap-2 text-xs text-[var(--fg-2)]"
-            title="上下文校准计划段的 reasoning_effort；执行段仍用客户端原值。"
+            title="只影响生成 JSON 计划的那一次调用；执行段仍用客户端自己的 reasoning_effort。low 快/便宜，high 更细，max 最深、最慢、最贵。"
           >
-            校准档位
+            计划段思考强度
             <select
               id="spContextCalibrationEffort"
               value={overview?.contextCalibrationEffort || 'low'}
@@ -818,12 +818,15 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
               }
               className="ds-input px-1.5 py-0.5 text-xs"
             >
-              <option value="low">low</option>
-              <option value="high">high</option>
-              <option value="max">max</option>
+              <option value="low">low（快 / 省）</option>
+              <option value="high">high（更细）</option>
+              <option value="max">max（最深）</option>
             </select>
           </label>
         </div>
+        <p className="text-[11px] text-[var(--fg-3)] m-0 leading-relaxed">
+          上下文校准会先额外发一次“只出 JSON 计划”的调用；计划段思考强度只影响这次调用，执行段仍用客户端自己的 reasoning_effort。low 快/省，high 更细，max 最深、最慢、最贵。
+        </p>
       </Card>
 
       {/* 整齐对称的统计指标 */}
