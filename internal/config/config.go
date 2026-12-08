@@ -129,6 +129,10 @@ type Config struct {
 	// 零值 = 回传。DeepSeek 规范要求带 tools 时回传 reasoning_content，
 	// LiteLLM / OpenRouter / vLLM 也都回传；置 true 才退回旧的「一律删除」。
 	ReasoningReplayDisabled bool
+	// ReasoningCacheDisabled 关掉「网关侧 thinking 缓存」（跳过式）。
+	// 零值 = 开启：客户端已回传 reasoning_content 时缓存只是兜底，
+	// 客户端丢字段时用它把历史 thinking 补回去。
+	ReasoningCacheDisabled bool
 	// QuotaFloorCredits 是账号积分低于该值时不再参与选号（0 = 不启用）。
 	// 数据源是缓存的 billing credits（QuotaRemaining），与配额耗尽同一口径。
 	QuotaFloorCredits float64
@@ -202,6 +206,7 @@ func Load() Config {
 		TokFingerprintDisabled:     envBool("CODEBUDDY_PROXY_TOK_FP_OFF", "", false),
 		SystemPromptMode:           NormalizeSystemPromptMode(firstEnv("CODEBUDDY_PROXY_SYSTEM_PROMPT_MODE")),
 		ReasoningReplayDisabled:    envBool("CODEBUDDY_PROXY_REASONING_REPLAY_OFF", "", false),
+		ReasoningCacheDisabled:     envBool("CODEBUDDY_PROXY_REASONING_CACHE_OFF", "", false),
 		// 两个都是「跳过式」开关：只有显式写 0/false 才关闭剥离。
 		// 不配置 = 开启，与 v0.7.7 行为一致。
 		SystemStripDisabled:          envBool("CODEBUDDY_PROXY_SYSTEM_STRIP_OFF", "", false),

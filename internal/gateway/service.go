@@ -137,6 +137,8 @@ type Service struct {
 	// 请求路径只读它，绝不在请求上触发编目拉取（那会把上游调用塞进热路径）。
 	effortsMu sync.RWMutex
 	efforts   map[string]provider.EffortProfile
+	// reasoning 缓存上游返回过的 thinking，客户端丢 reasoning_content 时补齐。
+	reasoning *reasoningCache
 	Pins      *sessionpin.Table
 	// Conversations 让钉住的会话在账号不变时复用上游 X-Conversation-ID。
 	Conversations *sessionpin.ConversationTable
@@ -205,6 +207,7 @@ func New(cfg config.Config, logger *slog.Logger) *Service {
 		Started:     time.Now(),
 		oauth:       &OAuthSession{Status: "idle"},
 		Pins:        sessionpin.New(0),
+		reasoning:   newReasoningCache(8192, 45*time.Minute),
 		// 与账号钉相同 TTL（45 分钟空闲）；账号切换后 ID 会轮换。
 		Conversations: sessionpin.NewConversationTable(0),
 		Journal:       journal,
@@ -831,6 +834,10 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 	if opts.SessionKey == "" {
 		opts.SessionKey, opts.SessionKeySource = sessionpin.Key(nil, "", opts.Messages)
 	}
+	if s.reasoning != nil && !s.Config().ReasoningCacheDisabled && opts.SessionKey != "" {
+		cacheSession := reasoningNamespace(config.NormalizeSite(s.requestSite(opts)), opts.SessionKey)
+		s.reasoning.hydrateMessages(cacheSession, opts.Messages, hasTools(opts.Tools))
+	}
 	site := s.requestSite(opts)
 	pinKey := SessionPinKey(opts.SessionKey, site)
 	if opts.AccountID == "" && pinKey != "" {
@@ -1075,6 +1082,10 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 		s.Pins.Remember(pinKey, account.ID)
 	}
 	s.recordSystemPromptAttempt(opts, account, site, att, nil, false)
+	if s.reasoning != nil && !s.Config().ReasoningCacheDisabled && opts.SessionKey != "" {
+		cacheSession := reasoningNamespace(config.NormalizeSite(site), opts.SessionKey)
+		s.reasoning.rememberTurn(cacheSession, result.Turn)
+	}
 	// 实际发给上游的模型：opts.Model 此时已是改写后的值（模型路由 / 标题改写）。
 	// 与客户端请求的模型不同时才有意义，Server 层据此记 routedModel。
 	routed := ""
@@ -1985,20 +1996,21 @@ func (s *Service) Status() map[string]any {
 	summary := accounts.SummarizeStoreForSite(store, s.Pool.Path(), site)
 	upstream := s.cachedUpstreamStatus()
 	return map[string]any{
-		"ok":          true,
-		"provider":    "codebuddy",
-		"transport":   transport,
-		"version":     version.Version,
-		"build":       version.Info(),
-		"uptimeMs":    time.Since(s.Started).Milliseconds(),
-		"stats":       stats,
-		"accounts":    summary,
-		"poolSite":    site,
-		"product":     product,
-		"poolProduct": product,
-		"upstream":    upstream,
-		"watch":       s.WatchStatus(),
-		"concurrency": s.Concurrency.Summary(),
+		"ok":             true,
+		"reasoningCache": s.reasoning.stats(),
+		"provider":       "codebuddy",
+		"transport":      transport,
+		"version":        version.Version,
+		"build":          version.Info(),
+		"uptimeMs":       time.Since(s.Started).Milliseconds(),
+		"stats":          stats,
+		"accounts":       summary,
+		"poolSite":       site,
+		"product":        product,
+		"poolProduct":    product,
+		"upstream":       upstream,
+		"watch":          s.WatchStatus(),
+		"concurrency":    s.Concurrency.Summary(),
 		// system 提示词策略：auto / keep / fold（管理台 06 面板显示的就是它）。
 		"systemPromptMode": s.systemPromptMode(),
 		"config": map[string]any{
