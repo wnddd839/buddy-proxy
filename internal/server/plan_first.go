@@ -147,11 +147,12 @@ func (s *Server) applyPlanFirst(ctx context.Context, opts gateway.CompleteOption
 	origModel := opts.Model
 	if res.RoutedModel != "" {
 		opts.Model = res.RoutedModel
+		// 只有真的发生了路由才置 RoutedFrom：否则会让用量记录误报 routedModel。
+		opts.RoutedFrom = origModel
 	}
 	if res.Account.Site != "" {
 		opts.Site = res.Account.Site
 	}
-	opts.RoutedFrom = origModel
 	opts.AccountID = res.AccountID
 
 	assistant := map[string]any{"role": "assistant", "content": res.Turn.Text}

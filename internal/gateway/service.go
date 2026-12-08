@@ -849,10 +849,6 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 	if opts.SessionKey == "" {
 		opts.SessionKey, opts.SessionKeySource = sessionpin.Key(nil, "", opts.Messages)
 	}
-	if s.reasoning != nil && !s.Config().ReasoningCacheDisabled && opts.SessionKey != "" {
-		cacheSession := reasoningNamespace(config.NormalizeSite(s.requestSite(opts)), opts.SessionKey)
-		s.reasoning.hydrateMessages(cacheSession, opts.Messages, hasTools(opts.Tools))
-	}
 	site := s.requestSite(opts)
 	pinKey := SessionPinKey(opts.SessionKey, site)
 	if opts.AccountID == "" && pinKey != "" {
@@ -878,6 +874,11 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 	// TestCompleteFromPoolFillsInboundIO 会立刻抓到。
 	ensureIO(opts)
 	primeInboundIO(opts)
+	if s.reasoning != nil && !s.Config().ReasoningCacheDisabled && opts.SessionKey != "" {
+		// 放在 inbound IO 统计之后：补回的 thinking 不是客户端输入，不该计入 In。
+		cacheSession := reasoningNamespace(config.NormalizeSite(site), opts.SessionKey)
+		s.reasoning.hydrateMessages(cacheSession, opts.Messages, hasTools(opts.Tools))
+	}
 	selection, err := s.Pool.Select(accounts.SelectOptions{
 		AccountID:     opts.AccountID,
 		Site:          site,

@@ -113,7 +113,14 @@ func (r *ResponsesRequest) ToMessages() (messages []map[string]any, tools any, t
 			}
 			before := len(messages)
 			messages = appendItemAsMessages(messages, item)
-			if pendingReasoning == "" || len(messages) == before {
+			if pendingReasoning == "" {
+				continue
+			}
+			if len(messages) == before {
+				// 空的 assistant item 也算消费了 reasoning，不能留给后面的无关消息。
+				if typ == "message" && normalizeResponsesRole(item.Role) == "assistant" {
+					pendingReasoning = ""
+				}
 				continue
 			}
 			last := messages[len(messages)-1]
