@@ -352,6 +352,10 @@ export interface SystemPromptOverview {
   strip?: boolean;
   stripAssistant?: boolean;
   echoUser?: boolean;
+  /** Plan-First 实验开关；默认关闭。 */
+  planFirst?: boolean;
+  /** 计划段 reasoning_effort。 */
+  planFirstEffort?: 'low' | 'high' | 'max';
   stats: SystemPromptStats;
   statsScope?: string;
   recent: SystemPromptEvent[];

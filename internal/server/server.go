@@ -1207,15 +1207,17 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		stats, scope := s.systemPromptOverviewStats()
 		cfg := s.Svc.Config()
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
-			"ok":             true,
-			"mode":           config.NormalizeSystemPromptMode(cfg.SystemPromptMode),
-			"strip":          !cfg.SystemStripDisabled,
-			"stripAssistant": !cfg.SystemStripAssistantDisabled,
-			"echoUser":       cfg.SystemEchoUser,
-			"stats":          stats,
-			"statsScope":     scope,
-			"recent":         s.Svc.SystemPromptJournal.Recent(systemPromptRealtimeLimit),
-			"dates":          s.Svc.SystemPromptStore.Dates(),
+			"ok":              true,
+			"mode":            config.NormalizeSystemPromptMode(cfg.SystemPromptMode),
+			"strip":           !cfg.SystemStripDisabled,
+			"stripAssistant":  !cfg.SystemStripAssistantDisabled,
+			"echoUser":        cfg.SystemEchoUser,
+			"planFirst":       cfg.PlanFirst,
+			"planFirstEffort": config.NormalizePlanFirstEffort(cfg.PlanFirstEffort),
+			"stats":           stats,
+			"statsScope":      scope,
+			"recent":          s.Svc.SystemPromptJournal.Recent(systemPromptRealtimeLimit),
+			"dates":           s.Svc.SystemPromptStore.Dates(),
 		})
 		return
 	case path == "/direct-admin/api/system-prompt/events" && r.Method == http.MethodGet:
@@ -2409,10 +2411,12 @@ func (s *Server) handleInvariants(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSystemPromptMode(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Mode           string `json:"mode"`
-		Strip          *bool  `json:"strip"`
-		StripAssistant *bool  `json:"stripAssistant"`
-		EchoUser       *bool  `json:"echoUser"`
+		Mode            string `json:"mode"`
+		Strip           *bool  `json:"strip"`
+		StripAssistant  *bool  `json:"stripAssistant"`
+		EchoUser        *bool  `json:"echoUser"`
+		PlanFirst       *bool  `json:"planFirst"`
+		PlanFirstEffort string `json:"planFirstEffort"`
 	}
 	if err := httputil.ReadJSONLimited(r, &body, s.maxJSONBodyBytes); err != nil {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
@@ -2426,9 +2430,15 @@ func (s *Server) handleSystemPromptMode(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
-	if mode == "" && body.Strip == nil && body.StripAssistant == nil && body.EchoUser == nil {
+	if body.PlanFirstEffort != "" && !config.IsValidPlanFirstEffort(body.PlanFirstEffort) {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
-			"ok": false, "error": "至少要传 mode / strip / stripAssistant / echoUser 之一",
+			"ok": false, "error": "planFirstEffort 只能是 low / high / max",
+		})
+		return
+	}
+	if mode == "" && body.Strip == nil && body.StripAssistant == nil && body.EchoUser == nil && body.PlanFirst == nil && body.PlanFirstEffort == "" {
+		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
+			"ok": false, "error": "至少要传 mode / strip / stripAssistant / echoUser / planFirst / planFirstEffort 之一",
 		})
 		return
 	}
@@ -2448,6 +2458,12 @@ func (s *Server) handleSystemPromptMode(w http.ResponseWriter, r *http.Request) 
 	}
 	if body.EchoUser != nil {
 		updates["CODEBUDDY_PROXY_SYSTEM_ECHO_USER"] = boolEnvValue(*body.EchoUser)
+	}
+	if body.PlanFirst != nil {
+		updates["CODEBUDDY_PROXY_PLAN_FIRST"] = boolEnvValue(*body.PlanFirst)
+	}
+	if body.PlanFirstEffort != "" {
+		updates["CODEBUDDY_PROXY_PLAN_FIRST_EFFORT"] = config.NormalizePlanFirstEffort(body.PlanFirstEffort)
 	}
 	if err := config.UpsertEnvFile(envPath, updates); err != nil {
 		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
@@ -2476,13 +2492,21 @@ func (s *Server) handleSystemPromptMode(w http.ResponseWriter, r *http.Request) 
 	if body.EchoUser != nil {
 		s.Svc.SetSystemEchoUser(*body.EchoUser)
 	}
+	if body.PlanFirst != nil {
+		s.Svc.SetPlanFirst(*body.PlanFirst)
+	}
+	if body.PlanFirstEffort != "" {
+		s.Svc.SetPlanFirstEffort(body.PlanFirstEffort)
+	}
 	cfg := s.Svc.Config()
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
-		"ok":             true,
-		"mode":           config.NormalizeSystemPromptMode(cfg.SystemPromptMode),
-		"strip":          !cfg.SystemStripDisabled,
-		"stripAssistant": !cfg.SystemStripAssistantDisabled,
-		"echoUser":       cfg.SystemEchoUser,
+		"ok":              true,
+		"mode":            config.NormalizeSystemPromptMode(cfg.SystemPromptMode),
+		"strip":           !cfg.SystemStripDisabled,
+		"stripAssistant":  !cfg.SystemStripAssistantDisabled,
+		"echoUser":        cfg.SystemEchoUser,
+		"planFirst":       cfg.PlanFirst,
+		"planFirstEffort": config.NormalizePlanFirstEffort(cfg.PlanFirstEffort),
 	})
 }
 

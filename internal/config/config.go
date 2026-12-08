@@ -133,6 +133,10 @@ type Config struct {
 	// 零值 = 开启：客户端已回传 reasoning_content 时缓存只是兜底，
 	// 客户端丢字段时用它把历史 thinking 补回去。
 	ReasoningCacheDisabled bool
+	// PlanFirst 是「先计划再执行」两段式开关（默认关闭）。
+	PlanFirst bool
+	// PlanFirstEffort 是计划段的 reasoning_effort（low/high/max，默认 low）。
+	PlanFirstEffort string
 	// QuotaFloorCredits 是账号积分低于该值时不再参与选号（0 = 不启用）。
 	// 数据源是缓存的 billing credits（QuotaRemaining），与配额耗尽同一口径。
 	QuotaFloorCredits float64
@@ -207,6 +211,8 @@ func Load() Config {
 		SystemPromptMode:           NormalizeSystemPromptMode(firstEnv("CODEBUDDY_PROXY_SYSTEM_PROMPT_MODE")),
 		ReasoningReplayDisabled:    envBool("CODEBUDDY_PROXY_REASONING_REPLAY_OFF", "", false),
 		ReasoningCacheDisabled:     envBool("CODEBUDDY_PROXY_REASONING_CACHE_OFF", "", false),
+		PlanFirst:                  envBool("CODEBUDDY_PROXY_PLAN_FIRST", "", false),
+		PlanFirstEffort:            NormalizePlanFirstEffort(envOr("CODEBUDDY_PROXY_PLAN_FIRST_EFFORT", "", "low")),
 		// 两个都是「跳过式」开关：只有显式写 0/false 才关闭剥离。
 		// 不配置 = 开启，与 v0.7.7 行为一致。
 		SystemStripDisabled:          envBool("CODEBUDDY_PROXY_SYSTEM_STRIP_OFF", "", false),
@@ -472,6 +478,28 @@ func OptionalSite(value string) string {
 		return ""
 	}
 	return NormalizeSite(value)
+}
+
+// NormalizePlanFirstEffort 把计划段档位收敛到 low/high/max。
+// 空值/未知值一律 low；none 不允许（计划段需要思考）。
+func NormalizePlanFirstEffort(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "high":
+		return "high"
+	case "max":
+		return "max"
+	default:
+		return "low"
+	}
+}
+
+// IsValidPlanFirstEffort 判断是否为精确合法值（不做归一，供 API 拒绝垃圾输入）。
+func IsValidPlanFirstEffort(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "low", "high", "max":
+		return true
+	}
+	return false
 }
 
 // NormalizeSystemPromptMode 把任意输入归一为三位合法模式之一。

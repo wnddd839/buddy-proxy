@@ -73,7 +73,7 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
   // spStripAssistant / spEchoUser）。提交中禁用全部开关，避免连点
   // 造成「界面显示 A、服务端实际 B」的分叉。
   const [switchingStrip, setSwitchingStrip] = useState<
-    'strip' | 'stripAssistant' | 'echoUser' | null
+    'strip' | 'stripAssistant' | 'echoUser' | 'planFirst' | 'planFirstEffort' | null
   >(null);
 
   const [viewTab, setViewTab] = useState<'realtime' | 'history'>('realtime');
@@ -286,6 +286,52 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
       showToast(e instanceof Error ? e.message : String(e), 'error');
       // 失败时回读服务端真值，把复选框拉回实际状态（回读再失败也只是告警，
       // 不能再从事件处理器里抛出去）。
+      await readAfterWrite();
+    } finally {
+      setSwitchingStrip(null);
+    }
+  };
+
+  const handleSwitchPlanFirst = async (
+    patch: { planFirst?: boolean; planFirstEffort?: 'low' | 'high' | 'max' },
+  ) => {
+    if (switchingStrip) return;
+    const which = patch.planFirst !== undefined ? 'planFirst' : 'planFirstEffort';
+    setSwitchingStrip(which);
+    overviewSeqRef.current++;
+    try {
+      const data = await apiRequest<{
+        planFirst?: boolean;
+        planFirstEffort?: 'low' | 'high' | 'max';
+      }>('/direct-admin/api/system-prompt', {
+        method: 'POST',
+        body: JSON.stringify(patch),
+      });
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              planFirst: data.planFirst ?? prev.planFirst,
+              planFirstEffort: data.planFirstEffort ?? prev.planFirstEffort,
+            }
+          : prev,
+      );
+      if (patch.planFirst !== undefined) {
+        showToast(
+          patch.planFirst
+            ? '先计划再执行已开启（每个带工具的请求多一次计划调用）'
+            : '先计划再执行已关闭',
+          'success',
+        );
+      } else {
+        showToast(
+          `计划档位已切换：${data.planFirstEffort ?? patch.planFirstEffort}`,
+          'success',
+        );
+      }
+      await readAfterWrite();
+    } catch (e: unknown) {
+      showToast(e instanceof Error ? e.message : String(e), 'error');
       await readAfterWrite();
     } finally {
       setSwitchingStrip(null);
@@ -698,6 +744,41 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
               onChange={(e) => handleSwitchStrip('echoUser', e.target.checked)}
             />
             额外把 system 复制进 user（实验）
+          </label>
+          <label
+            className="inline-flex items-center gap-2 text-xs text-[var(--fg-2)] cursor-pointer"
+            title="实验开关。开启后，带工具的请求会先发一次只出 JSON 计划的调用，再执行；计划段失败会自动回退为普通单段请求。默认关闭。"
+          >
+            <input
+              id="spPlanFirst"
+              type="checkbox"
+              className="accent-[var(--accent)]"
+              checked={overview?.planFirst === true}
+              disabled={!overview || switchingStrip !== null}
+              onChange={(e) => handleSwitchPlanFirst({ planFirst: e.target.checked })}
+            />
+            先计划再执行（实验）
+          </label>
+          <label
+            className="inline-flex items-center gap-2 text-xs text-[var(--fg-2)]"
+            title="计划段的 reasoning_effort；执行段仍用客户端原值。"
+          >
+            计划档位
+            <select
+              id="spPlanFirstEffort"
+              value={overview?.planFirstEffort || 'low'}
+              disabled={!overview || switchingStrip !== null}
+              onChange={(e) =>
+                handleSwitchPlanFirst({
+                  planFirstEffort: e.target.value as 'low' | 'high' | 'max',
+                })
+              }
+              className="ds-input px-1.5 py-0.5 text-xs"
+            >
+              <option value="low">low</option>
+              <option value="high">high</option>
+              <option value="max">max</option>
+            </select>
           </label>
         </div>
       </Card>

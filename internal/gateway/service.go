@@ -386,6 +386,21 @@ func (s *Service) SetSystemEchoUser(on bool) config.Config {
 	})
 }
 
+// SetPlanFirst 热切换「先计划再执行」两段式开关。
+func (s *Service) SetPlanFirst(on bool) config.Config {
+	return s.updateConfig(func(c *config.Config) {
+		c.PlanFirst = on
+	})
+}
+
+// SetPlanFirstEffort 热切换计划段 reasoning_effort。
+func (s *Service) SetPlanFirstEffort(effort string) config.Config {
+	normalized := config.NormalizePlanFirstEffort(effort)
+	return s.updateConfig(func(c *config.Config) {
+		c.PlanFirstEffort = normalized
+	})
+}
+
 // SetTokFingerprintEnabled 热切换分词器指纹检测（默认开）。
 func (s *Service) SetTokFingerprintEnabled(on bool) config.Config {
 	return s.updateConfig(func(c *config.Config) {

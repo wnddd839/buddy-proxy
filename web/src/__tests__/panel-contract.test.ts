@@ -577,3 +577,11 @@ describe('浏览器验证修复', () => {
     expect(shell).toContain('配置尚未加载或加载失败');
   });
 });
+
+describe('Plan-First 实验开关', () => {
+  it('06 面板包含 planFirst 勾选与档位选择，类型包含字段', () => {
+    expect(systemPrompt).toContain('spPlanFirst');
+    expect(systemPrompt).toContain('planFirstEffort');
+    expect(apiTypes).toContain('planFirst');
+  });
+});
