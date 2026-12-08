@@ -13,6 +13,10 @@ func (s *Server) completeWithRequestedSearch(
 	opts gateway.CompleteOptions,
 	requested bool,
 ) (gateway.CompleteResult, error) {
+	// Plan-First：只在普通请求上跑；计划段失败会原样返回 opts（fail-open）。
+	if !requested && s.planFirstEligible(opts) {
+		opts = s.applyPlanFirst(ctx, opts)
+	}
 	if !requested {
 		return s.Svc.CompleteFromPool(ctx, opts)
 	}
