@@ -58,6 +58,10 @@ type Server struct {
 	ModelRoutes      *modelroute.File
 	maxJSONBodyBytes int64
 	envMu            sync.Mutex
+
+	planFirstMu            sync.Mutex
+	planFirstFailures      int
+	planFirstCooldownUntil time.Time
 }
 
 func New(cfg config.Config, svc *gateway.Service) *Server {
@@ -475,6 +479,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 		SessionLabel:  sessionpin.SessionLabel(body.Messages),
 		Site:          site,
 		SiteExplicit:  siteExplicit,
+	}
+
+	if err := s.Svc.ValidateToolChoice(completeOpts); err != nil {
+		finish(false, 0, 0, 0, 0, err.Error(), provider.Usage{})
+		s.writeChatError(w, http.StatusBadRequest, err)
+		return
 	}
 
 	if body.Stream {
@@ -1207,15 +1217,21 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		stats, scope := s.systemPromptOverviewStats()
 		cfg := s.Svc.Config()
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
-			"ok":             true,
-			"mode":           config.NormalizeSystemPromptMode(cfg.SystemPromptMode),
-			"strip":          !cfg.SystemStripDisabled,
-			"stripAssistant": !cfg.SystemStripAssistantDisabled,
-			"echoUser":       cfg.SystemEchoUser,
-			"stats":          stats,
-			"statsScope":     scope,
-			"recent":         s.Svc.SystemPromptJournal.Recent(systemPromptRealtimeLimit),
-			"dates":          s.Svc.SystemPromptStore.Dates(),
+			"ok":                       true,
+			"mode":                     config.NormalizeSystemPromptMode(cfg.SystemPromptMode),
+			"strip":                    !cfg.SystemStripDisabled,
+			"stripAssistant":           !cfg.SystemStripAssistantDisabled,
+			"echoUser":                 cfg.SystemEchoUser,
+			"deepSeekOfficialStrict":   cfg.DeepSeekOfficialStrict,
+			"contextCalibration":       cfg.PlanFirst,
+			"contextCalibrationEffort": config.NormalizePlanFirstEffort(cfg.PlanFirstEffort),
+			// 旧面板兼容字段；新面板只读上面的 contextCalibration。
+			"planFirst":       cfg.PlanFirst,
+			"planFirstEffort": config.NormalizePlanFirstEffort(cfg.PlanFirstEffort),
+			"stats":           stats,
+			"statsScope":      scope,
+			"recent":          s.Svc.SystemPromptJournal.Recent(systemPromptRealtimeLimit),
+			"dates":           s.Svc.SystemPromptStore.Dates(),
 		})
 		return
 	case path == "/direct-admin/api/system-prompt/events" && r.Method == http.MethodGet:
@@ -1759,6 +1775,16 @@ func resolveIncludeUsage(opts *streamOptions) bool {
 }
 
 func (s *Server) writeChatError(w http.ResponseWriter, status int, err error) {
+	if errors.Is(err, provider.ErrToolChoiceConflictsWithThinking) {
+		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
+			"error": map[string]any{
+				"message": err.Error(),
+				"type":    "invalid_request_error",
+				"code":    "tool_choice_conflicts_with_thinking",
+			},
+		})
+		return
+	}
 	typ, code := openai.ClassifyUpstream(err)
 	cause := openai.ClassifyCause(err)
 	retryAfter := openai.RetryAfter(err)
@@ -2409,16 +2435,29 @@ func (s *Server) handleInvariants(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSystemPromptMode(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Mode           string `json:"mode"`
-		Strip          *bool  `json:"strip"`
-		StripAssistant *bool  `json:"stripAssistant"`
-		EchoUser       *bool  `json:"echoUser"`
+		Mode                     string `json:"mode"`
+		Strip                    *bool  `json:"strip"`
+		StripAssistant           *bool  `json:"stripAssistant"`
+		EchoUser                 *bool  `json:"echoUser"`
+		PlanFirst                *bool  `json:"planFirst"`
+		PlanFirstEffort          string `json:"planFirstEffort"`
+		ContextCalibration       *bool  `json:"contextCalibration"`
+		ContextCalibrationEffort string `json:"contextCalibrationEffort"`
+		DeepSeekOfficialStrict   *bool  `json:"deepSeekOfficialStrict"`
 	}
 	if err := httputil.ReadJSONLimited(r, &body, s.maxJSONBodyBytes); err != nil {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	mode := strings.TrimSpace(body.Mode)
+	calibration := body.ContextCalibration
+	if calibration == nil {
+		calibration = body.PlanFirst // 旧面板兼容
+	}
+	effort := strings.TrimSpace(body.ContextCalibrationEffort)
+	if effort == "" {
+		effort = strings.TrimSpace(body.PlanFirstEffort) // 旧面板兼容
+	}
 	// 允许只改开关、不动模式：没传 mode 就当作「保持当前」。
 	if mode != "" && !config.IsValidSystemPromptMode(mode) {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
@@ -2426,9 +2465,15 @@ func (s *Server) handleSystemPromptMode(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
-	if mode == "" && body.Strip == nil && body.StripAssistant == nil && body.EchoUser == nil {
+	if effort != "" && !config.IsValidPlanFirstEffort(effort) {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
-			"ok": false, "error": "至少要传 mode / strip / stripAssistant / echoUser 之一",
+			"ok": false, "error": "contextCalibrationEffort 只能是 low / high / max",
+		})
+		return
+	}
+	if mode == "" && body.Strip == nil && body.StripAssistant == nil && body.EchoUser == nil && calibration == nil && effort == "" && body.DeepSeekOfficialStrict == nil {
+		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{
+			"ok": false, "error": "至少要传 mode / strip / stripAssistant / echoUser / contextCalibration / contextCalibrationEffort / deepSeekOfficialStrict 之一",
 		})
 		return
 	}
@@ -2448,6 +2493,15 @@ func (s *Server) handleSystemPromptMode(w http.ResponseWriter, r *http.Request) 
 	}
 	if body.EchoUser != nil {
 		updates["CODEBUDDY_PROXY_SYSTEM_ECHO_USER"] = boolEnvValue(*body.EchoUser)
+	}
+	if calibration != nil {
+		updates["CODEBUDDY_PROXY_CONTEXT_CALIBRATION"] = boolEnvValue(*calibration)
+	}
+	if effort != "" {
+		updates["CODEBUDDY_PROXY_CONTEXT_CALIBRATION_EFFORT"] = config.NormalizePlanFirstEffort(effort)
+	}
+	if body.DeepSeekOfficialStrict != nil {
+		updates["CODEBUDDY_PROXY_DEEPSEEK_OFFICIAL_STRICT"] = boolEnvValue(*body.DeepSeekOfficialStrict)
 	}
 	if err := config.UpsertEnvFile(envPath, updates); err != nil {
 		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
@@ -2476,13 +2530,28 @@ func (s *Server) handleSystemPromptMode(w http.ResponseWriter, r *http.Request) 
 	if body.EchoUser != nil {
 		s.Svc.SetSystemEchoUser(*body.EchoUser)
 	}
+	if calibration != nil {
+		s.Svc.SetContextCalibration(*calibration)
+	}
+	if effort != "" {
+		s.Svc.SetContextCalibrationEffort(effort)
+	}
+	if body.DeepSeekOfficialStrict != nil {
+		s.Svc.SetDeepSeekOfficialStrict(*body.DeepSeekOfficialStrict)
+	}
 	cfg := s.Svc.Config()
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
-		"ok":             true,
-		"mode":           config.NormalizeSystemPromptMode(cfg.SystemPromptMode),
-		"strip":          !cfg.SystemStripDisabled,
-		"stripAssistant": !cfg.SystemStripAssistantDisabled,
-		"echoUser":       cfg.SystemEchoUser,
+		"ok":                       true,
+		"mode":                     config.NormalizeSystemPromptMode(cfg.SystemPromptMode),
+		"strip":                    !cfg.SystemStripDisabled,
+		"stripAssistant":           !cfg.SystemStripAssistantDisabled,
+		"echoUser":                 cfg.SystemEchoUser,
+		"deepSeekOfficialStrict":   cfg.DeepSeekOfficialStrict,
+		"contextCalibration":       cfg.PlanFirst,
+		"contextCalibrationEffort": config.NormalizePlanFirstEffort(cfg.PlanFirstEffort),
+		// 旧面板兼容字段。
+		"planFirst":       cfg.PlanFirst,
+		"planFirstEffort": config.NormalizePlanFirstEffort(cfg.PlanFirstEffort),
 	})
 }
 

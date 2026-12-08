@@ -137,6 +137,8 @@ type Service struct {
 	// 请求路径只读它，绝不在请求上触发编目拉取（那会把上游调用塞进热路径）。
 	effortsMu sync.RWMutex
 	efforts   map[string]provider.EffortProfile
+	// reasoning 缓存上游返回过的 thinking，客户端丢 reasoning_content 时补齐。
+	reasoning *reasoningCache
 	Pins      *sessionpin.Table
 	// Conversations 让钉住的会话在账号不变时复用上游 X-Conversation-ID。
 	Conversations *sessionpin.ConversationTable
@@ -205,6 +207,7 @@ func New(cfg config.Config, logger *slog.Logger) *Service {
 		Started:     time.Now(),
 		oauth:       &OAuthSession{Status: "idle"},
 		Pins:        sessionpin.New(0),
+		reasoning:   newReasoningCache(8192, 45*time.Minute),
 		// 与账号钉相同 TTL（45 分钟空闲）；账号切换后 ID 会轮换。
 		Conversations: sessionpin.NewConversationTable(0),
 		Journal:       journal,
@@ -383,6 +386,52 @@ func (s *Service) SetSystemEchoUser(on bool) config.Config {
 	})
 }
 
+// SetDeepSeekOfficialStrict 热切换 DeepSeek 官方严格模式。
+func (s *Service) SetDeepSeekOfficialStrict(on bool) config.Config {
+	return s.updateConfig(func(c *config.Config) {
+		c.DeepSeekOfficialStrict = on
+	})
+}
+
+// ValidateToolChoice 在严格模式下提前校验 tool_choice；供 server 在建立 SSE 前返回 400。
+func (s *Service) ValidateToolChoice(opts CompleteOptions) error {
+	if s == nil || !s.Config().DeepSeekOfficialStrict {
+		return nil
+	}
+	return provider.ValidateOfficialToolChoice(provider.ChatOptions{
+		Model:           opts.Model,
+		ToolChoice:      opts.ToolChoice,
+		Thinking:        opts.Thinking,
+		Reasoning:       opts.Reasoning,
+		ReasoningEffort: opts.ReasoningEffort,
+		OfficialStrict:  true,
+	})
+}
+
+// SetPlanFirst 热切换「先计划再执行」两段式开关。
+func (s *Service) SetPlanFirst(on bool) config.Config {
+	return s.updateConfig(func(c *config.Config) {
+		c.PlanFirst = on
+	})
+}
+
+// SetPlanFirstEffort 热切换计划段 reasoning_effort。
+func (s *Service) SetPlanFirstEffort(effort string) config.Config {
+	normalized := config.NormalizePlanFirstEffort(effort)
+	return s.updateConfig(func(c *config.Config) {
+		c.PlanFirstEffort = normalized
+	})
+}
+
+// SetContextCalibration / SetContextCalibrationEffort 是对外名称「上下文校准」的入口。
+func (s *Service) SetContextCalibration(on bool) config.Config {
+	return s.SetPlanFirst(on)
+}
+
+func (s *Service) SetContextCalibrationEffort(effort string) config.Config {
+	return s.SetPlanFirstEffort(effort)
+}
+
 // SetTokFingerprintEnabled 热切换分词器指纹检测（默认开）。
 func (s *Service) SetTokFingerprintEnabled(on bool) config.Config {
 	return s.updateConfig(func(c *config.Config) {
@@ -548,9 +597,16 @@ func (s *Service) chatOptionsFromAccount(account accounts.Account, opts Complete
 	if product == "workbuddy" || baseURL == "" {
 		baseURL = config.ProductPortalBaseURL(site, product)
 	}
+	messages := opts.Messages
+	if s.reasoning != nil && !s.Config().ReasoningReplayDisabled && !s.Config().ReasoningCacheDisabled &&
+		opts.SessionKey != "" && hasTools(opts.Tools) {
+		// 在副本上注入：不污染调用方消息，也不把旧站点的 thinking 带到路由 fallback。
+		messages = cloneMessages(opts.Messages)
+		s.reasoning.hydrateMessages(reasoningNamespace(site, opts.SessionKey), messages, true)
+	}
 	return provider.ChatOptions{
 		Model:               opts.Model,
-		Messages:            opts.Messages,
+		Messages:            messages,
 		Stream:              opts.Stream,
 		Tools:               opts.Tools,
 		ToolChoice:          opts.ToolChoice,
@@ -588,6 +644,7 @@ func (s *Service) chatOptionsFromAccount(account accounts.Account, opts Complete
 		IOReport: systemIOFor(opts),
 		// 历史 thinking 回传：默认开（DeepSeek 规范要求带 tools 时回传）。
 		ReasoningReplay: !s.Config().ReasoningReplayDisabled,
+		OfficialStrict:  s.Config().DeepSeekOfficialStrict,
 		// 该模型的档位画像（快照里没有时 Known=false，退回全局三档）。
 		EffortProfile: s.effortProfileFor(site, opts.Model),
 	}
@@ -1075,6 +1132,13 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 		s.Pins.Remember(pinKey, account.ID)
 	}
 	s.recordSystemPromptAttempt(opts, account, site, att, nil, false)
+	if s.reasoning != nil && !s.Config().ReasoningReplayDisabled && !s.Config().ReasoningCacheDisabled && opts.SessionKey != "" && hasTools(opts.Tools) {
+		prevHash := ""
+		if n := len(opts.Messages); n > 0 {
+			prevHash = messageFingerprint(opts.Messages[n-1])
+		}
+		s.reasoning.rememberTurn(reasoningNamespace(config.NormalizeSite(site), opts.SessionKey), result.Turn, prevHash)
+	}
 	// 实际发给上游的模型：opts.Model 此时已是改写后的值（模型路由 / 标题改写）。
 	// 与客户端请求的模型不同时才有意义，Server 层据此记 routedModel。
 	routed := ""
@@ -1985,20 +2049,21 @@ func (s *Service) Status() map[string]any {
 	summary := accounts.SummarizeStoreForSite(store, s.Pool.Path(), site)
 	upstream := s.cachedUpstreamStatus()
 	return map[string]any{
-		"ok":          true,
-		"provider":    "codebuddy",
-		"transport":   transport,
-		"version":     version.Version,
-		"build":       version.Info(),
-		"uptimeMs":    time.Since(s.Started).Milliseconds(),
-		"stats":       stats,
-		"accounts":    summary,
-		"poolSite":    site,
-		"product":     product,
-		"poolProduct": product,
-		"upstream":    upstream,
-		"watch":       s.WatchStatus(),
-		"concurrency": s.Concurrency.Summary(),
+		"ok":             true,
+		"reasoningCache": s.reasoning.stats(),
+		"provider":       "codebuddy",
+		"transport":      transport,
+		"version":        version.Version,
+		"build":          version.Info(),
+		"uptimeMs":       time.Since(s.Started).Milliseconds(),
+		"stats":          stats,
+		"accounts":       summary,
+		"poolSite":       site,
+		"product":        product,
+		"poolProduct":    product,
+		"upstream":       upstream,
+		"watch":          s.WatchStatus(),
+		"concurrency":    s.Concurrency.Summary(),
 		// system 提示词策略：auto / keep / fold（管理台 06 面板显示的就是它）。
 		"systemPromptMode": s.systemPromptMode(),
 		"config": map[string]any{

@@ -73,7 +73,7 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
   // spStripAssistant / spEchoUser）。提交中禁用全部开关，避免连点
   // 造成「界面显示 A、服务端实际 B」的分叉。
   const [switchingStrip, setSwitchingStrip] = useState<
-    'strip' | 'stripAssistant' | 'echoUser' | null
+    'strip' | 'stripAssistant' | 'echoUser' | 'contextCalibration' | 'contextCalibrationEffort' | 'deepSeekOfficialStrict' | null
   >(null);
 
   const [viewTab, setViewTab] = useState<'realtime' | 'history'>('realtime');
@@ -286,6 +286,81 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
       showToast(e instanceof Error ? e.message : String(e), 'error');
       // 失败时回读服务端真值，把复选框拉回实际状态（回读再失败也只是告警，
       // 不能再从事件处理器里抛出去）。
+      await readAfterWrite();
+    } finally {
+      setSwitchingStrip(null);
+    }
+  };
+
+  const handleSwitchContextCalibration = async (
+    patch: { contextCalibration?: boolean; contextCalibrationEffort?: 'low' | 'high' | 'max' },
+  ) => {
+    if (switchingStrip) return;
+    const which = patch.contextCalibration !== undefined ? 'contextCalibration' : 'contextCalibrationEffort';
+    setSwitchingStrip(which);
+    overviewSeqRef.current++;
+    try {
+      const data = await apiRequest<{
+        contextCalibration?: boolean;
+        contextCalibrationEffort?: 'low' | 'high' | 'max';
+      }>('/direct-admin/api/system-prompt', {
+        method: 'POST',
+        body: JSON.stringify(patch),
+      });
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              contextCalibration: data.contextCalibration ?? prev.contextCalibration,
+              contextCalibrationEffort: data.contextCalibrationEffort ?? prev.contextCalibrationEffort,
+            }
+          : prev,
+      );
+      if (patch.contextCalibration !== undefined) {
+        showToast(
+          patch.contextCalibration
+            ? '上下文校准已开启（每个带工具的请求多一次计划调用）'
+            : '上下文校准已关闭',
+          'success',
+        );
+      } else {
+        showToast(
+          `校准档位已切换：${data.contextCalibrationEffort ?? patch.contextCalibrationEffort}`,
+          'success',
+        );
+      }
+      await readAfterWrite();
+    } catch (e: unknown) {
+      showToast(e instanceof Error ? e.message : String(e), 'error');
+      await readAfterWrite();
+    } finally {
+      setSwitchingStrip(null);
+    }
+  };
+
+  const handleSwitchDeepSeekOfficialStrict = async (value: boolean) => {
+    if (switchingStrip) return;
+    setSwitchingStrip('deepSeekOfficialStrict');
+    overviewSeqRef.current++;
+    try {
+      const data = await apiRequest<{ deepSeekOfficialStrict?: boolean }>(
+        '/direct-admin/api/system-prompt',
+        { method: 'POST', body: JSON.stringify({ deepSeekOfficialStrict: value }) },
+      );
+      setOverview((prev) =>
+        prev
+          ? { ...prev, deepSeekOfficialStrict: data.deepSeekOfficialStrict ?? prev.deepSeekOfficialStrict }
+          : prev,
+      );
+      showToast(
+        value
+          ? 'DeepSeek 官方严格模式已开启（默认 thinking enabled + high；required/指定函数 + 思考直接 400）'
+          : 'DeepSeek 官方严格模式已关闭（回退 CodeBuddy/WorkBuddy 兼容）',
+        'success',
+      );
+      await readAfterWrite();
+    } catch (e: unknown) {
+      showToast(e instanceof Error ? e.message : String(e), 'error');
       await readAfterWrite();
     } finally {
       setSwitchingStrip(null);
@@ -699,7 +774,59 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
             />
             额外把 system 复制进 user（实验）
           </label>
+          <label
+            className="inline-flex items-center gap-2 text-xs text-[var(--fg-2)] cursor-pointer"
+            title="开启后上游请求按 DeepSeek 官方语义：客户端未指定时默认 thinking enabled + high；required/指定函数 + 思考直接 400；只发 max_tokens。关闭回退 CodeBuddy/WorkBuddy 兼容。"
+          >
+            <input
+              id="spDeepSeekOfficialStrict"
+              type="checkbox"
+              className="accent-[var(--accent)]"
+              checked={overview?.deepSeekOfficialStrict === true}
+              disabled={!overview || switchingStrip !== null}
+              onChange={(e) => handleSwitchDeepSeekOfficialStrict(e.target.checked)}
+            />
+            DeepSeek 官方严格模式
+          </label>
+          <label
+            className="inline-flex items-center gap-2 text-xs text-[var(--fg-2)] cursor-pointer"
+            title="只约束输出 schema：先写一份 JSON 计划（goal / allowed_files / steps / done_when），再执行。不保证模型思考，也不替代工具思考门禁。开启后每个带工具的请求会多一次计划调用；计划段失败自动回退单段。默认关闭。"
+          >
+            <input
+              id="spContextCalibration"
+              type="checkbox"
+              className="accent-[var(--accent)]"
+              checked={overview?.contextCalibration === true}
+              disabled={!overview || switchingStrip !== null}
+              onChange={(e) => handleSwitchContextCalibration({ contextCalibration: e.target.checked })}
+            />
+            上下文校准（Schema 级 Plan-First）
+          </label>
+          <label
+            className="inline-flex items-center gap-2 text-xs text-[var(--fg-2)]"
+            title="只影响生成 JSON 计划的那一次调用；执行段仍用客户端自己的 reasoning_effort。low 快/便宜，high 更细，max 最深、最慢、最贵。"
+          >
+            计划段思考强度
+            <select
+              id="spContextCalibrationEffort"
+              value={overview?.contextCalibrationEffort || 'low'}
+              disabled={!overview || switchingStrip !== null}
+              onChange={(e) =>
+                handleSwitchContextCalibration({
+                  contextCalibrationEffort: e.target.value as 'low' | 'high' | 'max',
+                })
+              }
+              className="ds-input px-1.5 py-0.5 text-xs"
+            >
+              <option value="low">low（快 / 省）</option>
+              <option value="high">high（更细）</option>
+              <option value="max">max（最深）</option>
+            </select>
+          </label>
         </div>
+        <p className="text-[11px] text-[var(--fg-3)] m-0 leading-relaxed">
+          上下文校准会先额外发一次“只出 JSON 计划”的调用；计划段思考强度只影响这次调用，执行段仍用客户端自己的 reasoning_effort。low 快/省，high 更细，max 最深、最慢、最贵。
+        </p>
       </Card>
 
       {/* 整齐对称的统计指标 */}
