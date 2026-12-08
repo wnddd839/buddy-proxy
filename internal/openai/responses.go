@@ -2,6 +2,7 @@ package openai
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/provider"
@@ -101,8 +102,28 @@ func (r *ResponsesRequest) ToMessages() (messages []map[string]any, tools any, t
 			messages = append(messages, map[string]any{"role": "user", "content": input})
 		}
 	default:
+		pendingReasoning := ""
 		for _, item := range toItemList(r.Input) {
+			typ := responsesItemType(item)
+			if typ == "reasoning" {
+				if text := responsesReasoningText(item); text != "" {
+					pendingReasoning = text
+				}
+				continue
+			}
+			before := len(messages)
 			messages = appendItemAsMessages(messages, item)
+			if pendingReasoning == "" || len(messages) == before {
+				continue
+			}
+			last := messages[len(messages)-1]
+			producesAssistant := typ == "function_call" ||
+				(typ == "message" && normalizeResponsesRole(item.Role) == "assistant")
+			if producesAssistant && fmt.Sprint(last["role"]) == "assistant" {
+				last["reasoning_content"] = pendingReasoning
+			}
+			// 任何其它 item 都会切断配对，不能跨 user/tool 串位。
+			pendingReasoning = ""
 		}
 	}
 
@@ -149,6 +170,71 @@ func toItemList(input any) []ResponsesInputItem {
 		return nil
 	}
 	return items
+}
+
+func responsesItemType(item ResponsesInputItem) string {
+	typ := strings.ToLower(strings.TrimSpace(item.Type))
+	if typ == "" && item.Role != "" {
+		return "message"
+	}
+	return typ
+}
+
+// responsesReasoningText 取 reasoning item 的文本：
+// 优先 content[] 中 type=reasoning_text 的 text；
+// 回退 summary[] 中 type=summary_text 的 text（部分客户端只发这个）。
+func responsesReasoningText(item ResponsesInputItem) string {
+	part := func(m map[string]any) string {
+		typ := strings.ToLower(strings.TrimSpace(fmt.Sprint(m["type"])))
+		if typ != "reasoning_text" && typ != "summary_text" {
+			return ""
+		}
+		text := strings.TrimSpace(fmt.Sprint(m["text"]))
+		if text == "" || text == "<nil>" {
+			text = strings.TrimSpace(fmt.Sprint(m["summary_text"]))
+		}
+		if text == "" || text == "<nil>" {
+			return ""
+		}
+		return text
+	}
+	collect := func(v any) string {
+		switch parts := v.(type) {
+		case string:
+			return strings.TrimSpace(parts)
+		case []any:
+			var b strings.Builder
+			for _, p := range parts {
+				m, ok := p.(map[string]any)
+				if !ok {
+					continue
+				}
+				if text := part(m); text != "" {
+					if b.Len() > 0 {
+						b.WriteString("\n")
+					}
+					b.WriteString(text)
+				}
+			}
+			return b.String()
+		case []map[string]any:
+			var b strings.Builder
+			for _, m := range parts {
+				if text := part(m); text != "" {
+					if b.Len() > 0 {
+						b.WriteString("\n")
+					}
+					b.WriteString(text)
+				}
+			}
+			return b.String()
+		}
+		return ""
+	}
+	if text := collect(item.Content); text != "" {
+		return text
+	}
+	return collect(item.Summary)
 }
 
 // appendItemAsMessages 把单个 Responses item 展开为 chat messages。
