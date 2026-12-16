@@ -241,6 +241,9 @@ func summarizeResourceAccounts(items []any) Credits {
 		if item == nil {
 			continue
 		}
+		if !isCreditResource(item) {
+			continue
+		}
 		capacityType := int(asNumberOr(item["CapacityType"], item["capacityType"], 0))
 		var left, size, usedAmount *float64
 		slicePeriodEnd := ""
@@ -287,7 +290,7 @@ func summarizeResourceAccounts(items []any) Credits {
 			ResourceID:         strings.TrimSpace(fmt.Sprint(firstAny(item, "ResourceId", "resourceId"))),
 			Status:             firstAny(item, "Status", "status"),
 			CapacityType:       capacityType,
-			Unit:               strutil.First(strings.TrimSpace(fmt.Sprint(firstAny(item, "CapacityUnit", "OriginUnit"))), "credits"),
+			Unit:               resourceUnit(item),
 			Remaining:          left,
 			Total:              size,
 			Used:               usedAmount,
@@ -316,6 +319,29 @@ func summarizeResourceAccounts(items []any) Credits {
 		}
 	}
 	return out
+}
+
+// resourceUnit 返回套餐的计费单位。旧响应可能没有 CapacityUnit/OriginUnit，
+// 此时按 credits 兼容；空字符串不能遮蔽下一个候选字段。
+func resourceUnit(item map[string]any) string {
+	for _, key := range []string{"CapacityUnit", "capacityUnit", "OriginUnit", "originUnit"} {
+		value, ok := item[key]
+		if !ok || value == nil {
+			continue
+		}
+		unit := strings.TrimSpace(fmt.Sprint(value))
+		if unit == "" || unit == "<nil>" {
+			continue
+		}
+		return strings.ToLower(unit)
+	}
+	return "credits"
+}
+
+// isCreditResource 只把积分套餐计入 Credits 余额。资源点包
+// （CapacityUnit=point）属于云服务资源，不参与对话积分汇总。
+func isCreditResource(item map[string]any) bool {
+	return resourceUnit(item) == "credits"
 }
 
 func mapDosageNotify(data map[string]any) Notify {
