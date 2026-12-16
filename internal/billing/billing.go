@@ -322,17 +322,20 @@ func summarizeResourceAccounts(items []any) Credits {
 }
 
 // resourceUnit 返回套餐的计费单位。旧响应可能没有 CapacityUnit/OriginUnit，
-// 此时按 credits 兼容；fmt.Sprint(nil) 会产生 "<nil>"，也要归一到 credits。
+// 此时按 credits 兼容；空字符串不能遮蔽下一个候选字段。
 func resourceUnit(item map[string]any) string {
-	unit := strings.TrimSpace(fmt.Sprint(firstAny(
-		item,
-		"CapacityUnit", "capacityUnit",
-		"OriginUnit", "originUnit",
-	)))
-	if unit == "" || unit == "<nil>" {
-		return "credits"
+	for _, key := range []string{"CapacityUnit", "capacityUnit", "OriginUnit", "originUnit"} {
+		value, ok := item[key]
+		if !ok || value == nil {
+			continue
+		}
+		unit := strings.TrimSpace(fmt.Sprint(value))
+		if unit == "" || unit == "<nil>" {
+			continue
+		}
+		return strings.ToLower(unit)
 	}
-	return strings.ToLower(unit)
+	return "credits"
 }
 
 // isCreditResource 只把积分套餐计入 Credits 余额。资源点包

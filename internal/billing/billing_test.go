@@ -119,6 +119,9 @@ func TestIsCreditResourceUnitVariants(t *testing.T) {
 		{"origin fallback", map[string]any{"OriginUnit": "credits"}, true},
 		{"missing unit", map[string]any{}, true},
 		{"explicit nil", map[string]any{"CapacityUnit": nil}, true},
+		{"empty capacity unit falls back to origin point", map[string]any{"CapacityUnit": " ", "OriginUnit": "point"}, false},
+		{"empty capacity unit falls back to origin credits", map[string]any{"CapacityUnit": "", "OriginUnit": "credits"}, true},
+		{"explicit nil falls back to origin point", map[string]any{"CapacityUnit": nil, "OriginUnit": "point"}, false},
 		{"point", map[string]any{"CapacityUnit": "point"}, false},
 		{"point wins over origin", map[string]any{"CapacityUnit": "point", "OriginUnit": "credits"}, false},
 	}
