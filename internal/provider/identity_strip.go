@@ -75,17 +75,33 @@ var blockedIdentityPrefixes = map[string][]string{
 // 2026-11-17 实弹反推：归一化串前后贴任意字符仍被拦；删掉其中的 "@" 或把
 // "workspace root" 改成 "workspace roox" 即放行 —— 说明是归一化后的子串匹配。
 //
-// 已知条目来自 dsh（DeepSeek Harness）自带 file-reference 段的开头：
+// 已知条目：
 //
-//	Tokens prefixed with @ are paths the user explicitly referenced.
-//	Relative paths resolve from the workspace root
+// 1. dsh（DeepSeek Harness）自带 file-reference 段的开头：
 //
-// 该段由 @deepseek-ai/dsh-file-reference 的 FILE_REFERENCE_PROMPT 常量提供，
-// 经 dsh-file-reference-local 注册为 system section "context:file-reference"，
-// 每个 dsh web 实例都会带，与第三方插件无关。
+//		Tokens prefixed with @ are paths the user explicitly referenced.
+//		Relative paths resolve from the workspace root
+//
+//	   该段由 @deepseek-ai/dsh-file-reference 的 FILE_REFERENCE_PROMPT 常量提供，
+//	   经 dsh-file-reference-local 注册为 system section "context:file-reference"，
+//	   每个 dsh web 实例都会带，与第三方插件无关。
+//
+// 2. dsh Web GUI 表面说明的前两句（2026-12-25 实弹反推，domestic 单独新增）：
+//
+//		You are interacting with the user through the DeepSeek Harness Web GUI
+//		whose URL the runtime context names. When the user refers to "this page",
+//		"this GUI", or "this app" without naming another target, they mean this GUI.
+//
+//	   该句由 @deepseek-ai/dsh-harness-dev-context 的 WEB_SURFACE_PROMPT 注入
+//	   system（app:web-surface 段），每个 dsh web 会话必带。宿主快径验证：
+//	   完整 system 仅删掉这一句（221 字节）后，kimi-k3.2-flash /
+//	   deepseek-v4.1-flash / hy4.1-flash 三个模型直连上游全部 200；保留该句则
+//	   全部 400 code 11128。必须收录完整两句（含逗号、引号与句末句号）；
+//	   只留前半句或删掉句末句号上游均放行。
 var blockedContainsRules = map[string][]string{
 	"domestic": {
 		"tokensprefixedwith@arepathstheuserexplicitlyreferenced.relativepathsresolvefromtheworkspaceroot",
+		"youareinteractingwiththeuserthroughthedeepseekharnesswebguiwhoseurltheruntimecontextnames.whentheuserrefersto\"thispage\",\"thisgui\",or\"thisapp\"withoutnaminganothertarget,theymeanthisgui.",
 	},
 }
 
