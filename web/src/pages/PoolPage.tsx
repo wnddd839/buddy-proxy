@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarCheck2,
   ChevronDown,
@@ -30,6 +30,7 @@ import type {
   StatusPayload,
 } from '@/types/api';
 import {
+  checkin48hProgress,
   computeAccountStates,
   computeCreditLevel,
   computeExpirySummary,
@@ -164,11 +165,16 @@ export function PoolPage({
     }
   }, [quotaFloorSaved]);
 
-  // 切换站点时清空上次批量操作输出
+  // 切换站点时清空上次批量操作输出。只认 activeSite 的真实变化：
+  // 若依赖 busy 状态，批次结束 setCheckinBusy(false) 会触发同一条 effect，
+  // 把刚写入的结果日志立刻清空，结果面板永远看不到明细。
+  const lastLogSiteRef = useRef(activeSite);
   useEffect(() => {
-    if (!checkinBusy) setCheckinLog('');
-    if (!poolTestBusy) setPoolTestLog('');
-  }, [activeSite, checkinBusy, poolTestBusy]);
+    if (lastLogSiteRef.current === activeSite) return;
+    lastLogSiteRef.current = activeSite;
+    setCheckinLog('');
+    setPoolTestLog('');
+  }, [activeSite]);
 
   // 响应从首页跳转过来直接筛选问题账号
   useEffect(() => {
@@ -320,6 +326,7 @@ export function PoolPage({
   // 批量签到
   const handlePoolCheckin = async () => {
     setCheckinBusy(true);
+    setCheckinLog('');
     try {
       const data = await apiRequest<PoolCheckinResult>('/direct-admin/api/codebuddy/checkin', {
         method: 'POST',
@@ -365,6 +372,7 @@ export function PoolPage({
   // 批量 Chat 探测
   const handlePoolTest = async () => {
     setPoolTestBusy(true);
+    setPoolTestLog('');
     try {
       const body: Record<string, string> = { site: activeSite };
       if (testModel) body.model = testModel;
@@ -819,7 +827,7 @@ export function PoolPage({
 
   const renderCheckinPill = (a: AccountSummary) => {
     const state = a.checkinToday || 'none';
-    const count = Number(a.checkinCount48h || 0);
+    const progress = checkin48hProgress(a.checkinCount48h);
     let tone: 'ok' | 'err' | 'neutral' = 'neutral';
     let text = '未签到';
     if (state === 'done' || state === 'already') {
@@ -831,10 +839,10 @@ export function PoolPage({
     }
     const nextLabel = formatNextCheckin(a.checkinNextAt);
     const body =
-      `${text} · ${count}/2` +
+      `${text} · ${progress.text}` +
       (nextLabel && state !== 'done' && state !== 'already' ? ` · 下次 ${nextLabel}` : '');
     const title =
-      `最近 48 小时成功签到 ${count} 次（目标 2 次）` +
+      progress.title +
       (state === 'failed' && a.checkinLastError ? `；失败原因：${a.checkinLastError}` : '') +
       (nextLabel ? `；下次自动签到：${nextLabel}` : '');
     return (

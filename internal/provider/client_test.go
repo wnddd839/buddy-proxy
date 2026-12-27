@@ -1,6 +1,7 @@
 package provider_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -324,9 +325,18 @@ func TestDescribeUpstreamBodyMasksPrompt(t *testing.T) {
 	if len(msgs) != 2 {
 		t.Fatalf("messages=%v", fp["messages"])
 	}
-	preview, _ := msgs[0]["preview"].(string)
-	if len(preview) > 200 || preview == "" {
-		t.Fatalf("preview len=%d", len(preview))
+	if _, ok := msgs[0]["preview"]; ok {
+		t.Fatalf("default log fingerprint must not leak prompt preview: %v", msgs[0])
+	}
+	if msgs[0]["contentLen"] != len("You are a large language model trained by Microsoft.") {
+		t.Fatalf("contentLen=%v", msgs[0]["contentLen"])
+	}
+	if hash, _ := msgs[0]["contentHash"].(string); len(hash) != 16 {
+		t.Fatalf("contentHash=%q want 16 hex chars", hash)
+	}
+	raw, _ := json.Marshal(fp)
+	if strings.Contains(string(raw), "Microsoft") || strings.Contains(string(raw), "You are a large language model") {
+		t.Fatalf("fingerprint leaked prompt body: %s", raw)
 	}
 	if _, ok := fp["temperature"]; !ok {
 		t.Fatalf("temperature missing: %v", fp)

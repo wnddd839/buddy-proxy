@@ -3,6 +3,7 @@ package checkin
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -84,28 +85,87 @@ func (l *Log) Read() ([]Entry, error) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.readLocked()
+	entries, changed, err := l.readLocked()
+	if err != nil {
+		return nil, err
+	}
+	if changed {
+		// 历史日志里的明文代理凭据在读到时顺手清洗回磁盘；即使回写失败，
+		// 返回给调用方的也已经是脱敏后的条目。
+		_ = l.writeLocked(entries)
+	}
+	return entries, nil
 }
 
-func (l *Log) readLocked() ([]Entry, error) {
+// redactEgress 去掉出口 URL 中的 userinfo（用户名和密码都视为凭据），
+// 只保留协议与主机端口供排障展示。
+func redactEgress(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.User != nil {
+		u.User = url.User("***")
+		return u.String()
+	}
+	// 解析失败的畸形 URL：按最后一个 @ 切开，绝不保留 userinfo。
+	if at := strings.LastIndex(trimmed, "@"); at >= 0 {
+		rest := trimmed[at+1:]
+		if idx := strings.Index(trimmed, "://"); idx >= 0 && idx < at {
+			return trimmed[:idx+3] + "***@" + rest
+		}
+		return "***@" + rest
+	}
+	return trimmed
+}
+
+func redactEntry(e Entry) (Entry, bool) {
+	redacted := redactEgress(e.Egress)
+	if redacted == e.Egress {
+		return e, false
+	}
+	e.Egress = redacted
+	return e, true
+}
+
+func (l *Log) writeLocked(entries []Entry) error {
+	store := logStore{Version: 1, Entries: entries}
+	raw, err := json.MarshalIndent(store, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(l.path), 0o700); err != nil {
+		return err
+	}
+	return atomicwrite.Write(l.path, append(raw, '\n'), 0o600)
+}
+
+func (l *Log) readLocked() ([]Entry, bool, error) {
 	raw, err := os.ReadFile(l.path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return []Entry{}, nil
+			return []Entry{}, false, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 	var store logStore
 	if err := json.Unmarshal(raw, &store); err != nil {
-		return nil, fmt.Errorf("checkin: 解析 %s 失败: %w", l.path, err)
+		return nil, false, fmt.Errorf("checkin: 解析 %s 失败: %w", l.path, err)
 	}
 	if store.Entries == nil {
-		return []Entry{}, nil
+		return []Entry{}, false, nil
 	}
 	sort.SliceStable(store.Entries, func(i, j int) bool {
 		return store.Entries[i].ExecutedAt() < store.Entries[j].ExecutedAt()
 	})
-	return store.Entries, nil
+	changed := false
+	for i := range store.Entries {
+		if redacted, ok := redactEntry(store.Entries[i]); ok {
+			store.Entries[i] = redacted
+			changed = true
+		}
+	}
+	return store.Entries, changed, nil
 }
 
 // Append 追加一条记录，并顺手做过期清理与条数上限。
@@ -119,12 +179,13 @@ func (l *Log) Append(e Entry) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	entries, err := l.readLocked()
+	entries, _, err := l.readLocked()
 	if err != nil {
 		// 文件损坏时不要让签到本身失败——从空开始重建，坏文件留档。
 		_ = os.Rename(l.path, l.path+".corrupt")
 		entries = []Entry{}
 	}
+	e, _ = redactEntry(e)
 	entries = append(entries, e)
 
 	// 过期清理。边界用 <（严格早于 48h 才丢），保证「正好 48h」的条目保留。
@@ -143,15 +204,7 @@ func (l *Log) Append(e Entry) error {
 		entries = entries[len(entries)-maxEntries:]
 	}
 
-	store := logStore{Version: 1, Entries: entries}
-	raw, err := json.MarshalIndent(store, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(l.path), 0o700); err != nil {
-		return err
-	}
-	return atomicwrite.Write(l.path, append(raw, '\n'), 0o600)
+	return l.writeLocked(entries)
 }
 
 // Today 返回该账号指定日期（北京时间 YYYY-MM-DD）的最后一条记录。
@@ -176,7 +229,7 @@ func (l *Log) Today(accountID, day string) (Entry, bool) {
 	return best, found
 }
 
-// Count48h 统计该账号在最近 48 小时内成功签到的**北京时间自然日数**。
+// Count48h 统计该账号在最近 48 小时内成功签到的**北京时间自然日数**，封顶 2。
 // 前端「48 小时 N/2」的分子就是它；分母由 UI 硬编码为 2。
 //
 // 必须按自然日去重：同一天自动签到后再手动点一次、或重复点击，每次都会落一条
@@ -198,6 +251,11 @@ func (l *Log) Count48h(accountID string, now time.Time) int {
 			day = time.UnixMilli(e.ExecutedAt()).In(beijing).Format("2006-01-02")
 		}
 		seen[day] = struct{}{}
+	}
+	// 48h 窗口可能横跨 3 个北京时间自然日，但 UI 目标固定为 2 次；
+	// 出现 3 个成功自然日时按封顶 2 处理，避免显示 3/2。
+	if len(seen) > 2 {
+		return 2
 	}
 	return len(seen)
 }

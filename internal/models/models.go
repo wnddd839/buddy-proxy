@@ -2,6 +2,7 @@ package models
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -187,6 +188,7 @@ func (c *Lister) List(ctx context.Context, client *provider.Client, opts ListOpt
 	// All catalog sources and fallbacks share this account's bound transport.
 	client = &provider.Client{HTTP: client.For(opts.Proxy), IDEVersion: client.IDEVersion, Log: client.Log}
 	chatOpts := provider.ChatOptions{
+		Proxy:               opts.Proxy,
 		BearerToken:         opts.BearerToken,
 		UserID:              opts.UserID,
 		BaseURL:             opts.BaseURL,
@@ -267,26 +269,52 @@ type Lister struct {
 
 func NewLister() *Lister { return &Lister{badUntil: map[string]time.Time{}} }
 
-func (c *Lister) consoleBlocked(host string) bool {
+// consoleCacheKey 把负缓存隔离到「目标 host + 账号/凭据/区域/出口」维度，
+// 避免单个账号目录请求失败冻结同 host 上其它账号。
+func consoleCacheKey(host string, opts provider.ChatOptions) string {
+	h := sha256.New()
+	for _, field := range []string{
+		host,
+		opts.BearerToken,
+		opts.UserID,
+		opts.EnterpriseID,
+		opts.TenantID,
+		opts.DepartmentFullName,
+		opts.Domain,
+		opts.BaseURL,
+		opts.APIEndpoint,
+		opts.ChatCompletionsPath,
+		opts.Site,
+		opts.Product,
+		opts.InternetEnvironment,
+		opts.Proxy,
+	} {
+		_, _ = h.Write([]byte(field))
+		_, _ = h.Write([]byte{0})
+	}
+	return host + "\x00" + fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func (c *Lister) consoleBlocked(key string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	until, ok := c.badUntil[host]
+	until, ok := c.badUntil[key]
 	return ok && time.Now().Before(until)
 }
 
-func (c *Lister) markConsoleBad(host string) {
+func (c *Lister) markConsoleBad(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.badUntil == nil {
 		c.badUntil = map[string]time.Time{}
 	}
-	c.badUntil[host] = time.Now().Add(consoleFailTTL)
+	c.badUntil[key] = time.Now().Add(consoleFailTTL)
 }
 
-func (c *Lister) clearConsoleBad(host string) {
+func (c *Lister) clearConsoleBad(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.badUntil, host)
+	delete(c.badUntil, key)
 }
 
 // fetchHosts 并发拉取同一路径的多个 host，结果按 bases 顺序返回。
@@ -455,19 +483,26 @@ func (c *Lister) fetchConsole(ctx context.Context, client *provider.Client, opts
 		hostErrs []string
 	)
 	active := make([]string, 0, len(candidates))
+	activeKeys := make([]string, 0, len(candidates))
 	for _, base := range candidates {
 		host := provider.NormalizeBaseURL(base)
-		if !fresh && c.consoleBlocked(host) {
+		key := consoleCacheKey(host, opts)
+		if !fresh && c.consoleBlocked(key) {
 			hostErrs = append(hostErrs, host+": skipped (recent failure)")
 			continue
 		}
 		active = append(active, base)
+		activeKeys = append(activeKeys, key)
 	}
 	rowsByHost, errs := c.fetchHosts(ctx, client.HTTP, active, consoleModelsPath, headers)
 	for i, base := range active {
 		host := provider.NormalizeBaseURL(base)
+		key := activeKeys[i]
 		if errs[i] != nil {
-			c.markConsoleBad(host)
+			// 调用方主动取消/超时不代表 host 故障，不能据此冻结负缓存。
+			if ctx.Err() == nil {
+				c.markConsoleBad(key)
+			}
 			lastErr = errs[i]
 			hostErrs = append(hostErrs, host+": "+errs[i].Error())
 			continue
@@ -477,7 +512,7 @@ func (c *Lister) fetchConsole(ctx context.Context, client *provider.Client, opts
 			hostErrs = append(hostErrs, host+": empty models")
 			continue
 		}
-		c.clearConsoleBad(host)
+		c.clearConsoleBad(key)
 		batches = append(batches, rowsByHost[i])
 	}
 	merged := mergeModelsByPublicID(batches...)

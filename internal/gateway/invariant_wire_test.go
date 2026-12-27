@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -59,6 +61,26 @@ func TestRecordChatWithoutSink(t *testing.T) {
 	svc := New(config.Config{Site: "domestic"}, nil)
 	t.Cleanup(func() { _ = svc.Close() })
 	svc.RecordChat(ChatRecordInput{Started: time.Now(), Model: "m", Ok: true})
+}
+
+// 决策日志 30 天 retention 必须在运行期生效，而不是只在启动时清理一次。
+func TestRecordChatPrunesExpiredDecisionLogsAtRuntime(t *testing.T) {
+	sink, store := newSinkForTest(t)
+	svc := New(config.Config{Site: "domestic"}, nil)
+	t.Cleanup(func() { _ = svc.Close() })
+	svc.SetInvariants(sink)
+	// 模拟距上次清理已超过 1 小时（进程已运行很久）。
+	prevPruned := invariantsPrunedAt.Swap(0)
+	t.Cleanup(func() { invariantsPrunedAt.Store(prevPruned) })
+
+	expired := filepath.Join(store.Dir(), "proxy-decisions-20200101.jsonl")
+	if err := os.WriteFile(expired, []byte("{\"kind\":\"request\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc.RecordChat(ChatRecordInput{Started: time.Now(), ProxyRequestID: "prune-1", Model: "m", Ok: true})
+	if _, err := os.Stat(expired); !os.IsNotExist(err) {
+		t.Fatalf("expired decision log must be pruned on runtime request path; stat err=%v", err)
+	}
 }
 
 // 观察者必须把扣减额以「实际变化量」记进 state，供 I2a 对账。

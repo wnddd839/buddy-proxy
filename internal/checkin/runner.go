@@ -204,49 +204,57 @@ func (r *Runner) due(ctx context.Context, prev, now time.Time) {
 		r.log.Warn("checkin: 号池读取失败", "error", err)
 		return
 	}
-	day := now.In(beijing).Format("2006-01-02")
+	// 窗口可能跨过北京时间零点：prev 在昨天、now 在今天就漏掉昨天的计划时刻。
+	// 这里按 prev..now 覆盖到的每个自然日分别计算 dueAt，Entry.Day 记计划日。
+	startLocal := prev.In(beijing)
+	endLocal := now.In(beijing)
+	startDate := time.Date(startLocal.Year(), startLocal.Month(), startLocal.Day(), 0, 0, 0, 0, beijing)
+	endDate := time.Date(endLocal.Year(), endLocal.Month(), endLocal.Day(), 0, 0, 0, 0, beijing)
 
 	// 同一窗口的到点账号串行执行完，再推进游标，避免丢掉未处理规则。
 	for _, rule := range rules {
 		if ctx.Err() != nil {
 			return
 		}
-		at := r.dueAt(rule, day)
-		if !at.After(prev) || at.After(now) {
-			continue
+		for d := startDate; !d.After(endDate); d = d.AddDate(0, 0, 1) {
+			scheduleDay := d.Format("2006-01-02")
+			at := r.dueAt(rule, scheduleDay)
+			if !at.After(prev) || at.After(now) {
+				continue
+			}
+			account, found := findAccount(pool, rule.AccountID)
+			if !found || !account.Enabled || !accounts.HasCredentials(account) {
+				r.log.Info("checkin: 跳过不可用账号", "accountId", rule.AccountID)
+				continue
+			}
+			cfg := r.config()
+			ranAt := now.UnixMilli()
+			result, degraded, egress := r.runOne(ctx, account, cfg)
+			entry := Entry{
+				AccountID: account.ID,
+				Day:       scheduleDay,
+				// At = 计划时刻（排班表事实），RanAt = 真实执行时刻。
+				// 旧实现两者都用 now，导致事后完全看不出是否按点执行。
+				At:       at.UnixMilli(),
+				RanAt:    ranAt,
+				OK:       result.OK,
+				Already:  result.AlreadyCheckedIn,
+				Credits:  result.RewardCredits,
+				Message:  result.Message,
+				Egress:   egress,
+				Degraded: degraded,
+			}
+			if err := r.results.Append(entry); err != nil {
+				r.log.Warn("checkin: 结果落盘失败", "accountId", account.ID, "error", err)
+			}
+			if result.OK {
+				r.log.Info("checkin: 自动签到完成", "accountId", account.ID, "already", result.AlreadyCheckedIn, "credits", result.RewardCredits, "degraded", degraded)
+			} else {
+				r.log.Warn("checkin: 自动签到未成功", "accountId", account.ID, "message", result.Message, "degraded", degraded)
+			}
 		}
-		account, found := findAccount(pool, rule.AccountID)
-		if !found || !account.Enabled || !accounts.HasCredentials(account) {
-			r.log.Info("checkin: 跳过不可用账号", "accountId", rule.AccountID)
-			continue
-		}
-		cfg := r.config()
-		ranAt := now.UnixMilli()
-		result, degraded, egress := r.runOne(ctx, account, cfg)
-		entry := Entry{
-			AccountID: account.ID,
-			Day:       day,
-			// At = 计划时刻（排班表事实），RanAt = 真实执行时刻。
-			// 旧实现两者都用 now，导致事后完全看不出是否按点执行。
-			At:       at.UnixMilli(),
-			RanAt:    ranAt,
-			OK:       result.OK,
-			Already:  result.AlreadyCheckedIn,
-			Credits:  result.RewardCredits,
-			Message:  result.Message,
-			Egress:   egress,
-			Degraded: degraded,
-		}
-		if err := r.results.Append(entry); err != nil {
-			r.log.Warn("checkin: 结果落盘失败", "accountId", account.ID, "error", err)
-		}
-		if result.OK {
-			r.log.Info("checkin: 自动签到完成", "accountId", account.ID, "already", result.AlreadyCheckedIn, "credits", result.RewardCredits, "degraded", degraded)
-		} else {
-			r.log.Warn("checkin: 自动签到未成功", "accountId", account.ID, "message", result.Message, "degraded", degraded)
-		}
-
 	}
+	day := now.In(beijing).Format("2006-01-02")
 	r.retryFailed(ctx, rules, pool, day, now)
 }
 

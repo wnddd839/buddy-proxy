@@ -218,3 +218,74 @@ func TestStreamBuilder_Failed(t *testing.T) {
 		t.Fatalf("error message wrong: %+v", ev.Response.Error)
 	}
 }
+
+// 流式 completed 帧里的 response.output 必须复用前面事件已经发出的 item ID，
+// 否则严格客户端（按 item_id 关联 output_item.added/delta/done）会对不上。
+func TestStreamBuilder_CompletedOutputUsesStreamedItemIDs(t *testing.T) {
+	t.Run("reasoning and message", func(t *testing.T) {
+		b := NewResponseStreamBuilder("resp_ids_1", "auto", nil)
+		var all []ResponseStreamEvent
+		all = append(all, b.CreatedEvents()...)
+		all = append(all, b.ReasoningStart()...)
+		all = append(all, b.ReasoningDelta("thinking")...)
+		all = append(all, b.MessageStart()...)
+		all = append(all, b.MessageDelta("hello")...)
+		all = append(all, b.Completed(provider.Turn{Thinking: "thinking", Text: "hello"})...)
+
+		addedByType := map[string]string{}
+		for _, e := range all {
+			if e.Type == "response.output_item.added" && e.Item != nil {
+				addedByType[e.Item.Type] = e.Item.ID
+			}
+		}
+		completed := all[len(all)-1]
+		if completed.Type != "response.completed" || completed.Response == nil {
+			t.Fatalf("last event wrong: %+v", completed)
+		}
+		if len(completed.Response.Output) != 2 {
+			t.Fatalf("output len=%d want 2: %+v", len(completed.Response.Output), completed.Response.Output)
+		}
+		for _, item := range completed.Response.Output {
+			if want := addedByType[item.Type]; want == "" || item.ID != want {
+				t.Fatalf("completed %s item id=%q want streamed added id %q", item.Type, item.ID, want)
+			}
+		}
+	})
+
+	t.Run("tool calls", func(t *testing.T) {
+		b := NewResponseStreamBuilder("resp_ids_2", "auto", nil)
+		var all []ResponseStreamEvent
+		all = append(all, b.CreatedEvents()...)
+		all = append(all, b.ToolCallStart("call_1", "shell")...)
+		all = append(all, b.ToolCallDelta(`{\"cmd\":\"ls\"}`)...)
+		all = append(all, b.ToolCallDone()...)
+		all = append(all, b.ToolCallStart("call_2", "read")...)
+		all = append(all, b.ToolCallDelta(`{\"path\":\"a\"}`)...)
+		all = append(all, b.Completed(provider.Turn{ToolUses: []provider.ToolUse{
+			{ID: "call_1", Name: "shell", Input: map[string]any{"cmd": "ls"}},
+			{ID: "call_2", Name: "read", Input: map[string]any{"path": "a"}},
+		}})...)
+
+		var addedIDs []string
+		for _, e := range all {
+			if e.Type == "response.output_item.added" && e.Item != nil && e.Item.Type == "function_call" {
+				addedIDs = append(addedIDs, e.Item.ID)
+			}
+		}
+		completed := all[len(all)-1]
+		if completed.Type != "response.completed" || completed.Response == nil {
+			t.Fatalf("last event wrong: %+v", completed)
+		}
+		if len(completed.Response.Output) != len(addedIDs) {
+			t.Fatalf("output len=%d want %d", len(completed.Response.Output), len(addedIDs))
+		}
+		for i, item := range completed.Response.Output {
+			if item.Type != "function_call" || item.ID != addedIDs[i] {
+				t.Fatalf("output[%d] type=%s id=%q want streamed id %q", i, item.Type, item.ID, addedIDs[i])
+			}
+		}
+		if completed.Response.Output[0].CallID != "call_1" || completed.Response.Output[1].CallID != "call_2" {
+			t.Fatalf("call ids wrong: %+v", completed.Response.Output)
+		}
+	})
+}

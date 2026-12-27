@@ -88,18 +88,62 @@ export function formatResetAt(ms?: number): string {
   }
 }
 
+/** 后端签到调度/日志固定使用北京时间（UTC+8），与浏览器本地时区无关。 */
+export const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+export interface BeijingParts {
+  year: number;
+  month: number;
+  day: number;
+  hours: number;
+  minutes: number;
+  seconds: number;
+}
+
+export function beijingParts(ms?: number): BeijingParts | null {
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return null;
+  const d = new Date(n + BEIJING_OFFSET_MS);
+  if (Number.isNaN(d.getTime())) return null;
+  return {
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth() + 1,
+    day: d.getUTCDate(),
+    hours: d.getUTCHours(),
+    minutes: d.getUTCMinutes(),
+    seconds: d.getUTCSeconds(),
+  };
+}
+
+/** 返回该时刻在北京时间当天的分钟数（0..1439）；无效或 0 值返回 null。 */
+export function beijingMinuteOfDay(ms?: number): number | null {
+  const n = Number(ms || 0);
+  if (!n) return null;
+  const p = beijingParts(n);
+  if (!p) return null;
+  return p.hours * 60 + p.minutes;
+}
+
+/** 北京时间 MM/DD HH:mm（签到审计日志等后端固定 UTC+8 的时间）。 */
+export function formatBeijingMonthDayTime(ms?: number): string {
+  if (!ms) return '—';
+  const p = beijingParts(ms);
+  if (!p) return '—';
+  const hh = String(p.hours).padStart(2, '0');
+  const mm = String(p.minutes).padStart(2, '0');
+  return `${p.month}/${p.day} ${hh}:${mm}`;
+}
+
 export function formatNextCheckin(ms?: number, nowMs = Date.now()): string {
   const n = Number(ms || 0);
   if (!n) return '';
-  const at = new Date(n);
-  if (Number.isNaN(at.getTime())) return '';
-  const hh = String(at.getHours()).padStart(2, '0');
-  const mm = String(at.getMinutes()).padStart(2, '0');
-  const now = new Date(nowMs);
+  const at = beijingParts(n);
+  if (!at) return '';
+  const hh = String(at.hours).padStart(2, '0');
+  const mm = String(at.minutes).padStart(2, '0');
+  const now = beijingParts(nowMs);
   const sameDay =
-    at.getFullYear() === now.getFullYear() &&
-    at.getMonth() === now.getMonth() &&
-    at.getDate() === now.getDate();
+    !!now && at.year === now.year && at.month === now.month && at.day === now.day;
   return sameDay ? `${hh}:${mm}` : `明天 ${hh}:${mm}`;
 }
 

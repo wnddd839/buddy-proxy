@@ -439,11 +439,15 @@ usage chunk 形如：
 
 统一前缀 `/direct-admin/api/`。鉴权同 Admin UI。
 
-**CSRF**：跨域的写请求（非 GET/HEAD，`Origin` 与本站不一致）返回 `403`：
+**安全响应头**：`/direct-admin`、`/direct-admin/api/*` 与 OAuth 页面/401/403 统一返回 `X-Frame-Options: DENY`、`Content-Security-Policy: frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-store`。
+
+**CSRF**：浏览器写请求（非 GET/HEAD）需满足：`Sec-Fetch-Site` 不得为跨站；`Origin`/`Referer` 必须匹配请求 `Host` 或配置的 `CODEBUDDY_PROXY_PUBLIC_BASE_URL`（**不信任 `X-Forwarded-Host`**，拒绝 `Origin: null`）。无 Origin/Referer 的本地回环（CLI/curl）或显式 Bearer 客户端（非公网 Basic 浏览器场景）仍可用；不满足时返回 `403`：
 
 ```json
 {"ok":false,"error":"cross-origin admin mutation blocked"}
 ```
+
+**输入校验**：`/pool-site`、`/pool-product`、`/checkin-config`、`/model-routes` 等配置保存接口对坏 JSON、空 body、`{}` 或缺失必填字段返回 `400`，不会静默清空/改写配置；`model-routes` 与 `checkin-config` 的读改写与多步落盘已在服务端串行化/带回滚。
 
 ### 运行态
 
@@ -451,7 +455,7 @@ usage chunk 形如：
 |--------|------|------|
 | GET | `/direct-admin/api/concurrency` | 按账号并发观测完整快照：`globalInFlight`、各账号 `inFlight` / `rpm1` / `rpm5` / `rpm60` / `peakInFlight`（RPM 为最近 1/5/60 分钟请求数除以窗口分钟数，JSON 数字可带小数；秒级分桶，启动不足窗口也按完整窗口计算）、最近一小时限流事件（含触发瞬间在途数）。仅内存计数，进程重启后清空 |
 | GET | `/direct-admin/api/status` | 运行状态 + 账号摘要 + 配置快照；含 `version`、`build`（`version` / 可选 `commit` / `builtAt`）、进程级 `stats`、`concurrency` 数字汇总（`globalInFlight` / `accounts` / `rateLimits`，**均为数字**）。`?fresh=1` 时强制探活上游，并对两站已启用且有凭据的账号并行拉取最新 Credits（写入额度快照，响应带 `accountUsages`）；只有余额恢复证据才解除 `quota` 冷却，真实账号级和模型级限流保留。15 秒轮询不要带 `fresh` |
-| GET | `/direct-admin/api/usage` | 用量汇总 + 分页明细 + 趋势 `series`；默认落盘 `proxy-usage.json`（约 400 条环形缓冲 + 90 日汇总） |
+| GET | `/direct-admin/api/usage` | 用量汇总 + 分页明细 + 趋势 `series`；按 `account` / `model` 过滤时 `summary`、`series`、`byModel` 与明细共用过滤条件（`accounts`/`models` 下拉 facet 保持全量）；日期分桶与趋势固定按北京时间（UTC+8）；默认落盘 `proxy-usage.json`（约 400 条环形缓冲 + 90 日汇总） |
 | GET | `/direct-admin/api/client-config` | 前端配置（baseUrl / apiKey / site / requireApiKey） |
 | POST | `/direct-admin/api/client-config/generate-key` | 生成 `cbp_...` Key，写入 `~/.codebuddy/proxy.env`（或已有 `.env`）并立即生效 |
 | GET | `/direct-admin/api/admin-password` | 管理台密码状态 `{"ok":true,"enabled":bool}`，绝不返回密码本身 |
@@ -460,7 +464,7 @@ usage chunk 形如：
 | POST · PUT | `/direct-admin/api/pool-product` | 切换上游产品 `codebuddy` / `workbuddy`，回写 `.env`；国内国际账号共用同一选择 |
 | GET | `/direct-admin/api/checkin-config` | 返回每账号自动签到配置：`auto`（总开关）、`allowDirectFallback`、`checkinRetryMin` / `checkinRetryMax`（失败重试）、`rules[]`、`path`（规则文件路径） |
 | POST | `/direct-admin/api/checkin-config` | 保存 `{"auto":bool,"allowDirectFallback":bool,"checkinRetryMin":minutes,"checkinRetryMax":count,"rules":[{"accountId","enabled","start","end","mode","offset"}]}`；写 `proxy-checkin.json` 并把行为开关回写 `.env`，立即生效。非法时间、重复账号、跨零点窗口返回 `400` |
-| GET | `/direct-admin/api/checkin-log` | 最近签到结果（48 小时，按站点分桶）：`entries[]` 含 `accountId` / `day` / `at`（计划时刻）/ 可选 `ranAt`（执行时刻，旧记录回退 `at`）/ `ok` / `already` / `credits` / `message`，供管理台签到徽章与日志表使用 |
+| GET | `/direct-admin/api/checkin-log` | 最近签到结果（48 小时，按站点分桶）：`entries[]` 含 `accountId` / `day` / `at`（计划时刻）/ 可选 `ranAt`（执行时刻，旧记录回退 `at`）/ `ok` / `already` / `credits` / `message` / `egress`（出口 URL 的 userinfo 已脱敏为 `***`，历史日志读取时自动脱敏并迁移）；供管理台签到徽章与日志表使用 |
 | GET | `/direct-admin/api/model-routes` | 返回跨区模型路由表：`rules[]`（每条含 `fromSite` / `match` / 可选 `mode` / `site` / `target` / `note`）、`catalog`（两站可选模型，下拉用）、`path`、`titleRoute`、`freeModels`（按 `domestic` / `global` 两站分别计算的已知免费模型 ID 列表；判定口径同 `GET /v1/models`，仅零倍率且解析成功者计入，后缀与 `tags` 不参与） |
 | POST | `/direct-admin/api/model-routes` | 保存 `{"rules":[...]}`。`fromSite` 必填（`domestic` / `global`），缺失的旧规则一律不生效且在写回时被 `400` 拒绝；`mode` 可选 `always`（默认，命中即改写）或 `onExhausted`（源区域该模型无候选、额度低于下限或所有候选限流时才改写）；同源站/源模型的多条规则按文件顺序构成备用链，实际上游额度失败且同区无可换账号时也会推进；显式站点及固定账号不套用路由 |
 | GET | `/direct-admin/api/quota-floor` | 返回选号积分下限 `{"quotaFloor":<credits>}`，`0` = 不启用 |

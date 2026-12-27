@@ -408,7 +408,6 @@ func TestAdminCheckinRouteUsesActivePoolSiteByDefault(t *testing.T) {
 		{"empty body falls back to active pool", `{}`, "domestic"},
 		{"explicit global overrides", `{"site":"global"}`, "global"},
 		{"alias normalizes to domestic", `{"site":"cn"}`, "domestic"},
-		{"invalid json falls back to active pool", `not-json`, "domestic"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -441,6 +440,18 @@ func TestAdminCheckinRouteUsesActivePoolSiteByDefault(t *testing.T) {
 			}
 		})
 	}
+	t.Run("invalid json rejected", func(t *testing.T) {
+		srv := testServer(t, false, "", "")
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:32126/direct-admin/api/codebuddy/checkin", strings.NewReader(`not-json`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://127.0.0.1:32126")
+		req.Host = "127.0.0.1:32126"
+		rec := httptest.NewRecorder()
+		srv.HTTP.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid json should be 400, got %d body=%s", rec.Code, rec.Body.String())
+		}
+	})
 }
 
 func TestAdminCSRFBlocksCrossOriginMutation(t *testing.T) {

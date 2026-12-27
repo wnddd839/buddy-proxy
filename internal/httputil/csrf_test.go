@@ -42,6 +42,108 @@ func TestAdminMutationAllowed(t *testing.T) {
 	}
 }
 
+func TestAdminMutationRejectsMissingProvenanceOnPublicHost(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		basic  bool
+		bearer bool
+	}{
+		{name: "no auth"},
+		{name: "basic auth", basic: true},
+		{name: "bearer auth", bearer: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "https://proxy.example.com/direct-admin/api/pool-site", nil)
+			req.Host = "proxy.example.com"
+			if tc.basic {
+				req.SetBasicAuth("admin", "secret")
+			}
+			if tc.bearer {
+				req.Header.Set("Authorization", "Bearer admin-secret")
+			}
+			want := tc.bearer
+			if got := AdminMutationAllowed(req); got != want {
+				t.Fatalf("missing Origin/Referer on public host: got=%v want=%v", got, want)
+			}
+		})
+	}
+}
+
+func TestAdminMutationDoesNotTrustForwardedHost(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:32126/direct-admin/api/pool-site", nil)
+	req.Host = "127.0.0.1:32126"
+	req.Header.Set("X-Forwarded-Host", "evil.example")
+	req.Header.Set("Origin", "https://evil.example")
+	if AdminMutationAllowed(req) {
+		t.Fatal("X-Forwarded-Host must not expand the CSRF allowlist")
+	}
+}
+
+func TestAdminMutationChecksSecFetchSite(t *testing.T) {
+	cases := []struct {
+		site string
+		want bool
+	}{
+		{"cross-site", false},
+		{"same-site", false},
+		{"none", false},
+		{"same-origin", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.site, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "https://proxy.example.com/direct-admin/api/pool-site", nil)
+			req.Host = "proxy.example.com"
+			req.Header.Set("Origin", "https://proxy.example.com")
+			req.Header.Set("Sec-Fetch-Site", tc.site)
+			if got := AdminMutationAllowed(req); got != tc.want {
+				t.Fatalf("Sec-Fetch-Site=%q got=%v want=%v", tc.site, got, tc.want)
+			}
+		})
+	}
+
+	// Modern browsers send Sec-Fetch-Site: same-origin on same-origin fetches.
+	req := httptest.NewRequest(http.MethodPost, "https://proxy.example.com/direct-admin/api/pool-site", nil)
+	req.Host = "proxy.example.com"
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	if !AdminMutationAllowed(req) {
+		t.Fatal("same-origin Sec-Fetch-Site without Origin/Referer should be allowed")
+	}
+}
+
+func TestAdminMutationRejectsNullOrigin(t *testing.T) {
+	for _, host := range []string{"127.0.0.1:32126", "proxy.example.com"} {
+		req := httptest.NewRequest(http.MethodPost, "http://"+host+"/direct-admin/api/pool-site", nil)
+		req.Host = host
+		req.Header.Set("Origin", "null")
+		if AdminMutationAllowed(req) {
+			t.Fatalf("Origin:null must be rejected for host %s", host)
+		}
+	}
+}
+
+func TestAdminMutationAllowsLoopbackCLIWithoutProvenance(t *testing.T) {
+	for _, host := range []string{"127.0.0.1:32126", "localhost:32126", "[::1]:32126"} {
+		req := httptest.NewRequest(http.MethodPost, "http://"+host+"/direct-admin/api/pool-site", nil)
+		req.Host = host
+		req.SetBasicAuth("admin", "secret")
+		if !AdminMutationAllowed(req) {
+			t.Fatalf("local CLI on %s should be allowed", host)
+		}
+	}
+}
+
+func TestAdminMutationAllowsConfiguredPublicOrigin(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:32126/direct-admin/api/pool-site", nil)
+	req.Host = "127.0.0.1:32126"
+	req.Header.Set("Origin", "https://workbuddy.sepic.space")
+	if AdminMutationAllowedFor(req, "https://workbuddy.sepic.space") == false {
+		t.Fatal("configured public origin should be allowed behind a host-rewriting proxy")
+	}
+	if AdminMutationAllowed(req) {
+		t.Fatal("unconfigured foreign origin must not be allowed")
+	}
+}
+
 func TestReadJSONRejectsOversizedBody(t *testing.T) {
 	raw := `{"model":"` + strings.Repeat("a", 200) + `"}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(raw))

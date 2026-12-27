@@ -7,12 +7,14 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/accounts"
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
+	"github.com/wnddd839/codebuddy-proxy/internal/modelroute"
 	"github.com/wnddd839/codebuddy-proxy/internal/models"
 )
 
@@ -25,7 +27,12 @@ func TestModelMismatchAcceptsCatalogAliasEcho(t *testing.T) {
 	}{
 		{"public echo after alias", "hy4.1-flash-free", "hy4.1-flash", "hy4.1-flash-free", false},
 		{"raw echo after alias", "hy4.1-flash-free", "hy4.1-flash", "hy4.1-flash", false},
+		{"suffix alias public echo", "hy4-flash", "hy4-flash-free", "hy4-flash", false},
 		{"real replacement", "hy4.1-flash-free", "hy4.1-flash", "glm-5.3-flash", true},
+		// 模型路由/标题改写真的换了模型：上游若回显的是原请求模型，不能被
+		// 「公开名回显」兼容逻辑误判成一致。
+		{"route original echo is mismatch", "hy4std", "glm-5.3-flash", "hy4std", true},
+		{"title original echo is mismatch", "deepseek-v4.1-flash", "hy4flash-free", "deepseek-v4.1-flash", true},
 		{"no route plain", "deepseek-v4.1-flash", "", "deepseek-v4.1-flash", false},
 		{"no route changed", "deepseek-v4.1-flash", "", "glm-5.3-flash", true},
 		{"auto exempt", "auto", "", "glm-5.3-flash", false},
@@ -187,5 +194,82 @@ func TestCompleteFromPoolSendsResolvedUpstreamModel(t *testing.T) {
 		if res.RoutedModel != wantRouted {
 			t.Fatalf("requested %q RoutedModel=%q want %q", tc.requested, res.RoutedModel, wantRouted)
 		}
+	}
+}
+
+// 模型路由的目标是公开别名时，实际发往上游的必须是翻译后的真实 ID，
+// routedModel 也要记真实发送名。
+func TestModelRouteTargetUsesAliasTranslation(t *testing.T) {
+	svc := routeFixture(t, []modelroute.Rule{
+		{FromSite: "domestic", Match: "hy4std", Site: "global", Target: "hy4.1-flash-free"},
+	})
+	svc.storeModelAliases("global", []models.Model{
+		{ID: "hy4.1-flash-free", ModelID: "hy4.1-flash-free", UpstreamID: "hy4.1-flash"},
+	})
+	res, err := svc.CompleteFromPool(context.Background(), CompleteOptions{
+		Model:    "hy4std",
+		Messages: []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := svc.Provider.HTTP.Transport.(*scriptedChatTransport)
+	bodies := tr.snapshotBodies()
+	if len(bodies) != 1 {
+		t.Fatalf("want 1 body, got %d", len(bodies))
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(bodies[0]), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["model"] != "hy4.1-flash" {
+		t.Fatalf("routed target must be alias-translated, sent model=%v", body["model"])
+	}
+	if res.RoutedModel != "hy4.1-flash" {
+		t.Fatalf("RoutedModel=%q want hy4.1-flash", res.RoutedModel)
+	}
+}
+
+// 标题改写的目标同样是公开别名时必须翻译；否则会把公开名直接发给上游。
+func TestTitleRouteTargetUsesAliasTranslation(t *testing.T) {
+	dir := t.TempDir()
+	svc := New(config.Config{Site: "domestic", AccountsPath: filepath.Join(dir, "accounts.json")},
+		slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { _ = svc.Close() })
+	if _, _, err := svc.Pool.Upsert(accounts.CreateAccount(accounts.Account{
+		Label: "d1", Site: "domestic", BearerToken: "token-d1", Enabled: true,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	routes := modelroute.Open(filepath.Join(dir, "routes.json"))
+	if err := routes.Write(modelroute.Store{TitleRoute: &modelroute.TitleRoute{Enabled: true, Domestic: "hy4.1-flash-free"}}); err != nil {
+		t.Fatal(err)
+	}
+	svc.ModelRoutes = routes
+	svc.Provider.HTTP = &http.Client{Transport: &scriptedChatTransport{byAuth: map[string]int{"token-d1": http.StatusOK}}}
+	svc.storeModelAliases("domestic", []models.Model{
+		{ID: "hy4.1-flash-free", ModelID: "hy4.1-flash-free", UpstreamID: "hy4.1-flash"},
+	})
+	res, err := svc.CompleteFromPool(context.Background(), CompleteOptions{
+		Model:    "deepseek-v4.1-flash",
+		Messages: []map[string]any{{"role": "user", "content": modelroute.SessionTitlePrefix + ` [{"role":"user","content":"hi"}]`}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := svc.Provider.HTTP.Transport.(*scriptedChatTransport)
+	bodies := tr.snapshotBodies()
+	if len(bodies) != 1 {
+		t.Fatalf("want 1 body, got %d", len(bodies))
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(bodies[0]), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["model"] != "hy4.1-flash" {
+		t.Fatalf("title target must be alias-translated, sent model=%v", body["model"])
+	}
+	if res.RoutedModel != "hy4.1-flash" {
+		t.Fatalf("RoutedModel=%q want hy4.1-flash", res.RoutedModel)
 	}
 }

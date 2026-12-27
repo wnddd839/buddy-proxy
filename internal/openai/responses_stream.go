@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"slices"
 	"sync/atomic"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/provider"
@@ -356,7 +357,7 @@ func (b *ResponseStreamBuilder) Completed(turn provider.Turn) []ResponseStreamEv
 			events = append(events, b.ToolCallDone()...)
 		}
 	}
-	resp := ResponseFromTurn(turn, b.ResponseID, b.Model, b.Req)
+	resp := responseFromTurn(turn, b.ResponseID, b.Model, b.Req, b.streamItemIDs())
 	eventType := "response.completed"
 	if resp.Status == "incomplete" {
 		eventType = "response.incomplete"
@@ -372,6 +373,28 @@ func (b *ResponseStreamBuilder) Completed(turn provider.Turn) []ResponseStreamEv
 		SequenceNumber: b.nextSeq(),
 	})
 	return events
+}
+
+// streamItemIDs 汇总本响应周期已经发出的 item ID / call ID，供 completed 帧
+// 的 response.output 复用，保证与 output_item.added/delta/done 完全一致。
+func (b *ResponseStreamBuilder) streamItemIDs() streamItemIDs {
+	ids := streamItemIDs{reasoning: b.reasoningID, message: b.messageID}
+	if len(b.toolItemIDs) == 0 {
+		return ids
+	}
+	indexes := make([]int, 0, len(b.toolItemIDs))
+	for idx := range b.toolItemIDs {
+		indexes = append(indexes, idx)
+	}
+	slices.Sort(indexes)
+	ids.tools = make([]streamToolID, 0, len(indexes))
+	for _, idx := range indexes {
+		ids.tools = append(ids.tools, streamToolID{
+			callID: b.toolCallIDs[idx],
+			itemID: b.toolItemIDs[idx],
+		})
+	}
+	return ids
 }
 
 // Failed 生成 response.failed。

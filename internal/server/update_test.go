@@ -48,6 +48,7 @@ func TestUpdateOpenAdminAndNoClientInput(t *testing.T) {
 		t.Fatalf("open admin status %d", w.Code)
 	}
 	r = httptest.NewRequest("POST", "/direct-admin/api/update/install", strings.NewReader(`{"url":"http://evil.invalid","path":"other","command":"evil"}`))
+	addSameOriginAdminHeaders(r)
 	w = httptest.NewRecorder()
 	s.HTTP.Handler.ServeHTTP(w, r)
 	if w.Code != 400 {

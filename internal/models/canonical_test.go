@@ -90,3 +90,47 @@ func TestCanonicalizeModelsCollapsesVariantSuffixesAndLabelsFree(t *testing.T) {
 		t.Fatal("aliases must not include hidden variants")
 	}
 }
+
+func TestCanonicalizeModelsDeterministicAndIdempotent(t *testing.T) {
+	paid := 0.29
+	notFree := false
+	zero := 0.0
+	free := true
+	raw := []Model{
+		{ID: "foo-free", UpstreamID: "foo-free", CreditMultiplier: &zero, Free: &free},
+		{ID: "bar", UpstreamID: "bar", CreditMultiplier: &paid, Free: &notFree},
+		{ID: "foo-paid", UpstreamID: "foo-paid", CreditMultiplier: &paid, Free: &notFree},
+	}
+	first := CanonicalizeModels(raw)
+	firstIDs := make([]string, 0, len(first))
+	for i := 0; i < 20; i++ {
+		got := CanonicalizeModels(raw)
+		ids := make([]string, 0, len(got))
+		for _, m := range got {
+			ids = append(ids, m.ID)
+		}
+		if i == 0 {
+			firstIDs = ids
+		}
+		if len(ids) != len(firstIDs) {
+			t.Fatalf("run %d ids=%v want %v", i, ids, firstIDs)
+		}
+		for j := range ids {
+			if ids[j] != firstIDs[j] {
+				t.Fatalf("run %d non-deterministic order: %v vs %v", i, ids, firstIDs)
+			}
+		}
+	}
+	if want := []string{"foo-free", "bar", "foo"}; len(firstIDs) != len(want) || firstIDs[0] != want[0] || firstIDs[1] != want[1] || firstIDs[2] != want[2] {
+		t.Fatalf("order=%v want %v", firstIDs, want)
+	}
+	again := CanonicalizeModels(first)
+	if len(again) != len(first) {
+		t.Fatalf("idempotent len=%d want %d", len(again), len(first))
+	}
+	for i := range first {
+		if again[i].ID != first[i].ID || again[i].UpstreamID != first[i].UpstreamID || again[i].IsFree() != first[i].IsFree() {
+			t.Fatalf("not idempotent at %d: %+v -> %+v", i, first[i], again[i])
+		}
+	}
+}

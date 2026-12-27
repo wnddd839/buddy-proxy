@@ -9,13 +9,13 @@ import type {
   PoolCheckinResult,
 } from '@/types/api';
 import {
+  buildCheckinTimelinePoints,
+  checkin48hProgress,
   inferCheckinMode,
-  parseHHMMToMinutes,
   validateCheckinRules,
 } from '@/lib/domain';
 import {
-  formatMonthDayTime,
-  formatNextCheckin,
+  formatBeijingMonthDayTime,
   normalizeSite,
   proxyHost,
   siteLabel,
@@ -158,67 +158,7 @@ export function CheckinPage({
 
   // 24h 时间轴分布点（优先用服务端 checkinNextAt，其次用草稿固定/窗口中心时刻）
   const timelinePoints = useMemo(() => {
-    const ruleById = new Map<string, CheckinRule>();
-    for (const r of draft?.rules || []) ruleById.set(r.accountId, r);
-
-    const points: Array<{
-      id: string;
-      label: string;
-      minute: number;
-      hhmm: string;
-      status: 'done' | 'failed' | 'pending';
-      detail: string;
-    }> = [];
-
-    for (const a of domesticAccounts) {
-      if (!a.enabled) continue;
-      const r = ruleById.get(a.id);
-      const st = a.checkinToday || 'none';
-      const status: 'done' | 'failed' | 'pending' =
-        st === 'done' || st === 'already' ? 'done' : st === 'failed' ? 'failed' : 'pending';
-
-      let minute: number | null = null;
-      let detail = '';
-
-      if (a.checkinNextAt) {
-        const d = new Date(a.checkinNextAt);
-        if (!Number.isNaN(d.getTime())) {
-          minute = d.getHours() * 60 + d.getMinutes();
-          detail = `下次 ${formatNextCheckin(a.checkinNextAt)}`;
-        }
-      }
-      if (minute == null && r?.enabled) {
-        const mode = inferCheckinMode(r);
-        if (mode === 'fixed') {
-          const m = parseHHMMToMinutes(r.start);
-          if (m != null) {
-            minute = Math.max(0, Math.min(1439, m + (r.offset || 0)));
-            detail = `固定 ${r.start}`;
-          }
-        } else if (mode === 'window') {
-          const s = parseHHMMToMinutes(r.start);
-          const e = parseHHMMToMinutes(r.end);
-          if (s != null && e != null && e > s) {
-            minute = Math.round((s + e) / 2);
-            detail = `窗口 ${r.start}–${r.end}`;
-          }
-        }
-      }
-
-      if (minute != null) {
-        const hh = String(Math.floor(minute / 60)).padStart(2, '0');
-        const mm = String(minute % 60).padStart(2, '0');
-        points.push({
-          id: a.id,
-          label: a.label || a.id,
-          minute,
-          hhmm: `${hh}:${mm}`,
-          status,
-          detail,
-        });
-      }
-    }
-    return points.sort((x, y) => x.minute - y.minute);
+    return buildCheckinTimelinePoints(domesticAccounts, draft?.rules || []);
   }, [domesticAccounts, draft]);
 
   const updateRule = (accountId: string, patch: Partial<CheckinRule>) => {
@@ -881,6 +821,7 @@ export function CheckinPage({
               const st = a.checkinToday || 'none';
               const done = st === 'done' || st === 'already';
               const failed = st === 'failed';
+              const progress = checkin48hProgress(a.checkinCount48h);
               return (
                 <div
                   key={a.id}
@@ -893,8 +834,11 @@ export function CheckinPage({
                     <StatusBadge tone={done ? 'ok' : failed ? 'err' : 'neutral'}>
                       {done ? '今日已签' : failed ? '今日失败' : '今日未签'}
                     </StatusBadge>
-                    <span className="text-[11px] ds-mono text-[var(--fg-3)]">
-                      48h {Number(a.checkinCount48h || 0)}/2
+                    <span
+                      className="text-[11px] ds-mono text-[var(--fg-3)]"
+                      title={progress.title}
+                    >
+                      48h {progress.text}
                     </span>
                     {!a.enabled && <StatusBadge tone="neutral">已禁用</StatusBadge>}
                   </div>
@@ -942,7 +886,7 @@ export function CheckinPage({
             <table className="w-full text-left border-collapse text-xs" aria-label="签到明细">
               <thead>
                 <tr className="border-b border-[var(--border)] bg-[var(--surface-2)] text-[11px] uppercase tracking-wider text-[var(--fg-3)]">
-                  <th className="py-2 px-3 font-medium">时间</th>
+                  <th className="py-2 px-3 font-medium">时间（北京时间）</th>
                   <th className="py-2 px-3 font-medium">账号</th>
                   <th className="py-2 px-3 font-medium">结果</th>
                   <th className="py-2 px-3 font-medium">积分</th>
@@ -967,7 +911,7 @@ export function CheckinPage({
                   logEntries.map((e, idx) => (
                     <tr key={idx}>
                       <td className="py-2 px-3 ds-mono text-[var(--fg-2)] whitespace-nowrap">
-                        {formatMonthDayTime(e.ranAt || e.at)}
+                        {formatBeijingMonthDayTime(e.ranAt || e.at)}
                       </td>
                       <td className="py-2 px-3 text-[var(--fg)]">
                         {nameById[e.accountId || ''] || e.accountId || '—'}

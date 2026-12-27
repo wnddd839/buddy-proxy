@@ -191,3 +191,57 @@ func TestCheckinLogUsesExecutionTime(t *testing.T) {
 		t.Fatalf("recent execution was pruned: count=%d", got)
 	}
 }
+
+// 规则排在北京时间 23:59，调度 tick 因 20 秒上限恰好落在次日 00:00 之后：
+// 这次到点仍属于前一天的计划窗口，绝不能因为 now 已跨日而漏跑。
+func TestRunnerRunsDueRuleAcrossMidnight(t *testing.T) {
+	var calls atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/billing/meter/checkin-activity-status":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"active": true, "today_checked_in": false}})
+		case "/v2/billing/meter/daily-checkin":
+			calls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"credit": 100}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	store := accounts.Store{Accounts: []accounts.Account{checkinTestAccount(upstream.URL, "a1")}}
+	pool := checkinTestPool(t, dir, store)
+	file := Open(filepath.Join(dir, "proxy-checkin.json"))
+	if err := file.Write(Store{Rules: []Rule{{AccountID: "a1", Enabled: true, Start: "23:59"}}}); err != nil {
+		t.Fatal(err)
+	}
+	log := OpenLog(filepath.Join(dir, "proxy-checkin-log.json"))
+	runner := NewRunner(file, log, pool, provider.NewClient(config.Config{}), nil, func() config.Config {
+		return config.Config{CheckinAuto: true}
+	})
+
+	yesterday := time.Now().In(beijing).AddDate(0, 0, -1)
+	day1 := yesterday.Format("2006-01-02")
+	at, err := time.ParseInLocation("2006-01-02 15:04", day1+" 23:59", beijing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner.due(t.Context(), at.Add(-5*time.Second), at.Add(70*time.Second))
+	if calls.Load() != 1 {
+		t.Fatalf("跨零点到点的规则漏跑: calls=%d, want 1", calls.Load())
+	}
+	entries, err := log.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || !entries[0].OK {
+		t.Fatalf("want 1 successful entry, got %+v", entries)
+	}
+	if entries[0].Day != day1 || entries[0].At != at.UnixMilli() {
+		t.Fatalf("entry 应归到计划日 %s (At=%d), got day=%q at=%d", day1, at.UnixMilli(), entries[0].Day, entries[0].At)
+	}
+	if _, ok := log.Today("a1", day1); !ok {
+		t.Fatal("跨零点执行的签到应能在计划日 Today 查到")
+	}
+}

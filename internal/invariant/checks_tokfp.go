@@ -48,35 +48,49 @@ type tokObservation struct {
 	justMade bool // 本次恰好达到判定所需样本数
 }
 
-func observeTokOnce(rec decision.Record, st *State) (tokObservation, bool) {
+// tokSampleFromRecord 抽出在线 I9 与启动回扫共用的过滤口径：只有成功、未取消、
+// 非 tools/system-echo、非 Tiny/None 桶且有比例的请求才参与基线与判定。
+// 两边必须共用，避免回扫绕过过滤把虚高比例装进基线。
+func tokSampleFromRecord(rec decision.Record) (model, bucket string, ratio float64, ok bool) {
 	if rec.Kind != decision.KindRequest || !rec.Ok || rec.Canceled {
-		return tokObservation{}, false
+		return "", "", 0, false
 	}
-	if rec.TokRatio <= 0 || rec.TokBucket == "" || st == nil {
-		return tokObservation{}, false
+	if rec.TokRatio <= 0 || rec.TokBucket == "" {
+		return "", "", 0, false
 	}
 	// 分子含额外 token（tools schema / system echo）时比例虚高，
 	// 全局基线同样会被污染 —— 三条比例断言必须同时跳过。
 	if rec.HasTools || rec.SystemEchoed {
-		return tokObservation{}, false
+		return "", "", 0, false
 	}
 	if rec.TokBucket == tokfp.BucketTiny || rec.TokBucket == tokfp.BucketNone {
-		return tokObservation{}, false
+		return "", "", 0, false
 	}
-	model := rec.RoutedModel
+	model = rec.RoutedModel
 	if model == "" {
 		model = rec.Model
 	}
 	if model == "" {
+		return "", "", 0, false
+	}
+	return model, rec.TokBucket, rec.TokRatio, true
+}
+
+func observeTokOnce(rec decision.Record, st *State) (tokObservation, bool) {
+	if st == nil {
 		return tokObservation{}, false
 	}
-	base, ready := st.ObserveTokRatio(model, rec.TokBucket, rec.TokRatio)
+	model, bucket, ratio, ok := tokSampleFromRecord(rec)
+	if !ok {
+		return tokObservation{}, false
+	}
+	base, ready := st.ObserveTokRatio(model, bucket, ratio)
 	// 值副本：ObserveTokRatio 已按值返回，这里不再持有 map 内指针。
 	if base.Samples == 0 {
 		return tokObservation{}, false
 	}
 	return tokObservation{
-		model: model, bucket: rec.TokBucket, ratio: rec.TokRatio,
+		model: model, bucket: bucket, ratio: ratio,
 		base: base, ready: ready,
 		// 样本数恰好等于判定阈值 ⇒ 基线刚建立完成。
 		justMade: ready && base.Samples == tokMinSamples,

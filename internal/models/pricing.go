@@ -13,9 +13,10 @@ func (m Model) IsFree() bool {
 	return m.CreditMultiplier != nil && *m.CreditMultiplier == 0
 }
 
-// FreeModelIDs returns the upstream model IDs of known-free models in list
-// order. Models with unknown pricing and paid models are omitted. The result
-// is always non-nil so JSON callers encode an empty array rather than null.
+// FreeModelIDs returns the public catalog model IDs of known-free models in
+// list order (canonical lists expose zero-cost models as <base>-free). Models
+// with unknown pricing and paid models are omitted. The result is always
+// non-nil so JSON callers encode an empty array rather than null.
 func FreeModelIDs(list []Model) []string {
 	out := make([]string, 0)
 	for _, m := range list {

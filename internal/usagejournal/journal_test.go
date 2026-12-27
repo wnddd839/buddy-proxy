@@ -126,6 +126,54 @@ func TestViewByModelAndFilters(t *testing.T) {
 	}
 }
 
+// 按模型/账号筛选后，按模型统计必须与明细使用同一过滤条件，
+// 不能仍显示窗口内全量模型；账号/模型下拉 facet 保持全量供筛选。
+func TestViewByModelHonorsAccountAndModelFilters(t *testing.T) {
+	j := usagejournal.New(20)
+	now := time.Now().UnixMilli()
+	j.Record(usagejournal.Entry{
+		At: now, ProxyRequestID: "hy3-1", Model: "hy3", AccountLabel: "alice",
+		PromptTokens: 1000, CompletionTokens: 10,
+	})
+	j.Record(usagejournal.Entry{
+		At: now, ProxyRequestID: "ds-1", Model: "deepseek-v4.1-flash", AccountLabel: "alice",
+		PromptTokens: 1000, CompletionTokens: 10, CachedTokens: 800,
+	})
+	j.Record(usagejournal.Entry{
+		At: now, ProxyRequestID: "ds-2", Model: "deepseek-v4.1-flash", AccountLabel: "bob",
+		PromptTokens: 500, CompletionTokens: 5, CachedTokens: 400,
+	})
+
+	byModel := j.Query(usagejournal.Query{Range: "day", Model: "hy3", Limit: 20})
+	if byModel.RequestsTotal != 1 {
+		t.Fatalf("model filter total=%d want 1", byModel.RequestsTotal)
+	}
+	if len(byModel.ByModel) != 1 || byModel.ByModel[0].Model != "hy3" || byModel.ByModel[0].Requests != 1 {
+		t.Fatalf("model-filtered byModel=%+v want only hy3 x1", byModel.ByModel)
+	}
+	if len(byModel.Models) != 2 || len(byModel.Accounts) != 2 {
+		t.Fatalf("facets must stay full for filter dropdowns: models=%v accounts=%v", byModel.Models, byModel.Accounts)
+	}
+
+	bob := j.Query(usagejournal.Query{Range: "day", Account: "bob", Limit: 20})
+	if len(bob.ByModel) != 1 || bob.ByModel[0].Model != "deepseek-v4.1-flash" || bob.ByModel[0].Requests != 1 || bob.ByModel[0].TotalTokens != 505 {
+		t.Fatalf("account-filtered byModel=%+v want only deepseek x1/505", bob.ByModel)
+	}
+	if len(bob.Models) != 2 || len(bob.Accounts) != 2 {
+		t.Fatalf("facets must stay full for filter dropdowns: models=%v accounts=%v", bob.Models, bob.Accounts)
+	}
+
+	alice := j.Query(usagejournal.Query{Range: "day", Account: "alice", Limit: 20})
+	if len(alice.ByModel) != 2 {
+		t.Fatalf("alice should have 2 models, got %+v", alice.ByModel)
+	}
+	for _, row := range alice.ByModel {
+		if row.Requests != 1 || row.TotalTokens != 1010 {
+			t.Fatalf("alice row wrong: %+v", row)
+		}
+	}
+}
+
 func TestAllRangeIncludesOlderThan30Days(t *testing.T) {
 	j := usagejournal.New(20)
 	older := time.Now().AddDate(0, 0, -40)

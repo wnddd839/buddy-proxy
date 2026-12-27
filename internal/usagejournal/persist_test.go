@@ -39,7 +39,8 @@ func TestAllRangeAfterOpeningLegacySnapshot(t *testing.T) {
 		len(view.Requests) != 1 || view.Requests[0].ProxyRequestID != "retained" {
 		t.Fatalf("summary=%d, details=%d, rows=%+v", view.Summary.Requests, view.RequestsTotal, view.Requests)
 	}
-	if got := time.UnixMilli(view.Summary.From).Format(time.DateOnly); got != retained.Format(time.DateOnly) {
+	beijing := time.FixedZone("UTC+8", 8*60*60)
+	if got := time.UnixMilli(view.Summary.From).In(beijing).Format(time.DateOnly); got != retained.In(beijing).Format(time.DateOnly) {
 		t.Fatalf("chart starts on %s, want %s", got, retained.Format(time.DateOnly))
 	}
 	filtered := j.Query(usagejournal.Query{Range: "all", Model: "old"})

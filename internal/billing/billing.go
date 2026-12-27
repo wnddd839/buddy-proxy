@@ -143,7 +143,21 @@ func fetchAccountUsage(ctx context.Context, client *provider.Client, account acc
 	if accountsRaw == nil {
 		accountsRaw = digSlice(resourcePayload, "Accounts")
 	}
+	// 上游 200 但缺资源字段/列表为空时，绝不能把余额当成 0：那会被当作
+	// 「额度耗尽」写回账号池并冷却 5 小时，导致整池被封锁。
+	if accountsRaw == nil {
+		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed: response missing resource accounts")
+	}
+	if len(accountsRaw) == 0 {
+		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed: response has no resource accounts")
+	}
 	credits := summarizeResourceAccounts(accountsRaw)
+	if !credits.Unlimited && len(credits.Packages) == 0 {
+		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed: response has no usable resource packages")
+	}
+	if !credits.Unlimited && credits.Remaining == nil && credits.Total == nil && credits.Used == nil {
+		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed: response missing resource balance fields")
+	}
 
 	var notify *Notify
 	if includeNotify && client != nil {
@@ -235,6 +249,7 @@ func summarizeResourceAccounts(items []any) Credits {
 	packages := make([]Package, 0, len(items))
 	var remaining, total, used float64
 	hasUnlimited := false
+	hasMeasure := false
 
 	for _, raw := range items {
 		item, _ := raw.(map[string]any)
@@ -271,14 +286,18 @@ func summarizeResourceAccounts(items []any) Credits {
 			hasUnlimited = true
 		}
 		if left != nil && *left >= 0 {
+			hasMeasure = true
 			remaining += *left
 		}
 		if size != nil && *size >= 0 {
+			hasMeasure = true
 			total += *size
 		}
 		if usedAmount != nil && *usedAmount >= 0 {
+			hasMeasure = true
 			used += *usedAmount
 		} else if left != nil && size != nil && *size >= 0 && *left >= 0 {
+			hasMeasure = true
 			used += math.Max(0, *size-*left)
 		}
 		packages = append(packages, Package{
@@ -306,7 +325,8 @@ func summarizeResourceAccounts(items []any) Credits {
 		Unit:      "credits",
 		Packages:  packages,
 	}
-	if !hasUnlimited {
+	// 没有任何有效余额字段时保持未知（nil），不能伪造 0 余额。
+	if !hasUnlimited && hasMeasure {
 		out.Remaining = floatPtr(remaining)
 		out.Total = floatPtr(total)
 		out.Used = floatPtr(used)

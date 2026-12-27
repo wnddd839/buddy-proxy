@@ -32,6 +32,12 @@ var (
 	ErrQuotaBelowFloor    = errors.New("CodeBuddy account is below the quota floor")
 )
 
+// 持久化 IO 间接化，便于并发竞态测试编排精确的读写交错（默认仍走真实文件）。
+var (
+	poolReadFile  = os.ReadFile
+	poolWriteFile = atomicwrite.Write
+)
+
 // CooldownUntil 的两种来源。见 Account.CooldownSource。
 const (
 	CooldownSourceQuota    = "quota"
@@ -285,11 +291,14 @@ type Pool struct {
 	path     string
 
 	// mu 保护内存态；persistMu 与写盘串行，避免并发 rename 冲突。
-	mu       sync.RWMutex
-	mem      Store
-	loaded   bool
-	dirty    bool
-	dirReady bool
+	mu     sync.RWMutex
+	mem    Store
+	loaded bool
+	// gen 在每次内存态变更时递增；persistedGen 是最近一次成功落盘覆盖到的 gen。
+	// dirty 由 gen > persistedGen 推导，避免「旧快照写盘却把 dirty 清掉」。
+	gen          uint64
+	persistedGen uint64
+	dirReady     bool
 
 	persistMu sync.Mutex
 	wakeCh    chan struct{}
@@ -394,13 +403,9 @@ func (p *Pool) Write(store Store) (Store, error) {
 	p.mu.Lock()
 	p.mem = cloneStore(normalized)
 	p.loaded = true
-	p.dirty = false
-	snap := cloneStore(p.mem)
+	p.gen++
 	p.mu.Unlock()
-	if err := p.writeDisk(snap); err != nil {
-		p.mu.Lock()
-		p.dirty = true
-		p.mu.Unlock()
+	if err := p.persist(false); err != nil {
 		p.kickFlush()
 		return Store{}, err
 	}
@@ -417,12 +422,13 @@ func (p *Pool) ensureLoadedLocked() error {
 	}
 	p.mem = store
 	p.loaded = true
-	p.dirty = false
+	p.gen = 0
+	p.persistedGen = 0
 	return nil
 }
 
 func (p *Pool) readDisk() (Store, error) {
-	data, err := os.ReadFile(p.path)
+	data, err := poolReadFile(p.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return EmptyStore(), nil
 	}
@@ -436,9 +442,8 @@ func (p *Pool) readDisk() (Store, error) {
 	return NormalizeStore(raw), nil
 }
 
-func (p *Pool) writeDisk(store Store) error {
-	p.persistMu.Lock()
-	defer p.persistMu.Unlock()
+// writeDiskLocked 写盘；调用方必须持有 persistMu，保证写入顺序与 p.path 一致。
+func (p *Pool) writeDiskLocked(store Store) error {
 	if !p.dirReady {
 		if err := os.MkdirAll(filepath.Dir(p.path), 0o700); err != nil {
 			return err
@@ -450,11 +455,11 @@ func (p *Pool) writeDisk(store Store) error {
 		return err
 	}
 	payload = append(payload, '\n')
-	return atomicwrite.Write(p.path, payload, 0o600)
+	return poolWriteFile(p.path, payload, 0o600)
 }
 
 func (p *Pool) markDirtyLocked() {
-	p.dirty = true
+	p.gen++
 	p.kickFlush()
 }
 
@@ -465,38 +470,76 @@ func (p *Pool) kickFlush() {
 	}
 }
 
-func (p *Pool) Flush() error {
+// persist 串行化所有写盘，并在持锁后重新读取最新内存快照，
+// 保证旧快照永远不会晚于新快照落盘。merge=true 用于 Flush：
+// 吸收磁盘上本进程未持有的账号，但绝不把本进程已删除的账号合并回来。
+func (p *Pool) persist(merge bool) error {
+	p.persistMu.Lock()
+	defer p.persistMu.Unlock()
+
 	p.mu.Lock()
 	if err := p.ensureLoadedLocked(); err != nil {
 		p.mu.Unlock()
 		return err
 	}
-	if !p.dirty {
+	if p.gen <= p.persistedGen {
 		p.mu.Unlock()
 		return nil
 	}
 	snap := cloneStore(p.mem)
-	p.dirty = false
+	snapGen := p.gen
 	p.mu.Unlock()
 
-	disk, err := p.readDisk()
+	var (
+		disk     Store
+		diskRead bool
+	)
 	merged := snap
-	if err == nil {
-		merged = mergeByID(disk, snap)
+	if merge {
+		if d, err := p.readDisk(); err == nil {
+			disk, diskRead = d, true
+			merged = mergeByID(disk, snap)
+		}
 	}
-
-	if err := p.writeDisk(merged); err != nil {
-		p.mu.Lock()
-		p.dirty = true
-		p.mu.Unlock()
+	if err := p.writeDiskLocked(merged); err != nil {
 		return err
 	}
+
 	p.mu.Lock()
-	p.mem = mergeByID(merged, p.mem)
-	p.loaded = true
+	if snapGen > p.persistedGen {
+		p.persistedGen = snapGen
+	}
+	if diskRead {
+		// 只吸收快照里本来就没有的磁盘独有账号；快照里存在但内存已删除的账号
+		// 不能被 mergeByID 复活。
+		snapIDs := make(map[string]struct{}, len(snap.Accounts))
+		for _, acc := range snap.Accounts {
+			snapIDs[acc.ID] = struct{}{}
+		}
+		index := make(map[string]struct{}, len(p.mem.Accounts))
+		for _, acc := range p.mem.Accounts {
+			index[acc.ID] = struct{}{}
+		}
+		for _, acc := range disk.Accounts {
+			if acc.ID == "" || !HasCredentials(acc) {
+				continue
+			}
+			if _, existed := snapIDs[acc.ID]; existed {
+				continue
+			}
+			if _, exists := index[acc.ID]; exists {
+				continue
+			}
+			index[acc.ID] = struct{}{}
+			p.mem.Accounts = append(p.mem.Accounts, cloneAccount(acc))
+		}
+		p.loaded = true
+	}
 	p.mu.Unlock()
 	return nil
 }
+
+func (p *Pool) Flush() error { return p.persist(true) }
 
 func (p *Pool) Close() error {
 	var err error
@@ -1439,13 +1482,11 @@ func (p *Pool) Upsert(account Account) (Account, Store, error) {
 	}
 	store = NormalizeStore(store)
 	p.mem = store
-	p.dirty = false
+	p.gen++
 	snap := cloneStore(store)
 	p.mu.Unlock()
-	if err := p.writeDisk(snap); err != nil {
-		p.mu.Lock()
-		p.dirty = true
-		p.mu.Unlock()
+	if err := p.persist(false); err != nil {
+		p.kickFlush()
 		return Account{}, Store{}, err
 	}
 	for _, item := range snap.Accounts {
@@ -1480,13 +1521,11 @@ func (p *Pool) Delete(id string) (Store, error) {
 	store.Accounts = next
 	store = NormalizeStore(store)
 	p.mem = store
-	p.dirty = false
+	p.gen++
 	snap := cloneStore(store)
 	p.mu.Unlock()
-	if err := p.writeDisk(snap); err != nil {
-		p.mu.Lock()
-		p.dirty = true
-		p.mu.Unlock()
+	if err := p.persist(false); err != nil {
+		p.kickFlush()
 		return Store{}, err
 	}
 	return cloneStore(snap), nil
@@ -1505,13 +1544,11 @@ func (p *Pool) SetEnabled(id string, enabled bool) (Account, Store, error) {
 		p.mem.Accounts[i].Enabled = enabled
 		p.mem.Accounts[i].UpdatedAt = time.Now().UnixMilli()
 		acc := cloneAccount(p.mem.Accounts[i])
-		p.dirty = false
+		p.gen++
 		snap := cloneStore(p.mem)
 		p.mu.Unlock()
-		if err := p.writeDisk(snap); err != nil {
-			p.mu.Lock()
-			p.dirty = true
-			p.mu.Unlock()
+		if err := p.persist(false); err != nil {
+			p.kickFlush()
 			return Account{}, Store{}, err
 		}
 		return acc, cloneStore(snap), nil
@@ -1569,13 +1606,11 @@ func (p *Pool) AssignProxies(proxies map[string]string) (Account, Store, error) 
 		p.mu.Unlock()
 		return Account{}, out, fmt.Errorf("%w: %s", ErrAccountNotFound, "no matching account")
 	}
-	p.dirty = false
+	p.gen++
 	snap := cloneStore(p.mem)
 	p.mu.Unlock()
-	if err := p.writeDisk(snap); err != nil {
-		p.mu.Lock()
-		p.dirty = true
-		p.mu.Unlock()
+	if err := p.persist(false); err != nil {
+		p.kickFlush()
 		return Account{}, Store{}, err
 	}
 	return first, cloneStore(snap), nil
@@ -1610,13 +1645,11 @@ func (p *Pool) UpdateAccount(id string, update func(Account) Account) (Account, 
 		}
 		p.mem.Accounts[i] = account
 		p.mem = NormalizeStore(p.mem)
-		p.dirty = false
+		p.gen++
 		snap := cloneStore(p.mem)
 		p.mu.Unlock()
-		if err := p.writeDisk(snap); err != nil {
-			p.mu.Lock()
-			p.dirty = true
-			p.mu.Unlock()
+		if err := p.persist(false); err != nil {
+			p.kickFlush()
 			return Account{}, Store{}, err
 		}
 		return cloneAccount(account), cloneStore(snap), nil

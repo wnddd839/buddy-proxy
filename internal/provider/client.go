@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1274,7 +1276,8 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 }
 
 // logUpstreamFailure 在上游拒绝（非 2xx）或流中报错时输出归一化请求指纹（WARN）。
-// 指纹脱敏：不含 token、无完整 prompt，只有字段形态与单条消息前 200 字预览；下游错误串保持不变。
+// 指纹脱敏：不含 token，也不输出任何消息/工具参数正文（只有字段形态、长度与哈希）；
+// 需要排障正文时通过 FailureDumpDir 显式 opt-in。下游错误串保持不变。
 func (c *Client) logUpstreamFailure(upstreamMsg string, status int, body map[string]any, opts ChatOptions, endpoint, domain, region, model string) {
 	logger := slog.Default()
 	if c != nil && c.Log != nil {
@@ -1290,8 +1293,8 @@ func (c *Client) logUpstreamFailure(upstreamMsg string, status int, body map[str
 		"model", model,
 		"request", DescribeUpstreamBody(body),
 	}
-	// 上游 4xx 常常只回一句「invalid function call parameters」，而日志里的
-	// 请求指纹只有 preview 前 200 字，看不到 tool_calls.arguments 原文。
+	// 上游 4xx 常常只回一句「invalid function call parameters」，而默认日志
+	// 刻意不包含消息与 tool_calls.arguments 正文。
 	// 需要排障时设 CODEBUDDY_PROXY_DUMP_FAILURES=<目录> 落一份完整请求体。
 	if c != nil && status >= 400 {
 		if dir := c.FailureDumpDir; dir != "" {
@@ -1360,8 +1363,9 @@ func DescribeUpstreamBody(body map[string]any) map[string]any {
 			totalChars += len(content)
 			detail["contentKind"] = "string"
 			detail["contentLen"] = len(content)
-			if preview := strutil.Truncate(content, 200); preview != "" {
-				detail["preview"] = preview
+			if content != "" {
+				sum := sha256.Sum256([]byte(content))
+				detail["contentHash"] = fmt.Sprintf("%x", sum[:8])
 			}
 		case []any:
 			detail["contentKind"] = "structured_array"
@@ -1880,7 +1884,13 @@ func (a *accumulator) push(event Event) {
 func (a *accumulator) snapshot(promptFn func() string) Turn {
 	tools := append([]ToolUse{}, a.toolUses...)
 	truncatedTools := false
-	for _, frag := range a.fragments {
+	indexes := make([]int, 0, len(a.fragments))
+	for index := range a.fragments {
+		indexes = append(indexes, index)
+	}
+	sort.Ints(indexes)
+	for _, index := range indexes {
+		frag := a.fragments[index]
 		input := map[string]any{}
 		if args, ok := frag.Input["__args"].(string); ok && args != "" {
 			// 上游流断在工具参数中途：把半截 JSON 包成 {"input":原文} 外发，

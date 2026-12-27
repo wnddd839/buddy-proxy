@@ -71,3 +71,34 @@ func TestFixMarkdownFromSplitSSE(t *testing.T) {
 		t.Fatalf("markdown heading broken: %q", got)
 	}
 }
+
+func TestATXFixerLeavesBacktickFencedCodeUntouched(t *testing.T) {
+	f := newATXFixer()
+	in := "##标题\n```sh\n##not-a-heading\necho hi\n```\n##after\n"
+	want := "## 标题\n```sh\n##not-a-heading\necho hi\n```\n## after\n"
+	if got := f.Feed(in); got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+}
+
+func TestATXFixerLeavesTildeAndLongerFencesUntouched(t *testing.T) {
+	f := newATXFixer()
+	in := "~~~\n##inside-tilde\n~~~\n##after-tilde\n  ````\n```\n##inside-long\n````\n##after-long\n"
+	want := "~~~\n##inside-tilde\n~~~\n## after-tilde\n  ````\n```\n##inside-long\n````\n## after-long\n"
+	if got := f.Feed(in); got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+}
+
+func TestATXFixerFenceBoundariesAcrossChunks(t *testing.T) {
+	f := newATXFixer()
+	var out strings.Builder
+	for _, part := range []string{"##前", "\n``", "`go\n#", "#inside\n`", "``\n##", "后\n"} {
+		out.WriteString(f.Feed(part))
+	}
+	got := out.String()
+	want := "## 前\n```go\n##inside\n```\n## 后\n"
+	if got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+}

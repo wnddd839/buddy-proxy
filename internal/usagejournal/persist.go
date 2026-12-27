@@ -79,7 +79,7 @@ func (j *Journal) load() error {
 			CreditRows:       b.CreditRows,
 		}
 	}
-	j.pruneRetention(time.Now())
+	j.pruneRetention(journalNow().In(beijingLocation))
 	return nil
 }
 
@@ -172,7 +172,7 @@ func (j *Journal) flushLoop() {
 }
 
 func (j *Journal) snapshotLocked() fileSnapshot {
-	j.pruneRetention(time.Now())
+	j.pruneRetention(journalNow().In(beijingLocation))
 	byDay := map[string]dayBucketDisk{}
 	for day, b := range j.byDay {
 		byDay[day] = dayBucketDisk{

@@ -449,10 +449,10 @@ export function AppShell({
                 id="poolSiteSeg"
                 ariaLabel="号池区域"
                 size="xs"
-                disabled={switchingSite}
+                disabled={switchingSite || switchingProduct}
                 value={poolSite}
                 onChange={(s) => {
-                  if (!switchingSite) onSwitchSite(s);
+                  if (!switchingSite && !switchingProduct) onSwitchSite(s);
                 }}
                 options={[
                   {
@@ -477,10 +477,10 @@ export function AppShell({
                 id="poolProductSeg"
                 ariaLabel="上游产品"
                 size="xs"
-                disabled={switchingProduct}
+                disabled={switchingProduct || switchingSite}
                 value={poolProduct}
                 onChange={(p) => {
-                  if (!switchingProduct) onSwitchProduct(p);
+                  if (!switchingProduct && !switchingSite) onSwitchProduct(p);
                 }}
                 options={[
                   {

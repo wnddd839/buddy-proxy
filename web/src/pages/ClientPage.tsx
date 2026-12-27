@@ -246,6 +246,25 @@ export function ClientPage({
   );
   const currentSnippetMeta = CLIENT_SNIPPET_OPTIONS.find((s) => s.id === snippetTab);
 
+  // 页面预览始终只用打码 preview，避免无意泄露明文 Key；
+  // 点击复制时重新拉取 client-config，用其中的真实 apiKey 生成可直接使用的配置。
+  const handleCopySnippet = async () => {
+    try {
+      const fresh = await onRefresh();
+      const key = fresh.apiKey || '';
+      if (!key) {
+        showToast('API Key 未配置', 'error');
+        return;
+      }
+      const freshBase = fresh.baseUrl || fresh.apiBase || baseUrl;
+      const freshModel = bareModelId(fresh.recommendedModel || recommendedModel || 'auto');
+      const text = buildClientSnippet(snippetTab, freshBase, freshModel, key);
+      await flashCopy('snippet', text, `${currentSnippetMeta?.label || '客户端'} 配置`);
+    } catch (e: unknown) {
+      showToast(`读取 API Key 失败：${e instanceof Error ? e.message : String(e)}`, 'error');
+    }
+  };
+
   const accountNameMap = useMemo(() => {
     const m: Record<string, string> = {};
     for (const a of accounts) m[a.id] = a.label || a.id;
@@ -614,7 +633,7 @@ export function ClientPage({
             <Button
               variant="primary"
               size="xs"
-              onClick={() => flashCopy('snippet', snippetText, `${currentSnippetMeta?.label} 配置`)}
+              onClick={handleCopySnippet}
             >
               {copiedId === 'snippet' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
               {copiedId === 'snippet' ? '已复制配置' : '复制代码片段'}
@@ -631,7 +650,11 @@ export function ClientPage({
 
           <div className="px-4 py-2.5 border-t border-[var(--border)] bg-[var(--surface-2)]/60 text-[11px] text-[var(--fg-3)] flex flex-wrap items-center justify-between gap-2">
             <span>自动注入当前网关地址：{baseUrl || 'http://127.0.0.1:32126/v1'}</span>
-            <span>模型名无需加 codebuddy/ 前缀，传 auto 亦可</span>
+            <span>
+              {apiKeyConfigured
+                ? '预览中的 API Key 已打码，复制代码片段时自动填入真实 Key'
+                : '模型名无需加 codebuddy/ 前缀，传 auto 亦可'}
+            </span>
           </div>
         </Card>
       </div>

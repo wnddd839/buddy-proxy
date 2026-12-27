@@ -109,7 +109,9 @@ function ConsoleApp() {
   const [checkinConfig, setCheckinConfig] = useState<CheckinConfigPayload | null>(null);
   const [checkinLoadError, setCheckinLoadError] = useState('');
 
-  const [modelsScope, setModelsScope] = useState<'domestic' | 'global' | 'both'>('domestic');
+  // null = 尚未成功加载过任何编目；首屏跟随 status 返回的真实站点，
+  // 不再在拿到 status 前硬编码 domestic 去拉错站点的模型。
+  const [modelsScope, setModelsScope] = useState<'domestic' | 'global' | 'both' | null>(null);
   const [modelsList, setModelsList] = useState<ModelItem[]>([]);
   const [modelsRaw, setModelsRaw] = useState('[]');
   const [modelsError, setModelsError] = useState('');
@@ -134,7 +136,8 @@ function ConsoleApp() {
 
   const statusSeqRef = useRef(0);
   const usageKickRef = useRef(false);
-  const activeSiteRef = useRef<Site>('domestic');
+  const activeSiteRef = useRef<Site | null>(null);
+  const switchingBusyRef = useRef(false);
   const modelsSeqRef = useRef(0);
   const invariantSeqRef = useRef(0);
 
@@ -282,14 +285,15 @@ function ConsoleApp() {
   );
 
   const refreshStatus = useCallback(
-    async (fresh = false) => {
+    async (fresh = false): Promise<StatusPayload | null> => {
       const seq = ++statusSeqRef.current;
       if (fresh) setRefreshing(true);
       try {
         const data = await apiRequest<StatusPayload>(
           '/direct-admin/api/status' + (fresh ? '?fresh=1' : ''),
         );
-        if (seq !== statusSeqRef.current) return;
+        // 切换站点/产品的 POST 在途时，旧的 GET /status 快照不代表切换后的状态，直接丢弃。
+        if (seq !== statusSeqRef.current || switchingBusyRef.current) return null;
         applyStatusPayload(data);
         setRefreshTick((t) => t + 1);
         if (fresh && data.creditsRefreshed) {
@@ -297,11 +301,13 @@ function ConsoleApp() {
         }
         refreshConcurrency();
         refreshEgress();
+        return data;
       } catch (e: unknown) {
-        if (seq !== statusSeqRef.current) return;
+        if (seq !== statusSeqRef.current || switchingBusyRef.current) return null;
         const msg = e instanceof Error ? e.message : String(e);
         setStatusError(msg);
         if (fresh) showToast(`刷新失败：${msg}`, 'error');
+        return null;
       } finally {
         if (fresh) setRefreshing(false);
       }
@@ -310,7 +316,7 @@ function ConsoleApp() {
   );
 
   const refreshModels = useCallback(async (scope?: 'domestic' | 'global' | 'both') => {
-    const target = scope || activeSiteRef.current || 'domestic';
+    const target = scope || activeSiteRef.current || 'global';
     const seq = ++modelsSeqRef.current;
     try {
       if (target === 'both') {
@@ -346,6 +352,8 @@ function ConsoleApp() {
       setModelsScope(target);
       setModelsError('');
     } catch (e: unknown) {
+      // 旧请求的失败不得覆盖更新请求的结果/错误。
+      if (seq !== modelsSeqRef.current) return;
       setModelsError(e instanceof Error ? e.message : String(e));
       throw e;
     }
@@ -359,7 +367,19 @@ function ConsoleApp() {
 
   // 初始化并行拉取各模块配置
   useEffect(() => {
-    refreshStatus(false);
+    refreshStatus(false)
+      .then((initialStatus) => {
+        // 用户已经手动拉过模型编目时不再用首屏站点覆盖它。
+        if (modelsSeqRef.current !== 0) return;
+        const initialSite = normalizeSite(
+          initialStatus?.poolSite ||
+            initialStatus?.config?.poolSite ||
+            initialStatus?.config?.site ||
+            'global',
+        );
+        refreshModels(initialSite).catch(() => {});
+      })
+      .catch(() => {});
     refreshClientConfig().catch((e) =>
       showToast(e instanceof Error ? e.message : String(e), 'error'),
     );
@@ -383,7 +403,6 @@ function ConsoleApp() {
         if (d.mode) setSpMode(d.mode);
       })
       .catch(() => {});
-    refreshModels().catch(() => {});
   }, []);
 
   // 15 秒常规轮询（严禁传 fresh=true）
@@ -396,13 +415,18 @@ function ConsoleApp() {
   }, [refreshStatus]);
 
   const handleSwitchSite = async (site: Site) => {
+    if (switchingBusyRef.current) return;
+    switchingBusyRef.current = true;
     setSwitchingSite(true);
     try {
       const data = await apiRequest<StatusPayload>('/direct-admin/api/pool-site', {
         method: 'POST',
         body: JSON.stringify({ site }),
       });
+      // 先作废切换前发出的 status 轮询/刷新，避免旧响应晚到把站点改回去。
+      statusSeqRef.current += 1;
       applyStatusPayload(data);
+      setRefreshTick((t) => t + 1);
       if (data.note) showToast(data.note);
       refreshModels(site).catch((e: unknown) =>
         showToast(`站点已切换，但模型编目拉取失败：${e instanceof Error ? e.message : String(e)}`, 'error'),
@@ -410,25 +434,32 @@ function ConsoleApp() {
     } catch (e: unknown) {
       showToast(e instanceof Error ? e.message : String(e), 'error');
     } finally {
+      switchingBusyRef.current = false;
       setSwitchingSite(false);
     }
   };
 
   const handleSwitchProduct = async (product: Product) => {
+    if (switchingBusyRef.current) return;
+    switchingBusyRef.current = true;
     setSwitchingProduct(true);
     try {
       const data = await apiRequest<StatusPayload>('/direct-admin/api/pool-product', {
         method: 'POST',
         body: JSON.stringify({ product }),
       });
+      // 同站点切换：先作废在途的旧 status 响应。
+      statusSeqRef.current += 1;
       applyStatusPayload(data);
+      setRefreshTick((t) => t + 1);
       if (data.note) showToast(data.note);
-      refreshModels(activeSiteRef.current).catch((e: unknown) =>
+      refreshModels(activeSiteRef.current || 'global').catch((e: unknown) =>
         showToast(`产品已切换，但模型编目拉取失败：${e instanceof Error ? e.message : String(e)}`, 'error'),
       );
     } catch (e: unknown) {
       showToast(e instanceof Error ? e.message : String(e), 'error');
     } finally {
+      switchingBusyRef.current = false;
       setSwitchingProduct(false);
     }
   };
@@ -509,7 +540,9 @@ function ConsoleApp() {
         onSwitchProduct={handleSwitchProduct}
         switchingSite={switchingSite}
         switchingProduct={switchingProduct}
-        onRefreshStatus={() => refreshStatus(true)}
+        onRefreshStatus={() => {
+          void refreshStatus(true);
+        }}
         refreshing={refreshing}
         attentionCount={attentionCount}
         invariantHits={invariantHits}
@@ -561,7 +594,9 @@ function ConsoleApp() {
             onQuotaFloorSavedChange={(v) => setQuotaFloorSaved(v)}
             egressState={egressState}
             onRefreshEgress={refreshEgress}
-            onRefreshStatus={refreshStatus}
+            onRefreshStatus={async (fresh) => {
+              await refreshStatus(fresh);
+            }}
             onFetchAccountUsage={async (id, silent) => {
               await fetchAccountUsage(id, silent);
               await refreshStatus(false);
@@ -581,7 +616,9 @@ function ConsoleApp() {
             config={checkinConfig}
             loadError={checkinLoadError}
             onConfigSaved={(next) => setCheckinConfig(next)}
-            onRefreshStatus={() => refreshStatus(false)}
+            onRefreshStatus={async () => {
+              await refreshStatus(false);
+            }}
           />
         )}
 

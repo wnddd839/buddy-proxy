@@ -13,7 +13,14 @@ import type {
   SystemPromptEvent,
   UsageEntry,
 } from '@/types/api';
-import { bareModelId, formatResetAt, normalizeSite, siteLabel } from './format';
+import {
+  bareModelId,
+  beijingMinuteOfDay,
+  formatNextCheckin,
+  formatResetAt,
+  normalizeSite,
+  siteLabel,
+} from './format';
 
 export type Tone = 'ok' | 'warn' | 'err' | 'info' | 'neutral';
 
@@ -292,7 +299,7 @@ export function mergeModelLists(
       const raw =
         typeof m === 'string'
           ? m
-          : m.modelId || m.upstreamId || m.id || m.name || m.model || '';
+          : m.id || m.modelId || m.upstreamId || m.name || m.model || '';
       if (!raw) continue;
       const key = bareModelId(raw);
       const existing = map.get(key);
@@ -627,4 +634,98 @@ export function parseHHMMToMinutes(hhmm?: string): number | null {
   const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(hhmm.trim());
   if (!m) return null;
   return Number(m[1]) * 60 + Number(m[2]);
+}
+
+export interface CheckinTimelinePoint {
+  id: string;
+  label: string;
+  minute: number;
+  hhmm: string;
+  status: 'done' | 'failed' | 'pending';
+  detail: string;
+}
+
+/**
+ * 24 小时错峰分布点。所有时刻统一按北京时间（UTC+8）解析与展示：
+ * 后端 checkinNextAt 是毫秒时间戳，若用浏览器本地 getHours() 会在非 UTC+8
+ * 时区把点画错位置，且与标题「北京时间」矛盾。
+ */
+export function buildCheckinTimelinePoints(
+  accounts: AccountSummary[],
+  rules: CheckinRule[],
+  nowMs = Date.now(),
+): CheckinTimelinePoint[] {
+  const ruleById = new Map<string, CheckinRule>();
+  for (const r of rules || []) ruleById.set(r.accountId, r);
+
+  const points: CheckinTimelinePoint[] = [];
+  for (const a of accounts || []) {
+    if (!a.enabled) continue;
+    const r = ruleById.get(a.id);
+    const st = a.checkinToday || 'none';
+    const status: CheckinTimelinePoint['status'] =
+      st === 'done' || st === 'already' ? 'done' : st === 'failed' ? 'failed' : 'pending';
+
+    let minute: number | null = null;
+    let detail = '';
+
+    if (a.checkinNextAt) {
+      const minuteOfDay = beijingMinuteOfDay(a.checkinNextAt);
+      if (minuteOfDay != null) {
+        minute = minuteOfDay;
+        detail = `下次 ${formatNextCheckin(a.checkinNextAt, nowMs)}`;
+      }
+    }
+    if (minute == null && r?.enabled) {
+      const mode = inferCheckinMode(r);
+      if (mode === 'fixed') {
+        const m = parseHHMMToMinutes(r.start);
+        if (m != null) {
+          minute = Math.max(0, Math.min(1439, m + (r.offset || 0)));
+          detail = `固定 ${r.start}`;
+        }
+      } else if (mode === 'window') {
+        const s = parseHHMMToMinutes(r.start);
+        const e = parseHHMMToMinutes(r.end);
+        if (s != null && e != null && e > s) {
+          minute = Math.round((s + e) / 2);
+          detail = `窗口 ${r.start}–${r.end}`;
+        }
+      }
+    }
+
+    if (minute != null) {
+      const hh = String(Math.floor(minute / 60)).padStart(2, '0');
+      const mm = String(minute % 60).padStart(2, '0');
+      points.push({
+        id: a.id,
+        label: a.label || a.id,
+        minute,
+        hhmm: `${hh}:${mm}`,
+        status,
+        detail,
+      });
+    }
+  }
+  return points.sort((x, y) => x.minute - y.minute);
+}
+
+export interface Checkin48hProgress {
+  days: number;
+  text: string;
+  title: string;
+}
+
+/**
+ * 48h 成功签到进度。后端语义：最近 48 小时内成功签到的北京时间自然日数，
+ * 同一自然日只计 1 天；旧后端可能返回 >2，前端仍夹紧到 0..2，避免显示 3/2。
+ */
+export function checkin48hProgress(raw?: number | null): Checkin48hProgress {
+  const n = Number(raw);
+  const days = Number.isFinite(n) ? Math.min(2, Math.max(0, Math.floor(n))) : 0;
+  return {
+    days,
+    text: `${days}/2`,
+    title: `最近 48 小时成功签到的北京时间自然日 ${days} 天（目标 2 天，每日最多计 1 天）`,
+  };
 }

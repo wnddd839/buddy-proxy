@@ -81,7 +81,8 @@ interface ModelsPageProps {
   modelsRaw: string;
   /** 编目拉取失败的原因（空串 = 没失败）。失败时不能显示「暂无模型数据」。 */
   modelsError: string;
-  modelsScope: 'domestic' | 'global' | 'both';
+  /** null = 尚未成功加载过编目（首屏等 status 确定站点后再拉）。 */
+  modelsScope: 'domestic' | 'global' | 'both' | null;
   onRefreshModels: (scope?: 'domestic' | 'global' | 'both') => Promise<void>;
   routesPayload: ModelRoutesPayload | null;
   routesError: string;
@@ -264,7 +265,7 @@ export function ModelsPage({
   const fallbackFreeModels = (site: 'domestic' | 'global'): string[] => {
     const ids = models
       .filter((m) => modelFreeSites(m, site).includes(site))
-      .map((m) => String(m.modelId || m.upstreamId || m.id || m.name || m.model || '').trim())
+      .map((m) => String(m.id || m.modelId || m.upstreamId || m.name || m.model || '').trim())
       .filter(Boolean)
       .map((raw) => bareModelId(raw));
     return Array.from(new Set(ids));
@@ -366,9 +367,10 @@ export function ModelsPage({
 
   // 规范化展示用模型列表
   const normalizedModels = useMemo(() => {
-    const fallbackSite = modelsScope === 'both' ? undefined : modelsScope;
+    const fallbackSite =
+      modelsScope === 'domestic' || modelsScope === 'global' ? modelsScope : undefined;
     return models.map((m) => {
-      const raw = m.modelId || m.upstreamId || m.id || m.name || m.model || 'model';
+      const raw = m.id || m.modelId || m.upstreamId || m.name || m.model || 'model';
       const id = bareModelId(raw);
       const displayName = bareModelId(m.displayName || m.name || id);
       const sites = Array.isArray(m.sites) && m.sites.length
@@ -635,12 +637,14 @@ export function ModelsPage({
       <Card className="p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 flex-wrap">
-            <SegmentedControl<'domestic' | 'global' | 'both'>
+            <SegmentedControl<'domestic' | 'global' | 'both' | ''>
               id="modelsScopeSeg"
               ariaLabel="模型编目范围"
               size="xs"
-              value={modelsScope}
-              onChange={(s) => handleFetchScope(s)}
+              value={modelsScope ?? ''}
+              onChange={(s) => {
+                if (s) handleFetchScope(s);
+              }}
               options={[
                 { value: 'domestic', label: '国内站', dataAttrs: { 'data-msite': 'domestic' } },
                 { value: 'global', label: '国际站', dataAttrs: { 'data-msite': 'global' } },
@@ -649,13 +653,19 @@ export function ModelsPage({
             />
             <span id="modelsScopeHint" className="text-xs text-[var(--fg-3)]">
               {modelsError ? (
-                <>最近一次拉取失败 · 上次成功：{modelsScope === 'both' ? '两站合并' : `${siteLabel(modelsScope)}站`}模型（{visibleModels.length}）</>
-              ) : (
+                modelsScope ? (
+                  <>最近一次拉取失败 · 上次成功：{modelsScope === 'both' ? '两站合并' : `${siteLabel(modelsScope)}站`}模型（{visibleModels.length}）</>
+                ) : (
+                  <>最近一次拉取失败 · 尚未加载模型编目（{visibleModels.length}）</>
+                )
+              ) : modelsScope ? (
                 <>
                   当前显示：
                   {modelsScope === 'both' ? '两站合并' : `${siteLabel(modelsScope)}站`}模型（
                   {visibleModels.length}）
                 </>
+              ) : (
+                <>尚未加载模型编目（{visibleModels.length}）</>
               )}
             </span>
           </div>
