@@ -615,3 +615,89 @@ func TestMergeSupplementByPublicIDKeepsBaseRow(t *testing.T) {
 		t.Fatalf("want glm appended: %+v", out)
 	}
 }
+
+func TestToAdminModelsClassifiesFreeFromCreditsOnly(t *testing.T) {
+	out := ToAdminModels([]map[string]any{
+		{"id": "plain-zero", "credits": "0"},
+		{"id": "x-zero-credits", "credits": "x0.00 credits"},
+		{"id": "tricky-free", "credits": "x0.29 credits", "tags": []any{"free"}},
+		{"id": "no-credits-free", "tags": []any{"free"}},
+		{"id": "bad-credits", "credits": "Inf"},
+	}, "console")
+	byID := map[string]Model{}
+	for _, m := range out {
+		byID[m.ID] = m
+	}
+	free := byID["plain-zero"]
+	if free.CreditMultiplier == nil || *free.CreditMultiplier != 0 || free.Free == nil || !*free.Free {
+		t.Fatalf("no-suffix zero must be free: %+v", free)
+	}
+	xfree := byID["x-zero-credits"]
+	if xfree.Credits != "x0.00 credits" || xfree.Free == nil || !*xfree.Free || xfree.CreditMultiplier == nil || *xfree.CreditMultiplier != 0 {
+		t.Fatalf("x0.00 credits must be free: %+v", xfree)
+	}
+	tricky := byID["tricky-free"]
+	if tricky.Free == nil || *tricky.Free || tricky.CreditMultiplier == nil || *tricky.CreditMultiplier != 0.29 {
+		t.Fatalf("-free suffix with positive credits must be paid: %+v", tricky)
+	}
+	unknown := byID["no-credits-free"]
+	if unknown.Credits != "" || unknown.CreditMultiplier != nil || unknown.Free != nil {
+		t.Fatalf("missing credits must stay unknown: %+v", unknown)
+	}
+	bad := byID["bad-credits"]
+	if bad.Credits != "Inf" || bad.CreditMultiplier != nil || bad.Free != nil {
+		t.Fatalf("invalid credits must stay unknown while preserving raw credits: %+v", bad)
+	}
+	ids := FreeModelIDs(out)
+	if !slicesEqual(ids, []string{"plain-zero", "x-zero-credits"}) {
+		t.Fatalf("FreeModelIDs=%v want [plain-zero x-zero-credits]", ids)
+	}
+}
+
+func TestModelIsFreeAndFreeModelIDs(t *testing.T) {
+	trueVal := true
+	falseVal := false
+	zero := 0.0
+	paid := 0.29
+	tests := []struct {
+		name string
+		m    Model
+		want bool
+	}{
+		{name: "explicit free", m: Model{Free: &trueVal}, want: true},
+		{name: "explicit paid", m: Model{Free: &falseVal, CreditMultiplier: &paid}, want: false},
+		{name: "zero multiplier fallback", m: Model{CreditMultiplier: &zero}, want: true},
+		{name: "positive multiplier fallback", m: Model{CreditMultiplier: &paid}, want: false},
+		{name: "unknown", m: Model{}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.m.IsFree(); got != tt.want {
+				t.Fatalf("IsFree()=%v want %v", got, tt.want)
+			}
+		})
+	}
+	ids := FreeModelIDs([]Model{
+		{ID: "by-id", CreditMultiplier: &zero},
+		{ID: "paid-upstream", ModelID: "paid-upstream", CreditMultiplier: &paid},
+		{ID: "upstream-free", ModelID: "upstream-free", CreditMultiplier: &zero},
+	})
+	if !slicesEqual(ids, []string{"by-id", "upstream-free"}) {
+		t.Fatalf("FreeModelIDs=%v want [by-id upstream-free]", ids)
+	}
+	if empty := FreeModelIDs(nil); empty == nil || len(empty) != 0 {
+		t.Fatalf("FreeModelIDs(nil)=%#v want non-nil empty slice", empty)
+	}
+}
+
+func slicesEqual(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}

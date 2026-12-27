@@ -7,12 +7,13 @@ import type {
   ConcurrencyPayload,
   ModelItem,
   ModelRouteRule,
+  ModelSitePricing,
   RouteMode,
   Site,
   SystemPromptEvent,
   UsageEntry,
 } from '@/types/api';
-import { bareModelId, formatResetAt, normalizeSite } from './format';
+import { bareModelId, formatResetAt, normalizeSite, siteLabel } from './format';
 
 export type Tone = 'ok' | 'warn' | 'err' | 'info' | 'neutral';
 
@@ -259,8 +260,18 @@ export function computeModelAvailability(
   return { ok, cool, blocked, tone, text, title };
 }
 
+function extractModelPricing(m: ModelItem): ModelSitePricing {
+  const pricing: ModelSitePricing = {};
+  if (typeof m.credits === 'string') pricing.credits = m.credits;
+  if (m.creditMultiplier !== undefined) pricing.creditMultiplier = m.creditMultiplier;
+  if (m.free !== undefined) pricing.free = m.free;
+  return pricing;
+}
+
 /**
  * 合并国内 + 国际两站模型编目，保留两站元信息并标注 sites 数组。
+ * 每个站点的 credits / creditMultiplier / free 分别存入 sitePricing[site]，
+ * 两站同 ID 但定价不同时不会互相覆盖；顶层旧字段仅作兼容保留。
  */
 export function mergeModelLists(
   domesticData: unknown,
@@ -285,21 +296,28 @@ export function mergeModelLists(
       if (!raw) continue;
       const key = bareModelId(raw);
       const existing = map.get(key);
+      const obj = typeof m === 'string' ? {} : m;
+      const pricing = extractModelPricing(obj);
       if (!existing) {
-        const obj = typeof m === 'string' ? {} : m;
         map.set(key, {
           ...obj,
           modelId: key,
           sites: [site],
+          sitePricing: { ...(obj.sitePricing || {}), [site]: pricing },
         });
       } else {
         if (!existing.sites) existing.sites = [];
         if (!existing.sites.includes(site)) existing.sites.push(site);
+        existing.sitePricing = {
+          ...(existing.sitePricing || {}),
+          [site]: pricing,
+        };
         if (typeof m !== 'string') {
           if (!existing.credits && m.credits) existing.credits = m.credits;
           if (existing.creditMultiplier == null && m.creditMultiplier != null) {
             existing.creditMultiplier = m.creditMultiplier;
           }
+          if (existing.free === undefined && m.free !== undefined) existing.free = m.free;
           if (!existing.description && m.description) existing.description = m.description;
         }
       }
@@ -311,6 +329,117 @@ export function mergeModelLists(
 
   return Array.from(map.values()).sort((x, y) =>
     (x.modelId || '').localeCompare(y.modelId || ''),
+  );
+}
+
+/** 单站编目标注站点与站点定价，已有其它站点定价不覆盖。 */
+export function annotateModelList(list: ModelItem[], site: Site): ModelItem[] {
+  const s = normalizeSite(site);
+  return (Array.isArray(list) ? list : []).map((m) => {
+    if (!m) return m;
+    const pricing = extractModelPricing(m);
+    const sites = Array.isArray(m.sites) ? Array.from(new Set([...m.sites, s])) : [s];
+    return {
+      ...m,
+      sites,
+      sitePricing: { ...(m.sitePricing || {}), [s]: pricing },
+    };
+  });
+}
+
+type SitePriceState =
+  | { kind: 'free' }
+  | { kind: 'paid'; multiplier: number }
+  | { kind: 'unknown' };
+
+function validMultiplier(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/** 只消费后端结构化的 free / creditMultiplier，绝不解析 credits 文本。 */
+function classifySitePrice(pricing?: ModelSitePricing | null): SitePriceState {
+  if (!pricing) return { kind: 'unknown' };
+  if (pricing.free === true) return { kind: 'free' };
+  if (pricing.free === false) {
+    const mult = validMultiplier(pricing.creditMultiplier);
+    // free=false 与 multiplier=0 是矛盾数据：按未知处理，避免显示没有意义的 "0x"。
+    return mult == null || mult === 0 ? { kind: 'unknown' } : { kind: 'paid', multiplier: mult };
+  }
+  const mult = validMultiplier(pricing.creditMultiplier);
+  if (mult === 0) return { kind: 'free' };
+  if (mult != null) return { kind: 'paid', multiplier: mult };
+  return { kind: 'unknown' };
+}
+
+function knownSites(m: ModelItem, fallbackSite?: Site): Site[] {
+  const out: Site[] = [];
+  const declared = Array.isArray(m.sites) ? m.sites : [];
+  const pricingKeys = m.sitePricing ? (Object.keys(m.sitePricing) as Site[]) : [];
+  for (const s of ['domestic', 'global'] as Site[]) {
+    if (declared.includes(s) || pricingKeys.includes(s)) out.push(s);
+  }
+  if (!out.length && fallbackSite) out.push(normalizeSite(fallbackSite));
+  return out;
+}
+
+function hasSitePricing(m: ModelItem): boolean {
+  return !!m.sitePricing && Object.keys(m.sitePricing).length > 0;
+}
+
+function pricingForSite(m: ModelItem, site: Site): ModelSitePricing | undefined {
+  if (hasSitePricing(m)) {
+    if (!Object.prototype.hasOwnProperty.call(m.sitePricing, site)) return undefined;
+    return m.sitePricing?.[site] ?? {};
+  }
+  // 兼容旧数据：没有 sitePricing 时把顶层字段视为该模型（当前站点）的定价。
+  return extractModelPricing(m);
+}
+
+/** 返回该模型定价为免费的站点列表（domestic 在前、global 在后）。 */
+export function modelFreeSites(m?: ModelItem | null, fallbackSite?: Site): Site[] {
+  if (!m) return [];
+  return knownSites(m, fallbackSite).filter(
+    (site) => classifySitePrice(pricingForSite(m, site)).kind === 'free',
+  );
+}
+
+/** 至少一个站点免费即为免费；只在模型没有站点元数据时直接读顶层字段。 */
+export function isModelFree(m?: ModelItem | null, fallbackSite?: Site): boolean {
+  if (!m) return false;
+  const sites = knownSites(m, fallbackSite);
+  if (sites.length) {
+    return sites.some((site) => classifySitePrice(pricingForSite(m, site)).kind === 'free');
+  }
+  return classifySitePrice(extractModelPricing(m)).kind === 'free';
+}
+
+/**
+ * 价格徽标文案：单站免费=「免费」、单站付费=「0.11x」、两站都免费=「免费」、
+ * 混合或两站付费=按站「国内 0.11x」「国际 免费」；未知不给徽标。
+ */
+export function modelPriceBadges(m?: ModelItem | null, fallbackSite?: Site): string[] {
+  if (!m) return [];
+  const sites = knownSites(m, fallbackSite);
+  if (!sites.length) {
+    const state = classifySitePrice(extractModelPricing(m));
+    if (state.kind === 'free') return ['免费'];
+    if (state.kind === 'paid') return [`${state.multiplier}x`];
+    return [];
+  }
+
+  const known = sites
+    .map((site) => ({ site, state: classifySitePrice(pricingForSite(m, site)) }))
+    .filter((item): item is { site: Site; state: Exclude<SitePriceState, { kind: 'unknown' }> } =>
+      item.state.kind !== 'unknown',
+    );
+  if (!known.length) return [];
+  if (known.length === 1) {
+    const only = known[0].state;
+    return [only.kind === 'free' ? '免费' : `${only.multiplier}x`];
+  }
+  if (known.every((item) => item.state.kind === 'free')) return ['免费'];
+  return known.map(({ site, state }) =>
+    state.kind === 'free' ? `${siteLabel(site)} 免费` : `${siteLabel(site)} ${state.multiplier}x`,
   );
 }
 

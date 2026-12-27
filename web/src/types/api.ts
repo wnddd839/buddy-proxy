@@ -273,6 +273,12 @@ export interface ProxyCheckResult {
   direct?: { ok?: boolean; ip?: string; elapsedMs?: number };
 }
 
+export interface ModelSitePricing {
+  credits?: string;
+  creditMultiplier?: number | null;
+  free?: boolean;
+}
+
 export interface ModelItem {
   id?: string;
   modelId?: string;
@@ -284,7 +290,9 @@ export interface ModelItem {
   free?: boolean;
   creditMultiplier?: number | null;
   description?: string;
+  tags?: string[];
   sites?: Site[];
+  sitePricing?: Partial<Record<Site, ModelSitePricing>>;
 }
 
 export interface ModelRouteRule {

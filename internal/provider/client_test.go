@@ -727,3 +727,63 @@ func TestEnsureUpstreamMessagesStripsAssistantIdentityPrefix(t *testing.T) {
 		t.Fatalf("剥离不得吞掉后续正文: %q", asst)
 	}
 }
+
+func TestNormalizeModelsClassifiesFreeFromCreditsOnly(t *testing.T) {
+	rows := provider.NormalizeModels(map[string]any{
+		"data": map[string]any{
+			"models": []any{
+				map[string]any{"id": "hy4-preview", "name": "No suffix zero", "credits": "x0.00 credits"},
+				map[string]any{"id": "hy4-flash-free", "name": "Suffix lies", "credits": "x0.29 credits", "tags": []any{"free"}},
+				map[string]any{"id": "plain-free", "name": "No credits", "tags": []any{"free"}},
+				map[string]any{"id": "negative-credits", "name": "Negative", "credits": "-1"},
+			},
+		},
+	})
+	byID := map[string]map[string]any{}
+	for _, row := range rows {
+		id, _ := row["id"].(string)
+		byID[id] = row
+	}
+	zero := byID["hy4-preview"]
+	if zero["credits"] != "x0.00 credits" || zero["creditMultiplier"] != float64(0) || zero["free"] != true {
+		t.Fatalf("no-suffix zero credits must be free: %+v", zero)
+	}
+	paidFreeSuffix := byID["hy4-flash-free"]
+	if paidFreeSuffix["credits"] != "x0.29 credits" || paidFreeSuffix["creditMultiplier"] != 0.29 || paidFreeSuffix["free"] != false {
+		t.Fatalf("-free suffix with positive credits must stay paid: %+v", paidFreeSuffix)
+	}
+	unknown := byID["plain-free"]
+	if _, ok := unknown["credits"]; ok {
+		t.Fatalf("missing credits must stay omitted: %+v", unknown)
+	}
+	if _, ok := unknown["creditMultiplier"]; ok {
+		t.Fatalf("missing credits must have no multiplier: %+v", unknown)
+	}
+	if _, ok := unknown["free"]; ok {
+		t.Fatalf("missing credits must have unknown free state: %+v", unknown)
+	}
+	negative := byID["negative-credits"]
+	if negative["credits"] != "-1" {
+		t.Fatalf("invalid credits raw string must be preserved: %+v", negative)
+	}
+	if _, ok := negative["creditMultiplier"]; ok {
+		t.Fatalf("negative credits must not produce multiplier: %+v", negative)
+	}
+	if _, ok := negative["free"]; ok {
+		t.Fatalf("negative credits must have unknown free state: %+v", negative)
+	}
+}
+
+func TestParseCreditMultiplierStrictAndCompatible(t *testing.T) {
+	for _, raw := range []string{"", "   ", "<nil>", "NaN", "Inf", "-Inf", "-0.1", "-0", "x0.29 credits extra"} {
+		if n, ok := provider.ParseCreditMultiplier(raw); ok {
+			t.Fatalf("ParseCreditMultiplier(%q)=(%v,true), want false", raw, n)
+		}
+	}
+	for raw, want := range map[string]float64{"x0.29 credits": 0.29, "X0.00 CREDITS": 0, "0": 0, "0.00": 0, "x0": 0} {
+		n, ok := provider.ParseCreditMultiplier(raw)
+		if !ok || n != want {
+			t.Fatalf("ParseCreditMultiplier(%q)=(%v,%v) want (%v,true)", raw, n, ok, want)
+		}
+	}
+}

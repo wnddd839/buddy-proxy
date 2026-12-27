@@ -19,6 +19,7 @@ import (
 
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
 	"github.com/wnddd839/codebuddy-proxy/internal/egress"
+	"github.com/wnddd839/codebuddy-proxy/internal/modelprice"
 	"github.com/wnddd839/codebuddy-proxy/internal/strutil"
 )
 
@@ -2153,9 +2154,9 @@ func NormalizeModels(input any) []map[string]any {
 		}
 		if credits != "" {
 			item["credits"] = credits
-			if mult, ok := ParseCreditMultiplier(credits); ok {
+			if mult, free, ok := modelprice.Classify(credits); ok {
 				item["creditMultiplier"] = mult
-				item["free"] = mult == 0
+				item["free"] = free
 			}
 		}
 		if desc := strutil.First(fmt.Sprint(m["descriptionZh"]), fmt.Sprint(m["descriptionEn"])); desc != "" && desc != "<nil>" {
@@ -2176,24 +2177,9 @@ func NormalizeModels(input any) []map[string]any {
 }
 
 // ParseCreditMultiplier 解析上游标签，如 "x0.29 credits" / "x0.00 credits"。
+// 导出兼容入口；严格解析规则统一在 internal/modelprice。
 func ParseCreditMultiplier(raw string) (float64, bool) {
-	text := strings.ToLower(strings.TrimSpace(raw))
-	if text == "" || text == "<nil>" {
-		return 0, false
-	}
-	text = strings.TrimPrefix(text, "x")
-	text = strings.TrimSpace(text)
-	for _, suffix := range []string{" credits", " credit", "credits", "credit"} {
-		if strings.HasSuffix(text, suffix) {
-			text = strings.TrimSpace(strings.TrimSuffix(text, suffix))
-			break
-		}
-	}
-	n, err := strconv.ParseFloat(text, 64)
-	if err != nil {
-		return 0, false
-	}
-	return n, true
+	return modelprice.ParseCredits(raw)
 }
 
 func extractErrorMessage(raw []byte, status int) string {

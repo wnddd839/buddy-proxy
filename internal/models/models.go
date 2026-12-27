@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
+	"github.com/wnddd839/codebuddy-proxy/internal/modelprice"
 	"github.com/wnddd839/codebuddy-proxy/internal/provider"
 	"github.com/wnddd839/codebuddy-proxy/internal/strutil"
 )
@@ -152,9 +153,8 @@ func ToAdminModels(rows []map[string]any, source string) []Model {
 			model.Description = ""
 		}
 		if credits != "" {
-			if mult, ok := provider.ParseCreditMultiplier(credits); ok {
+			if mult, free, ok := modelprice.Classify(credits); ok {
 				model.CreditMultiplier = &mult
-				free := mult == 0
 				model.Free = &free
 			}
 		}

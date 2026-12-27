@@ -22,7 +22,9 @@ import type {
 import {
   computeModelAvailability,
   isAutoFamilyModel,
-  mergeModelLists,
+  isModelFree,
+  modelFreeSites,
+  modelPriceBadges,
   normalizeModelName,
   routeRuleKey,
   validateModelRoutes,
@@ -257,10 +259,18 @@ export function ModelsPage({
   }, [rules, savedSnapshot]);
 
   const catalog = routesPayload?.catalog || { domestic: [], global: [] };
-  // 标题改写优先只列免费模型：后端 freeModels 就是为此算的。拿不到时
-  // 退回全量编目，避免下拉为空导致「看起来没配」。
-  const titleDomOptions = routesPayload?.freeModels?.domestic ?? catalog.domestic ?? [];
-  const titleGloOptions = routesPayload?.freeModels?.global ?? catalog.global ?? [];
+  // 标题改写优先只列免费模型：后端 freeModels 就是为此算的。缺失时只能
+  // 从当前已加载的 models 按站点计算，不能退回未过滤的全量 catalog。
+  const fallbackFreeModels = (site: 'domestic' | 'global'): string[] => {
+    const ids = models
+      .filter((m) => modelFreeSites(m, site).includes(site))
+      .map((m) => String(m.modelId || m.upstreamId || m.id || m.name || m.model || '').trim())
+      .filter(Boolean)
+      .map((raw) => bareModelId(raw));
+    return Array.from(new Set(ids));
+  };
+  const titleDomOptions = routesPayload?.freeModels?.domestic ?? fallbackFreeModels('domestic');
+  const titleGloOptions = routesPayload?.freeModels?.global ?? fallbackFreeModels('global');
 
   // 最近 7 天里带上游回显的请求。旧数据没有该字段，过滤掉以免把
   // 「没观测」混进「一致」。
@@ -356,22 +366,22 @@ export function ModelsPage({
 
   // 规范化展示用模型列表
   const normalizedModels = useMemo(() => {
+    const fallbackSite = modelsScope === 'both' ? undefined : modelsScope;
     return models.map((m) => {
       const raw = m.modelId || m.upstreamId || m.id || m.name || m.model || 'model';
       const id = bareModelId(raw);
       const displayName = bareModelId(m.displayName || m.name || id);
-      const credits = m.credits ? String(m.credits) : '';
-      // 国际站 credits 有时不带 "credits" 后缀（如 "x0.00"）；backend 已给出 free 时以它为准。
-      const free =
-        m.free === true ||
-        m.creditMultiplier === 0 ||
-        /^x0(?:\.0+)?(?:\s*credits?)?$/i.test(credits.trim());
-      const mult = m.creditMultiplier ?? null;
-      const sites = Array.isArray(m.sites) ? m.sites : undefined;
+      const sites = Array.isArray(m.sites) && m.sites.length
+        ? m.sites
+        : fallbackSite
+          ? [fallbackSite]
+          : [];
+      const free = isModelFree(m, fallbackSite);
+      const priceBadges = modelPriceBadges(m, fallbackSite);
       const avail = computeModelAvailability(id, sites, accounts, quotaFloorSaved);
-      return { id, displayName, credits, free, mult, sites, description: m.description || '', avail };
+      return { id, displayName, free, priceBadges, sites, description: m.description || '', avail };
     });
-  }, [models, accounts, quotaFloorSaved]);
+  }, [models, accounts, quotaFloorSaved, modelsScope]);
 
   const visibleModels = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -576,9 +586,6 @@ export function ModelsPage({
               ? '路由规则已保存'
               : '配置加载中…';
 
-  // Ensure helper export isn't unused even if merge happens in App
-  void mergeModelLists;
-
   return (
     <div id="tab-models" className="ds-page-enter space-y-5">
       <PageHeader
@@ -717,7 +724,7 @@ export function ModelsPage({
                   type="button"
                   data-copy={m.id}
                   data-sites={(m.sites || []).join(',')}
-                  title={[m.id, m.credits ? `倍率 ${m.credits}` : '', m.description]
+                  title={[m.id, m.priceBadges.join(' · '), m.description]
                     .filter(Boolean)
                     .join(' | ')}
                   onClick={() =>
@@ -743,15 +750,15 @@ export function ModelsPage({
 
                   <div className="flex items-center justify-between gap-1.5 flex-wrap pt-1 border-t border-[var(--border)]">
                     <div className="flex items-center gap-1 flex-wrap">
-                      {m.free ? (
-                        <StatusBadge tone="ok" className="!text-[10px] !px-1.5 !py-0">
-                          免费
+                      {m.priceBadges.map((badge) => (
+                        <StatusBadge
+                          key={badge}
+                          tone={badge.includes('免费') ? 'ok' : 'info'}
+                          className="!text-[10px] !px-1.5 !py-0"
+                        >
+                          {badge}
                         </StatusBadge>
-                      ) : m.mult != null && m.credits ? (
-                        <StatusBadge tone="info" className="!text-[10px] !px-1.5 !py-0">
-                          {m.mult}x
-                        </StatusBadge>
-                      ) : null}
+                      ))}
                       {m.sites?.length === 1 && (
                         <StatusBadge tone="neutral" className="!text-[10px] !px-1.5 !py-0">
                           仅{m.sites[0] === 'domestic' ? '国内' : '国际'}

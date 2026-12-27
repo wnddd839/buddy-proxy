@@ -89,7 +89,13 @@ Query：
 }
 ```
 
-`credits` / `credit_multiplier` / `free` / `description` 为可选字段，仅当上游提供时出现。
+`credits` / `credit_multiplier` / `free` / `description` 为可选字段，仅当上游提供时出现。定价字段口径：
+
+- `credits`：上游返回的原始信元倍率字符串，存在即保留（如国内站 `"1"`、国际站 `"x0.00 credits"` / `"x0.29 credits"`）。
+- `credit_multiplier`：严格解析 `credits` 得到的数值倍率；接受 `x0.00 credits`、`x0.00`、`x0`、`0`、`0.00` 等写法（忽略大小写与空白），空串、`<nil>`、`NaN`、`Inf`、负数及尾部多余 token 均视为无法解析。
+- `free` 为三态：`true` = `credits` 解析成功且倍率为 `0`；`false` = `credits` 解析成功且倍率大于 `0`；**省略** = 没有 `credits` 或无法解析（定价未知）。客户端不得把省略当作 `false`。
+
+**零倍率是免费的权威口径**：`free` 只由 `credits` 解析结果决定，模型 ID 的 `-free` / `-paid` 等后缀以及 `tags` 都不是定价依据（例如 `*-free` 但 `credits` 为正倍率时 `free` 仍为 `false`；无后缀且 `credits` 为 `0` 时为 `true`）。同一模型 ID 在不同站点可以有不同倍率与 `free` 值。
 
 `context_length` / `max_input_tokens` / `max_output_tokens` / `limit` 透传上游 `/v3/config` 的 `maxInputTokens`（缺省回落 `maxAllowedSize`）与 `maxOutputTokens`。客户端应使用这些值作为上下文窗与输出预算，而不是把 1M 窗口再按比例预留一大块输出（例如 DeepSeek V4 Flash 上游输出上限是 5 万）。
 
@@ -448,7 +454,7 @@ usage chunk 形如：
 | GET | `/direct-admin/api/checkin-config` | 返回每账号自动签到配置：`auto`（总开关）、`allowDirectFallback`、`checkinRetryMin` / `checkinRetryMax`（失败重试）、`rules[]`、`path`（规则文件路径） |
 | POST | `/direct-admin/api/checkin-config` | 保存 `{"auto":bool,"allowDirectFallback":bool,"checkinRetryMin":minutes,"checkinRetryMax":count,"rules":[{"accountId","enabled","start","end","mode","offset"}]}`；写 `proxy-checkin.json` 并把行为开关回写 `.env`，立即生效。非法时间、重复账号、跨零点窗口返回 `400` |
 | GET | `/direct-admin/api/checkin-log` | 最近签到结果（48 小时，按站点分桶）：`entries[]` 含 `accountId` / `day` / `at`（计划时刻）/ 可选 `ranAt`（执行时刻，旧记录回退 `at`）/ `ok` / `already` / `credits` / `message`，供管理台签到徽章与日志表使用 |
-| GET | `/direct-admin/api/model-routes` | 返回跨区模型路由表：`rules[]`（每条含 `fromSite` / `match` / 可选 `mode` / `site` / `target` / `note`）、`catalog`（两站可选模型，下拉用）、`path` |
+| GET | `/direct-admin/api/model-routes` | 返回跨区模型路由表：`rules[]`（每条含 `fromSite` / `match` / 可选 `mode` / `site` / `target` / `note`）、`catalog`（两站可选模型，下拉用）、`path`、`titleRoute`、`freeModels`（按 `domestic` / `global` 两站分别计算的已知免费模型 ID 列表；判定口径同 `GET /v1/models`，仅零倍率且解析成功者计入，后缀与 `tags` 不参与） |
 | POST | `/direct-admin/api/model-routes` | 保存 `{"rules":[...]}`。`fromSite` 必填（`domestic` / `global`），缺失的旧规则一律不生效且在写回时被 `400` 拒绝；`mode` 可选 `always`（默认，命中即改写）或 `onExhausted`（源区域该模型无候选、额度低于下限或所有候选限流时才改写）；同源站/源模型的多条规则按文件顺序构成备用链，实际上游额度失败且同区无可换账号时也会推进；显式站点及固定账号不套用路由 |
 | GET | `/direct-admin/api/quota-floor` | 返回选号积分下限 `{"quotaFloor":<credits>}`，`0` = 不启用 |
 | POST | `/direct-admin/api/quota-floor` | 保存 `{"quotaFloor":<credits>}`；负数返回 `400`，热更新立即作用于选号并回写 `.env` |

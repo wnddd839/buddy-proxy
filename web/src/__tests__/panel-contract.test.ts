@@ -343,6 +343,33 @@ describe('05 模型页（旧 internal/admin/title_panel_test.go）', () => {
   });
 });
 
+describe('模型跨站定价与免费展示契约', () => {
+  it('ModelsPage 不得自行解析 credits 或本地判定 free，统一走 domain helpers', () => {
+    expect(models).not.toMatch(/\/\^x0/);
+    expect(models).not.toContain('m.free === true');
+    expect(models).not.toContain('m.creditMultiplier === 0');
+    expect(models).toContain('isModelFree(');
+    expect(models).toContain('modelPriceBadges(');
+    expect(models).toContain('modelFreeSites(');
+    expect(domain).toContain('export function modelFreeSites');
+    expect(domain).toContain('export function modelPriceBadges');
+    expect(domain).toContain('export function isModelFree');
+    expect(domain).not.toContain('/^x0');
+  });
+
+  it('ModelsPage 标题免费模型优先 freeModels，缺失时仅从已加载 models 按站点计算', () => {
+    expect(models).toContain("routesPayload?.freeModels?.domestic ?? fallbackFreeModels('domestic')");
+    expect(models).toContain("routesPayload?.freeModels?.global ?? fallbackFreeModels('global')");
+    expect(models).not.toContain('routesPayload?.freeModels?.domestic ?? catalog.domestic');
+    expect(models).toContain('modelFreeSites(m, site).includes(site)');
+  });
+
+  it('App 单站编目标注站点，两站合并保留跨站定价', () => {
+    expect(app).toContain('annotateModelList(extractModelList(data), target)');
+    expect(app).toContain('mergeModelLists(dom, glob)');
+  });
+});
+
 // ---------------------------------------------------------------------------
 // 静默失效不变式（本轮评审新增）：四条源码级契约，对应四类历史事故。
 // 状态竞态本身无法在源码字符串里断言，这里只钉住「守卫/兜底写法必须存在」。

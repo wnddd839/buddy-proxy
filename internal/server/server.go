@@ -361,8 +361,8 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request, keySite st
 		if model.CreditMultiplier != nil {
 			item["credit_multiplier"] = *model.CreditMultiplier
 		}
-		if model.Free != nil {
-			item["free"] = *model.Free
+		if model.Free != nil || model.CreditMultiplier != nil {
+			item["free"] = model.IsFree()
 		}
 		if model.Description != "" {
 			item["description"] = model.Description
@@ -1081,19 +1081,13 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 				catalog[site] = names
 			}
 		}
-		// 标题改写可选的「免费模型」：creditMultiplier==0 的那些。
+		// 标题改写可选的「免费模型」：统一复用 models.FreeModelIDs（零倍率且解析成功）。
 		// 只列免费模型是刻意的：这个功能的全部收益来自「不花积分」，
 		// 选一个付费模型就失去意义。
 		freeModels := map[string][]string{}
 		for _, site := range []string{"domestic", "global"} {
 			if listed, err := s.Svc.ListModelsForSite(r.Context(), site, false); err == nil {
-				names := make([]string, 0, 4)
-				for _, m := range listed.Models {
-					if m.CreditMultiplier != nil && *m.CreditMultiplier == 0 {
-						names = append(names, m.ModelID)
-					}
-				}
-				freeModels[site] = names
+				freeModels[site] = modelspkg.FreeModelIDs(listed.Models)
 			}
 		}
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{

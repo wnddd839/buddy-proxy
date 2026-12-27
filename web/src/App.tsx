@@ -18,6 +18,7 @@ import type {
 import type { InvariantsPayload } from '@/types/invariants';
 import { apiRequest } from '@/lib/api';
 import {
+  annotateModelList,
   computeAccountStates,
   computeCreditLevel,
   mergeModelLists,
@@ -338,7 +339,7 @@ function ConsoleApp() {
         );
         if (seq !== modelsSeqRef.current) return;
         setModelsRaw(JSON.stringify(data, null, 2));
-        setModelsList(extractModelList(data));
+        setModelsList(annotateModelList(extractModelList(data), target));
       }
       // 范围标签跟着「真的拉到了哪一份」走。先切标签会让界面在失败时
       // 显示「国际站」却挂着国内站的列表。
