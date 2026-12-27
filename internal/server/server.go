@@ -1056,7 +1056,8 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		httputil.WriteJSON(w, http.StatusOK, s.summarizeStore(store, s.Svc.Pool.Path()))
 		return
 	case path == "/direct-admin/api/codebuddy/models" && r.Method == http.MethodGet:
-		fresh := true
+		// 默认走 60s 缓存；只有显式 fresh=1 才回源，避免普通 GET 触发上游请求。
+		fresh := false
 		if q := r.URL.Query().Get("fresh"); q != "" {
 			fresh = queryTruthy(q)
 		}
