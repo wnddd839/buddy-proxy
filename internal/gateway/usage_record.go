@@ -271,7 +271,16 @@ func modelMismatch(requested, routed, upstream string) bool {
 	if isAutoFamily(sent) {
 		return false
 	}
-	return normalizeModelName(sent) != normalizeModelName(upstream)
+	up := normalizeModelName(upstream)
+	if normalizeModelName(sent) == up {
+		return false
+	}
+	// 公开模型名可能经目录别名翻译后才发给上游（如 hy4.1-flash-free →
+	// hy4.1-flash）；上游可能回显真实 ID，也可能回显用户请求的规范名。
+	if req := strings.TrimSpace(requested); req != "" && !isAutoFamily(req) && normalizeModelName(req) == up {
+		return false
+	}
+	return true
 }
 
 // isAutoFamily：auto / auto-* / 空（先剥站点前缀，cn:auto 也是 auto）。

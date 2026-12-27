@@ -95,7 +95,14 @@ Query：
 - `credit_multiplier`：严格解析 `credits` 得到的数值倍率；接受 `x0.00 credits`、`x0.00`、`x0`、`0`、`0.00` 等写法（忽略大小写与空白），空串、`<nil>`、`NaN`、`Inf`、负数及尾部多余 token 均视为无法解析。
 - `free` 为三态：`true` = `credits` 解析成功且倍率为 `0`；`false` = `credits` 解析成功且倍率大于 `0`；**省略** = 没有 `credits` 或无法解析（定价未知）。客户端不得把省略当作 `false`。
 
-**零倍率是免费的权威口径**：`free` 只由 `credits` 解析结果决定，模型 ID 的 `-free` / `-paid` 等后缀以及 `tags` 都不是定价依据（例如 `*-free` 但 `credits` 为正倍率时 `free` 仍为 `false`；无后缀且 `credits` 为 `0` 时为 `true`）。同一模型 ID 在不同站点可以有不同倍率与 `free` 值。
+**零倍率是免费的权威口径**：`free` 只由 `credits` 解析结果决定，上游原始 ID 的 `-free` / `-paid` / `-sg` 等后缀以及 `tags` 都不是定价依据（例如 `*-free` 但 `credits` 为正倍率时 `free` 仍为 `false`；无后缀且 `credits` 为 `0` 时为 `true`）。同一模型 ID 在不同站点可以有不同倍率与 `free` 值。
+
+**公开模型 ID 规范**：上游目录里的定价/区域副本后缀（`-paid`、`-sg`、`-free`）会被归并为模型族，公开列表不再暴露这些原始副本名：
+
+- 零消耗（`free=true`）的副本统一命名为 `<base>-free`（例如上游 `hy4.1-flash` 的 0 倍率行对外是 `hy4.1-flash-free`，`quick-answer` 对外是 `quick-answer-free`）。
+- 非零消耗或定价未知的副本对外使用正常基础名 `<base>`，优先保留无后缀行，其次 `-paid`、`-sg`；同族同价的付费副本只保留一个（例如 `hy4.1-flash-paid` 对外为 `hy4.1-flash`，`deepseek-v4.1-flash-sg` 对外为 `deepseek-v4.1-flash`，重复的 `kimi-k3.2-flash-paid` 被合并掉）。
+- `/v1/models` 的 `id` 与管理台模型目录的 `id`/`modelId` 都是上述规范公开名；管理台 JSON 的 `upstreamId` 保留真实上游 ID。客户端用公开 ID 请求对话/出图等接口时，代理按站点自动映射回真实上游 ID，用量记录里的 `routedModel` 体现实际发送名（例如请求 `hy4.1-flash-free` 时 `routedModel` 为 `hy4.1-flash`）。
+- 免费判定仍完全来自 `credits`（见上），规范的 `-free` 后缀只是对外展示标记，不会反过来影响定价。
 
 `context_length` / `max_input_tokens` / `max_output_tokens` / `limit` 透传上游 `/v3/config` 的 `maxInputTokens`（缺省回落 `maxAllowedSize`）与 `maxOutputTokens`。客户端应使用这些值作为上下文窗与输出预算，而不是把 1M 窗口再按比例预留一大块输出（例如 DeepSeek V4 Flash 上游输出上限是 5 万）。
 

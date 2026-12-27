@@ -2,6 +2,7 @@ package invariant
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/decision"
 )
@@ -84,7 +85,13 @@ func checkModelSubstitution(rec decision.Record, _ *State) []decision.Finding {
 	if sent == "" || isAutoModel(sent) {
 		return nil
 	}
-	if modelNameNormalized(sent) == modelNameNormalized(upstream) {
+	upNorm := modelNameNormalized(upstream)
+	if modelNameNormalized(sent) == upNorm {
+		return nil
+	}
+	// 目录别名翻译（公开名 <-> 真实上游名）不是模型替换：上游可能回显
+	// 用户请求的规范公开名，也可能回显实际发送的真实上游名。
+	if req := strings.TrimSpace(rec.Model); req != "" && !isAutoModel(req) && modelNameNormalized(req) == upNorm {
 		return nil
 	}
 	return []decision.Finding{{

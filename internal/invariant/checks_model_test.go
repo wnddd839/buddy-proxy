@@ -31,6 +31,8 @@ func TestI8ModelSubstitution(t *testing.T) {
 		{"真被换成别的模型", "deepseek-v4.1-flash", "", "glm-5.3-flash", true},
 		{"路由改写后与回显一致", "alias", "deepseek-v4.1-flash", "deepseek-v4.1-flash", false},
 		{"路由改写后上游又换了", "alias", "deepseek-v4.1-flash", "glm-5.3-flash", true},
+		{"目录别名翻译后上游回显规范名", "hy4.1-flash-free", "hy4.1-flash", "hy4.1-flash-free", false},
+		{"目录别名翻译后上游回显真实名", "hy4.1-flash-free", "hy4.1-flash", "hy4.1-flash", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

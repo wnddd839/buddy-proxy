@@ -137,7 +137,11 @@ type Service struct {
 	// 请求路径只读它，绝不在请求上触发编目拉取（那会把上游调用塞进热路径）。
 	effortsMu sync.RWMutex
 	efforts   map[string]provider.EffortProfile
-	Pins      *sessionpin.Table
+	// modelAliases 是「站点 → 公开模型 ID → 上游真实模型 ID」映射，
+	// 由编目刷新时写入；请求路径只读它，不在热路径触发编目拉取。
+	modelAliasesMu sync.RWMutex
+	modelAliases   map[string]map[string]string
+	Pins           *sessionpin.Table
 	// Conversations 让钉住的会话在账号不变时复用上游 X-Conversation-ID。
 	Conversations *sessionpin.ConversationTable
 	Journal       *usagejournal.Journal
@@ -481,6 +485,9 @@ type CompleteOptions struct {
 	// EmptyTurnReplays 空 completed 回合已重放次数（独立于 RetryDepth，
 	// 避免 429/流重置/OAuth 刷新等无关失败提前耗尽）。
 	EmptyTurnReplays int
+	// UpstreamModel 是公开模型 ID 经目录别名映射后的真实上游 ID。
+	// 由 CompleteFromPool 在路由/标题改写后填充；为空表示与 Model 相同。
+	UpstreamModel string
 	// RoutedFrom 记录路由改写前的原始模型名（未命中路由时为空）。
 	RoutedFrom string
 	// TitleRewrite 标记本次是「会话标题生成」被改写到轻量模型。
@@ -548,8 +555,13 @@ func (s *Service) chatOptionsFromAccount(account accounts.Account, opts Complete
 	if product == "workbuddy" || baseURL == "" {
 		baseURL = config.ProductPortalBaseURL(site, product)
 	}
+	model := strutil.First(opts.UpstreamModel, opts.Model)
+	profile := s.effortProfileFor(site, model)
+	if !profile.Known {
+		profile = s.effortProfileFor(site, opts.Model)
+	}
 	return provider.ChatOptions{
-		Model:               opts.Model,
+		Model:               model,
 		Messages:            opts.Messages,
 		Stream:              opts.Stream,
 		Tools:               opts.Tools,
@@ -589,7 +601,7 @@ func (s *Service) chatOptionsFromAccount(account accounts.Account, opts Complete
 		// 历史 thinking 回传：默认开（DeepSeek 规范要求带 tools 时回传）。
 		ReasoningReplay: !s.Config().ReasoningReplayDisabled,
 		// 该模型的档位画像（快照里没有时 Known=false，退回全局三档）。
-		EffortProfile: s.effortProfileFor(site, opts.Model),
+		EffortProfile: profile,
 	}
 }
 
@@ -832,6 +844,7 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 		opts.SessionKey, opts.SessionKeySource = sessionpin.Key(nil, "", opts.Messages)
 	}
 	site := s.requestSite(opts)
+	opts.UpstreamModel = s.resolveUpstreamModel(site, opts.Model)
 	pinKey := SessionPinKey(opts.SessionKey, site)
 	if opts.AccountID == "" && pinKey != "" {
 		if id, ok := s.Pins.Lookup(pinKey); ok && !slices.Contains(opts.ExcludeIDs, id) {
@@ -954,13 +967,9 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 		if result.Turn.Delivered {
 			_ = s.Pool.MarkResult(selection, false, err.Error(), 0, 0)
 			s.recordSystemPromptAttempt(opts, account, site, att, err, false)
-			routed := ""
-			if opts.RoutedFrom != "" {
-				routed = opts.Model
-			}
 			return CompleteResult{
 				Result: result, Account: accounts.SummarizeAccount(account),
-				AccountID: account.ID, RoutedModel: routed,
+				AccountID: account.ID, RoutedModel: routedModelFor(opts),
 			}, err
 		}
 		// system 原样优先（auto / strip 模式）：上游以 11128 拒收时，把 system
@@ -1075,17 +1084,13 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 		s.Pins.Remember(pinKey, account.ID)
 	}
 	s.recordSystemPromptAttempt(opts, account, site, att, nil, false)
-	// 实际发给上游的模型：opts.Model 此时已是改写后的值（模型路由 / 标题改写）。
-	// 与客户端请求的模型不同时才有意义，Server 层据此记 routedModel。
-	routed := ""
-	if opts.RoutedFrom != "" {
-		routed = opts.Model
-	}
+	// 实际发给上游的模型：可能是路由/标题改写后的公开模型，也可能是同一模型的
+	// 上游别名（如 <base>-free → 上游 base）。与客户端请求不同时记 routedModel。
 	return CompleteResult{
 		Result:      result,
 		Account:     accounts.SummarizeAccount(account),
 		AccountID:   account.ID,
-		RoutedModel: routed,
+		RoutedModel: routedModelFor(opts),
 	}, nil
 }
 
@@ -1712,6 +1717,7 @@ func (s *Service) listModelsForSite(ctx context.Context, activeSite string, fres
 	cacheKey := strings.Join([]string{activeSite, product, account.ID, site, baseURL, internet, account.Proxy}, "|")
 	if !fresh {
 		if cached, ok := s.cachedModels(cacheKey); ok {
+			s.noteModelCatalog(site, cached)
 			return cached, nil
 		}
 	}
@@ -1744,9 +1750,7 @@ func (s *Service) listModelsForSite(ctx context.Context, activeSite string, fres
 		return out, nil
 	})
 	// 缓存命中路径也要写一次：进程刚启动时快照为空，而缓存可能已在。
-	if listed.OK && len(listed.Models) > 0 {
-		s.noteModelEfforts(site, listed)
-	}
+	s.noteModelCatalog(site, listed)
 	return listed, err
 }
 

@@ -21,6 +21,7 @@ func (s *Service) ImageFromPool(ctx context.Context, opts ImageOptions) (ImageRe
 		return ImageResult{}, fmt.Errorf("%w（max=%d）", errRetryDepthExceeded, defaultMaxAccountRetries)
 	}
 	site := s.requestSite(CompleteOptions{Site: opts.Site})
+	upstreamModel := s.resolveUpstreamModel(site, opts.Model)
 	if opts.AccountID == "" && opts.RetryDepth == 0 && s.needsQuotaRefresh(opts.ExcludeIDs, site) {
 		s.refreshCandidateQuotas(ctx, opts.ExcludeIDs, true, site)
 	}
@@ -40,10 +41,10 @@ func (s *Service) ImageFromPool(ctx context.Context, opts ImageOptions) (ImageRe
 		return ImageResult{}, err
 	}
 	account := selection.Account
-	chatOpts := s.chatOptionsFromAccount(account, CompleteOptions{Model: opts.Model, Site: site})
+	chatOpts := s.chatOptionsFromAccount(account, CompleteOptions{Model: opts.Model, UpstreamModel: upstreamModel, Site: site})
 	endFlight := s.Concurrency.Begin(account.ID, account.Label)
 	result, err := s.Provider.Image(ctx, chatOpts, provider.ImageRequest{
-		Model:     opts.Model,
+		Model:     upstreamModel,
 		Prompt:    opts.Prompt,
 		ImageURLs: opts.ImageURLs,
 		ImageData: opts.ImageData,

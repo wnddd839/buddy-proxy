@@ -163,6 +163,15 @@ func ToAdminModels(rows []map[string]any, source string) []Model {
 	return out
 }
 
+// canonicalListResult 把上游目录收敛成公开模型命名（零消耗 <base>-free，
+// 其他正常 <base>，隐藏 -paid/-sg 等副本后缀），并保留真实 UpstreamID。
+func canonicalListResult(res ListResult) ListResult {
+	if len(res.Models) > 0 {
+		res.Models = CanonicalizeModels(res.Models)
+	}
+	return res
+}
+
 func (c *Lister) List(ctx context.Context, client *provider.Client, opts ListOptions) ListResult {
 	site := config.NormalizeSite(opts.Site)
 	if strings.TrimSpace(opts.BearerToken) == "" {
@@ -198,14 +207,14 @@ func (c *Lister) List(ctx context.Context, client *provider.Client, opts ListOpt
 		if note := strings.TrimSpace(consoleResult.Note); note != "" {
 			msg += " " + note
 		}
-		return ListResult{
+		return canonicalListResult(ListResult{
 			OK:               true,
 			Site:             site,
 			Models:           ToAdminModels(consoleResult.Models, "console"),
 			ModelsSource:     "console",
 			UpstreamEndpoint: consoleModelsPath,
 			Message:          msg,
-		}
+		})
 	}
 
 	if result, err := c.fetchV3(ctx, client, chatOpts); err == nil && len(result.Models) > 0 {
@@ -213,14 +222,14 @@ func (c *Lister) List(ctx context.Context, client *provider.Client, opts ListOpt
 		if consoleErr != nil {
 			msg += " Console catalog unavailable: " + consoleErr.Error()
 		}
-		return ListResult{
+		return canonicalListResult(ListResult{
 			OK:               true,
 			Site:             site,
 			Models:           ToAdminModels(result.Models, "v3_config"),
 			ModelsSource:     "v3_config",
 			UpstreamEndpoint: upstreamConfigPath,
 			Message:          msg,
-		}
+		})
 	}
 
 	base := provider.ResolveProtocolDirectBaseURL(chatOpts)
@@ -231,22 +240,22 @@ func (c *Lister) List(ctx context.Context, client *provider.Client, opts ListOpt
 		if err != nil || len(rows) == 0 {
 			continue
 		}
-		return ListResult{
+		return canonicalListResult(ListResult{
 			OK:               true,
 			Site:             site,
 			Models:           ToAdminModels(rows, "upstream"),
 			ModelsSource:     "upstream",
 			UpstreamEndpoint: path,
-		}
+		})
 	}
 
-	return ListResult{
+	return canonicalListResult(ListResult{
 		OK:           true,
 		Site:         site,
 		Models:       ToAdminModels([]map[string]any{{"id": "auto", "name": "Auto"}}, "site_catalog"),
 		ModelsSource: "site_catalog",
 		Message:      "CodeBuddy model config unavailable; showing auto only.",
-	}
+	})
 }
 
 const consoleFailTTL = 10 * time.Minute

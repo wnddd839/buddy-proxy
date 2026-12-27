@@ -481,27 +481,33 @@ func TestGlobalCatalogDesktopIdentityOverridesConsoleCredits(t *testing.T) {
 	if desktopCalls.Load() == 0 {
 		t.Fatal("global catalog never requested /v3/config with WorkBuddy desktop identity")
 	}
-	var kimi *Model
+	var kimiFree, kimiPaid *Model
 	ids := map[string]bool{}
 	for i := range got.Models {
 		ids[got.Models[i].ID] = true
-		if got.Models[i].ID == "kimi-k3.2-flash" {
-			kimi = &got.Models[i]
+		switch got.Models[i].ID {
+		case "kimi-k3.2-flash-free":
+			kimiFree = &got.Models[i]
+		case "kimi-k3.2-flash":
+			kimiPaid = &got.Models[i]
 		}
 	}
-	if kimi == nil {
-		t.Fatalf("missing kimi-k3.2-flash in catalog: %v", ids)
+	if kimiFree == nil || kimiPaid == nil {
+		t.Fatalf("missing canonical kimi pair in catalog: %v", ids)
 	}
-	if kimi.Credits != "x0.00" {
-		t.Fatalf("desktop credits must override console: got %q", kimi.Credits)
+	if kimiFree.Credits != "x0.00" || kimiFree.UpstreamID != "kimi-k3.2-flash" || kimiFree.CreditMultiplier == nil || *kimiFree.CreditMultiplier != 0 || kimiFree.Free == nil || !*kimiFree.Free {
+		t.Fatalf("kimi free variant should come from desktop x0.00 row: %+v", *kimiFree)
 	}
-	if kimi.CreditMultiplier == nil || *kimi.CreditMultiplier != 0 || kimi.Free == nil || !*kimi.Free {
-		t.Fatalf("kimi should be free from desktop row: mult=%v free=%v", kimi.CreditMultiplier, kimi.Free)
+	if kimiPaid.Credits != "x0.10" || kimiPaid.UpstreamID != "kimi-k3.2-flash-paid" || kimiPaid.Free == nil || *kimiPaid.Free {
+		t.Fatalf("normal kimi variant should map to raw -paid paid row: %+v", *kimiPaid)
 	}
-	for _, id := range []string{"console-only", "cli-only", "desktop-only", "kimi-k3.2-flash-paid"} {
+	for _, id := range []string{"console-only", "cli-only", "desktop-only"} {
 		if !ids[id] {
 			t.Fatalf("missing %s in merged catalog: %v", id, ids)
 		}
+	}
+	if ids["kimi-k3.2-flash-paid"] {
+		t.Fatalf("raw -paid variant must not be exposed: %v", ids)
 	}
 }
 

@@ -1,0 +1,191 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/wnddd839/codebuddy-proxy/internal/accounts"
+	"github.com/wnddd839/codebuddy-proxy/internal/config"
+	"github.com/wnddd839/codebuddy-proxy/internal/models"
+)
+
+func TestModelMismatchAcceptsCatalogAliasEcho(t *testing.T) {
+	cases := []struct {
+		name              string
+		requested, routed string
+		upstream          string
+		want              bool
+	}{
+		{"public echo after alias", "hy4.1-flash-free", "hy4.1-flash", "hy4.1-flash-free", false},
+		{"raw echo after alias", "hy4.1-flash-free", "hy4.1-flash", "hy4.1-flash", false},
+		{"real replacement", "hy4.1-flash-free", "hy4.1-flash", "glm-5.3-flash", true},
+		{"no route plain", "deepseek-v4.1-flash", "", "deepseek-v4.1-flash", false},
+		{"no route changed", "deepseek-v4.1-flash", "", "glm-5.3-flash", true},
+		{"auto exempt", "auto", "", "glm-5.3-flash", false},
+	}
+	for _, c := range cases {
+		if got := modelMismatch(c.requested, c.routed, c.upstream); got != c.want {
+			t.Fatalf("%s: modelMismatch(%q,%q,%q)=%v want %v", c.name, c.requested, c.routed, c.upstream, got, c.want)
+		}
+	}
+}
+
+func TestModelAliasStoreAndResolvePerSite(t *testing.T) {
+	svc := &Service{}
+	svc.storeModelAliases("domestic", []models.Model{
+		{ID: "hy4.1-flash-free", ModelID: "hy4.1-flash-free", UpstreamID: "hy4.1-flash"},
+		{ID: "hy4.1-flash", ModelID: "hy4.1-flash", UpstreamID: "hy4.1-flash-paid"},
+	})
+	svc.storeModelAliases("global", []models.Model{
+		{ID: "deepseek-v4.1-flash", ModelID: "deepseek-v4.1-flash", UpstreamID: "deepseek-v4.1-flash-sg"},
+	})
+	cases := []struct{ site, in, want string }{
+		{"domestic", "hy4.1-flash-free", "hy4.1-flash"},
+		{"domestic", "hy4.1-flash", "hy4.1-flash-paid"},
+		{"global", "deepseek-v4.1-flash", "deepseek-v4.1-flash-sg"},
+		{"global", "hy4.1-flash", "hy4.1-flash"}, // 站点隔离：未命中原样透传
+		{"domestic", "raw-variant-paid", "raw-variant-paid"},
+		{"", "hy4.1-flash-free", "hy4.1-flash-free"},
+	}
+	for _, tc := range cases {
+		if got := svc.resolveUpstreamModel(tc.site, tc.in); got != tc.want {
+			t.Fatalf("resolveUpstreamModel(%q,%q)=%q want %q", tc.site, tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestRoutedModelForAliasTranslation(t *testing.T) {
+	if got := routedModelFor(CompleteOptions{Model: "hy4.1-flash-free", UpstreamModel: "hy4.1-flash"}); got != "hy4.1-flash" {
+		t.Fatalf("alias translation must be recorded as routed model, got %q", got)
+	}
+	if got := routedModelFor(CompleteOptions{Model: "hy4.1-flash-free", UpstreamModel: "hy4.1-flash-free"}); got != "" {
+		t.Fatalf("identity must keep routed empty, got %q", got)
+	}
+	if got := routedModelFor(CompleteOptions{Model: "target", UpstreamModel: "target-raw", RoutedFrom: "orig"}); got != "target-raw" {
+		t.Fatalf("route + alias must record actual sent upstream model, got %q", got)
+	}
+}
+
+type aliasCatalogTransport struct {
+	mu         sync.Mutex
+	chatBodies []string
+}
+
+func (t *aliasCatalogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.Contains(req.URL.Path, "chat/completions") {
+		if req.Body != nil {
+			raw, _ := io.ReadAll(req.Body)
+			t.mu.Lock()
+			t.chatBodies = append(t.chatBodies, string(raw))
+			t.mu.Unlock()
+		}
+		head := http.Header{"Content-Type": []string{"text/event-stream"}}
+		return &http.Response{StatusCode: http.StatusOK, Header: head, Body: io.NopCloser(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")), Request: req}, nil
+	}
+	body := `{"models":[
+		{"id":"hy4.1-flash","name":"Hy4.1","credits":"x0.00"},
+		{"id":"hy4.1-flash-paid","name":"Hy4.1","credits":"x0.03"},
+		{"id":"hy4flash","name":"Hy4","credits":"x0.03"},
+		{"id":"hy4flash-free","name":"Hy4","credits":"x0.00"}
+	]}`
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+}
+
+func TestListModelsPopulatesAliasesFromCanonicalCatalog(t *testing.T) {
+	dir := t.TempDir()
+	svc := New(config.Config{Site: "domestic", AccountsPath: dir + "/accounts.json"}, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { _ = svc.Close() })
+	if _, _, err := svc.Pool.Upsert(accounts.CreateAccount(accounts.Account{Label: "a", Site: "domestic", BearerToken: "tok", Enabled: true})); err != nil {
+		t.Fatal(err)
+	}
+	transport := &aliasCatalogTransport{}
+	svc.Provider.HTTP = &http.Client{Transport: transport}
+	listed, err := svc.ListModelsForSite(context.Background(), "domestic", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]string{}
+	for _, m := range listed.Models {
+		ids[m.ID] = m.UpstreamID
+	}
+	if len(ids) != 4 || ids["hy4.1-flash-free"] != "hy4.1-flash" || ids["hy4.1-flash"] != "hy4.1-flash-paid" || ids["hy4flash"] != "hy4flash" || ids["hy4flash-free"] != "hy4flash-free" {
+		t.Fatalf("canonical catalog mapping wrong: %+v all=%+v", ids, listed.Models)
+	}
+	if got := svc.resolveUpstreamModel("domestic", "hy4.1-flash-free"); got != "hy4.1-flash" {
+		t.Fatalf("alias not populated from catalog: %q", got)
+	}
+	if got := svc.resolveUpstreamModel("domestic", "hy4.1-flash"); got != "hy4.1-flash-paid" {
+		t.Fatalf("normal alias not populated from catalog: %q", got)
+	}
+	if _, err := svc.CompleteFromPool(context.Background(), CompleteOptions{Model: "hy4.1-flash-free", Messages: []map[string]any{{"role": "user", "content": "hi"}}}); err != nil {
+		t.Fatal(err)
+	}
+	transport.mu.Lock()
+	bodies := append([]string(nil), transport.chatBodies...)
+	transport.mu.Unlock()
+	if len(bodies) != 1 {
+		t.Fatalf("want 1 chat request, got %d", len(bodies))
+	}
+	var body map[string]any
+	if err := json.Unmarshal([]byte(bodies[0]), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["model"] != "hy4.1-flash" {
+		t.Fatalf("request after list must translate alias, sent model=%v", body["model"])
+	}
+}
+
+func TestCompleteFromPoolSendsResolvedUpstreamModel(t *testing.T) {
+	dir := t.TempDir()
+	svc := New(config.Config{Site: "domestic", AccountsPath: dir + "/accounts.json"}, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { _ = svc.Close() })
+	if _, _, err := svc.Pool.Upsert(accounts.CreateAccount(accounts.Account{Label: "a", Site: "domestic", BearerToken: "token-a", Enabled: true})); err != nil {
+		t.Fatal(err)
+	}
+	transport := &scriptedChatTransport{byAuth: map[string]int{"token-a": http.StatusOK}}
+	svc.Provider.HTTP = &http.Client{Transport: transport}
+	svc.storeModelAliases("domestic", []models.Model{
+		{ID: "hy4.1-flash-free", ModelID: "hy4.1-flash-free", UpstreamID: "hy4.1-flash"},
+		{ID: "hy4.1-flash", ModelID: "hy4.1-flash", UpstreamID: "hy4.1-flash-paid"},
+	})
+	for _, tc := range []struct{ requested, upstream string }{
+		{"hy4.1-flash-free", "hy4.1-flash"},
+		{"hy4.1-flash", "hy4.1-flash-paid"},
+		{"hy4.1-flash-paid", "hy4.1-flash-paid"},
+	} {
+		transport.mu.Lock()
+		transport.chatBodies = nil
+		transport.mu.Unlock()
+		res, err := svc.CompleteFromPool(context.Background(), CompleteOptions{
+			Model: tc.requested, Messages: []map[string]any{{"role": "user", "content": "hi"}},
+		})
+		if err != nil {
+			t.Fatalf("CompleteFromPool(%q): %v", tc.requested, err)
+		}
+		bodies := transport.snapshotBodies()
+		if len(bodies) != 1 {
+			t.Fatalf("request %q: chat bodies=%d", tc.requested, len(bodies))
+		}
+		var body map[string]any
+		if err := json.Unmarshal([]byte(bodies[0]), &body); err != nil {
+			t.Fatal(err)
+		}
+		if got := body["model"]; got != tc.upstream {
+			t.Fatalf("requested %q sent upstream model=%v want %q", tc.requested, got, tc.upstream)
+		}
+		wantRouted := ""
+		if tc.requested != tc.upstream {
+			wantRouted = tc.upstream
+		}
+		if res.RoutedModel != wantRouted {
+			t.Fatalf("requested %q RoutedModel=%q want %q", tc.requested, res.RoutedModel, wantRouted)
+		}
+	}
+}

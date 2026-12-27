@@ -139,20 +139,69 @@ func TestModelsEndpointFreeClassificationAndUnknownCredits(t *testing.T) {
 		}
 	}
 
-	// 两站同 ID 不同倍率：零倍率权威判定 free，与模型 ID 后缀无关。
-	assertModelPricing(t, "domestic", "shared-model", "0", true, float64(0), true, true, true)
+	// 两站同 ID 不同倍率：零倍率权威判定 free；零消耗公开名带 -free 后缀，
+	// 正常公开名映射到付费副本的真实上游 ID（以 /v1/models 字段反查不到 UpstreamID，
+	// 但 credits/free 必须来自各自选中的原始行）。
+	assertModelPricing(t, "domestic", "shared-model-free", "0", true, float64(0), true, true, true)
 	assertModelPricing(t, "global", "shared-model", "x0.29 credits", true, 0.29, true, false, true)
 	// 无后缀零倍率免费。
-	assertModelPricing(t, "domestic", "plain-zero", "x0.00", true, float64(0), true, true, true)
-	assertModelPricing(t, "global", "kimi-k3.2-flash", "x0.00 credits", true, float64(0), true, true, true)
-	// -free 后缀 + 正倍率 / tags free 都不是定价依据。
-	assertModelPricing(t, "domestic", "hy4-flash-free", "x0.29 credits", true, 0.29, true, false, true)
+	assertModelPricing(t, "domestic", "plain-zero-free", "x0.00", true, float64(0), true, true, true)
+	assertModelPricing(t, "global", "kimi-k3.2-flash-free", "x0.00 credits", true, float64(0), true, true, true)
+	// -free 后缀 + 正倍率 / tags free 都不是定价依据；付费行公开为正常基础名。
+	assertModelPricing(t, "domestic", "hy4-flash", "x0.29 credits", true, 0.29, true, false, true)
 	assertModelPricing(t, "global", "global-free-suffix", "0.5", true, 0.5, true, false, true)
+	// 隐藏的原始变体名不再出现在公开目录。
+	if _, ok := domestic["hy4-flash-free"]; ok {
+		t.Fatalf("raw -free variant should be hidden: %+v", domestic)
+	}
+	if _, ok := global["kimi-k3.2-flash"]; ok {
+		t.Fatalf("free-only family must not expose normal ID: %+v", global)
+	}
 	// 未知 credits：free 省略（三态中的 unknown），credits 原串保留。
 	assertModelPricing(t, "domestic", "mystery", nil, false, nil, false, nil, false)
 	assertModelPricing(t, "global", "mystery", nil, false, nil, false, nil, false)
 	assertModelPricing(t, "domestic", "nan-credits", "NaN", true, nil, false, nil, false)
 	assertModelPricing(t, "global", "nan-credits", "NaN", true, nil, false, nil, false)
+}
+
+func TestAdminModelsEndpointExposesCanonicalIDsAndUpstreamMapping(t *testing.T) {
+	srv := newModelPricingTestServer(t)
+	rec := doAdminGet(t, srv, "/direct-admin/api/codebuddy/models?site=domestic&fresh=1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin models status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Models []struct {
+			ID         string `json:"id"`
+			ModelID    string `json:"modelId"`
+			UpstreamID string `json:"upstreamId"`
+			Free       *bool  `json:"free"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]struct {
+		ID, ModelID, UpstreamID string
+		Free                    *bool
+	}{}
+	for _, m := range payload.Models {
+		if m.ID == "hy4-flash-free" || strings.HasSuffix(m.ID, "-paid") || strings.HasSuffix(m.ID, "-sg") {
+			t.Fatalf("admin models leaked raw variant ID: %+v", m)
+		}
+		byID[m.ID] = struct {
+			ID, ModelID, UpstreamID string
+			Free                    *bool
+		}{m.ID, m.ModelID, m.UpstreamID, m.Free}
+	}
+	freeOnly, ok := byID["plain-zero-free"]
+	if !ok || freeOnly.UpstreamID != "plain-zero" || freeOnly.ModelID != "plain-zero-free" || freeOnly.Free == nil || !*freeOnly.Free {
+		t.Fatalf("plain-zero-free mapping wrong: %+v (all keys=%v)", freeOnly, byID)
+	}
+	normal, ok := byID["hy4-flash"]
+	if !ok || normal.UpstreamID != "hy4-flash-free" || normal.Free == nil || *normal.Free {
+		t.Fatalf("hy4-flash normal mapping wrong: %+v", normal)
+	}
 }
 
 func TestModelRoutesFreeModelsComputedPerSite(t *testing.T) {
@@ -177,10 +226,10 @@ func TestModelRoutesFreeModelsComputedPerSite(t *testing.T) {
 	}
 	domestic := sortedStrings(payload.FreeModels["domestic"])
 	global := sortedStrings(payload.FreeModels["global"])
-	if want := []string{"plain-zero", "shared-model"}; strings.Join(domestic, ",") != strings.Join(want, ",") {
+	if want := []string{"plain-zero-free", "shared-model-free"}; strings.Join(domestic, ",") != strings.Join(want, ",") {
 		t.Fatalf("domestic freeModels=%v want %v", payload.FreeModels["domestic"], want)
 	}
-	if want := []string{"kimi-k3.2-flash"}; strings.Join(global, ",") != strings.Join(want, ",") {
+	if want := []string{"kimi-k3.2-flash-free"}; strings.Join(global, ",") != strings.Join(want, ",") {
 		t.Fatalf("global freeModels=%v want %v", payload.FreeModels["global"], want)
 	}
 }
