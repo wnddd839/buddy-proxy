@@ -431,6 +431,8 @@ usage chunk 形如：
 - **Basic Auth**：用户名 `admin` 或留空，密码为 admin 密码
 - **Bearer**：`Authorization: Bearer <admin 密码>`。网关 API Key 只用于 `/v1`，不再授予管理台权限：管理台会返回所有 Key 的明文，API Key 是分发给每个客户端的凭据，不能凭它读取或改动账号池
 
+> 认证失败按来源 IP 限速（连续失败 5 次后指数退避 2s→5min，返回 `429` + `Retry-After`；成功重置，不信任 `X-Forwarded-For`）。设置新管理密码要求至少 8 字符且拒绝常见弱口令/重复字符（空字符串仍表示关闭密码）；旧短密码仍可登录，仅新设置校验。OAuth start/poll/callback/launch 已在服务端串行化，旧在途轮询/回调不能覆盖新会话。
+
 > 已移除 `?password=` query 认证——密钥会泄进代理日志、浏览器历史与 Referer。
 
 ---
