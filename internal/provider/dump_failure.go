@@ -13,6 +13,12 @@ import (
 
 var failureDumpMu sync.Mutex
 
+// failureDumpSem 限制并发的失败转储写盘数量（大 body 转储不会同时打爆磁盘/内存）。
+var failureDumpSem = make(chan struct{}, 2)
+
+// failurePruneMu 串行化转储文件清理，避免并发 prune 互相踩踏。
+var failurePruneMu sync.Mutex
+
 const (
 	// 只留最近若干份，避免长期开启把磁盘写满。
 	maxFailureDumps = 6
@@ -74,19 +80,15 @@ func dumpUpstreamFailure(dir string, status int, body map[string]any, upstreamMs
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
+	// 全局锁内只做轻量快照（浅拷贝+截断超长字符串），序列化与磁盘 I/O 全部放锁外。
 	failureDumpMu.Lock()
-	defer failureDumpMu.Unlock()
 	now := time.Now()
-	file, err := os.CreateTemp(dir, fmt.Sprintf("buddy-failure-%s-%d-*.request.json", now.Format("20060102T150405.000000000"), status))
-	if err != nil {
-		return "", err
-	}
-	base := strings.TrimSuffix(file.Name(), ".request.json")
-
 	// 先截断超长字符串再序列化：否则一份 20MB 正文会在这里产生
 	// 两份等大缓冲（MarshalIndent 的序列化 + 缩进），把失败路径的
 	// 内存峰值按 body 大小放大。
 	shrunk := (&dumpShrinker{budget: maxDumpStringBudget}).shrink(body)
+	failureDumpMu.Unlock()
+
 	payload, err := json.MarshalIndent(shrunk, "", " ")
 	if err != nil {
 		// 出现不可序列化的值时不放弃：用 %v 兜底，至少留下证据。
@@ -95,6 +97,21 @@ func dumpUpstreamFailure(dir string, status int, body map[string]any, upstreamMs
 	if len(payload) > maxFailureDumpBytes {
 		payload = append(payload[:maxFailureDumpBytes], []byte("\n\n/* TRUNCATED: exceeded dump size limit */\n")...)
 	}
+	diag := buildToolCallDiagnostics(body)
+	diag["status"] = status
+	diag["upstreamMessage"] = upstreamMsg
+	diag["dumpedAt"] = now.Format(time.RFC3339Nano)
+	diagRaw, _ := json.MarshalIndent(diag, "", " ")
+
+	// 有限并发写盘：序列化已完成，只有实际文件 I/O 进入信号量。
+	failureDumpSem <- struct{}{}
+	defer func() { <-failureDumpSem }()
+
+	file, err := os.CreateTemp(dir, fmt.Sprintf("buddy-failure-%s-%d-*.request.json", now.Format("20060102T150405.000000000"), status))
+	if err != nil {
+		return "", err
+	}
+	base := strings.TrimSuffix(file.Name(), ".request.json")
 	if _, err := file.Write(payload); err != nil {
 		file.Close()
 		os.Remove(file.Name())
@@ -104,12 +121,8 @@ func dumpUpstreamFailure(dir string, status int, body map[string]any, upstreamMs
 		return "", err
 	}
 
-	diag := buildToolCallDiagnostics(body)
-	diag["status"] = status
-	diag["upstreamMessage"] = upstreamMsg
-	diag["dumpedAt"] = now.Format(time.RFC3339Nano)
-	if raw, err := json.MarshalIndent(diag, "", " "); err == nil {
-		_ = os.WriteFile(base+".diagnostics.json", raw, 0o600)
+	if diagRaw != nil {
+		_ = os.WriteFile(base+".diagnostics.json", diagRaw, 0o600)
 	}
 
 	pruneFailureDumps(dir)
@@ -259,6 +272,8 @@ func charsOf(value any) int {
 
 // pruneFailureDumps 只保留最近 maxFailureDumps 组（按 .request.json 计）。
 func pruneFailureDumps(dir string) {
+	failurePruneMu.Lock()
+	defer failurePruneMu.Unlock()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return

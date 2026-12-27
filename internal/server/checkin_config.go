@@ -3,7 +3,6 @@ package server
 import (
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/checkin"
@@ -42,9 +41,12 @@ func (s *Server) handleCheckinConfigUpdate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Serialize with server-triggered SyncDomesticRules calls.
+	// Serialize with server-triggered SyncDomesticRules calls and with the
+	// background Runner sync (both take the shared checkin rules lock).
 	s.checkinMu.Lock()
 	defer s.checkinMu.Unlock()
+	unlockRules := b.LockRules()
+	defer unlockRules()
 	// Hold the .env lock across all env writes + rollback so other admin
 	// endpoints cannot observe or interleave with a partially applied save.
 	s.envMu.Lock()
@@ -115,16 +117,8 @@ func (s *Server) handleCheckinConfigUpdate(w http.ResponseWriter, r *http.Reques
 			}
 		}
 		// Restore the exact previous .env bytes after best-effort in-memory rollback.
-		if envExisted {
-			if err := os.MkdirAll(filepath.Dir(envPath), 0o755); err == nil {
-				if err := os.WriteFile(envPath, priorEnv, 0o600); err != nil {
-					s.Svc.Log.Warn("checkin: 回滚 .env 失败", "error", err)
-				}
-			} else {
-				s.Svc.Log.Warn("checkin: 回滚 .env 目录失败", "error", err)
-			}
-		} else if err := os.Remove(envPath); err != nil && !os.IsNotExist(err) {
-			s.Svc.Log.Warn("checkin: 回滚 .env 删除失败", "error", err)
+		if err := config.RestoreEnvFile(envPath, priorEnv, envExisted); err != nil {
+			s.Svc.Log.Warn("checkin: 回滚 .env 失败", "error", err)
 		}
 	}
 

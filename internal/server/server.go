@@ -63,6 +63,10 @@ type Server struct {
 	checkinMu        sync.Mutex
 	maxJSONBodyBytes int64
 	envMu            sync.Mutex
+	adminAuth        adminAuthLimiter
+	// oauthMu 串行化管理台 OAuth 的 start/poll/launch/callback，避免旧会话的
+	// 在途轮询或旧回调覆盖/污染新会话。
+	oauthMu sync.Mutex
 }
 
 func New(cfg config.Config, svc *gateway.Service) *Server {
@@ -290,8 +294,18 @@ func (s *Server) authorizeAdmin(w http.ResponseWriter, r *http.Request) bool {
 	if cfg.AdminPassword == "" {
 		return true
 	}
+	ip := adminClientIP(r)
+	if wait, blocked := s.adminAuth.blocked(ip); blocked {
+		w.Header().Set("Retry-After", retryAfterSeconds(wait))
+		httputil.WriteJSON(w, http.StatusTooManyRequests, map[string]any{
+			"ok":    false,
+			"error": "too many failed admin authentication attempts; retry later",
+		})
+		return false
+	}
 	user, pass, ok := r.BasicAuth()
 	if ok && secretEqual(pass, cfg.AdminPassword) && (user == "" || user == "admin") {
+		s.adminAuth.succeed(ip)
 		return true
 	}
 	token := httputil.BearerToken(r)
@@ -300,8 +314,10 @@ func (s *Server) authorizeAdmin(w http.ResponseWriter, r *http.Request) bool {
 	// read /direct-admin/api/client-config (which returns every key in
 	// plaintext) and mutate the account pool.
 	if token != "" && secretEqual(token, cfg.AdminPassword) {
+		s.adminAuth.succeed(ip)
 		return true
 	}
+	s.adminAuth.fail(ip)
 	// 故意不支持 ?password= 查询参数鉴权：URL 中的密钥会进入代理日志、
 	// 浏览器历史与 Referer。请用 Basic Auth 或 Bearer。
 	w.Header().Set("WWW-Authenticate", `Basic realm="CodeBuddy Admin"`)
@@ -859,7 +875,9 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			"CODEBUDDY_PROXY_API_KEY":         key,
 			"CODEBUDDY_PROXY_REQUIRE_API_KEY": "true",
 		}
+		s.envMu.Lock()
 		if err := config.UpsertEnvFile(envPath, values); err != nil {
+			s.envMu.Unlock()
 			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{
 				"ok":    false,
 				"error": "API Key 已生成但写入 .env 失败: " + err.Error(),
@@ -867,6 +885,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			return
 		}
 		s.Svc.SetAPIKey(key)
+		s.envMu.Unlock()
 		payload := s.clientConfigPayload(publicOrigin)
 		payload["generated"] = true
 		payload["envFile"] = envPath
@@ -999,7 +1018,9 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "site 必须是 domestic 或 global"})
 			return
 		}
+		s.oauthMu.Lock()
 		payload, err := s.Svc.StartOAuth(r.Context(), body.Site, body.Label, publicOrigin, body.ReuseExisting)
+		s.oauthMu.Unlock()
 		if err != nil {
 			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -1007,7 +1028,9 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		httputil.WriteJSON(w, http.StatusOK, payload)
 		return
 	case path == "/direct-admin/api/codebuddy/oauth/poll" && r.Method == http.MethodPost:
+		s.oauthMu.Lock()
 		payload, err := s.Svc.PollOAuth(r.Context(), publicOrigin)
+		s.oauthMu.Unlock()
 		if err != nil {
 			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -1015,7 +1038,9 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		httputil.WriteJSON(w, http.StatusOK, payload)
 		return
 	case path == "/direct-admin/api/codebuddy/oauth/callback" && r.Method == http.MethodPost:
+		s.oauthMu.Lock()
 		payload, err := s.Svc.PollOAuth(r.Context(), publicOrigin)
+		s.oauthMu.Unlock()
 		if err != nil {
 			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -1674,6 +1699,8 @@ func (s *Server) handleOAuthLaunch(w http.ResponseWriter, r *http.Request) {
 	token := strings.TrimSpace(r.URL.Query().Get("token"))
 	setCookie := fmt.Sprintf("cursor_codebuddy_oauth=%s; Path=/; Max-Age=900; HttpOnly; SameSite=Lax", token)
 	// 在 service 锁内鉴权；禁止对共享 *OAuthSession 产生竞态。
+	s.oauthMu.Lock()
+	defer s.oauthMu.Unlock()
 	if !s.Svc.OAuthLaunchAuthorized(id, token) {
 		w.Header().Set("Set-Cookie", setCookie)
 		httputil.WriteHTML(w, http.StatusForbidden, admin.LaunchPage("登录入口已失效或参数不正确，请回到管理台重新生成 CodeBuddy 登录入口。", false))
@@ -1696,6 +1723,10 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	publicOrigin := httputil.PublicOrigin(r, s.Svc.Config().PublicBaseURL)
 	setCookie := fmt.Sprintf("cursor_codebuddy_oauth=%s; Path=/; Max-Age=900; HttpOnly; SameSite=Lax", token)
 	w.Header().Set("Set-Cookie", setCookie)
+	// 鉴权 + 轮询必须是同一临界区：否则旧回调可能通过鉴权后，新 start
+	// 重置会话，随后 PollOAuth 把新会话误标为 success/failed。
+	s.oauthMu.Lock()
+	defer s.oauthMu.Unlock()
 	if !s.Svc.OAuthLaunchAuthorized(id, token) {
 		httputil.WriteHTML(w, http.StatusForbidden, admin.LaunchPage("登录回调无效，请回到管理台重试。", false))
 		return
@@ -2320,6 +2351,10 @@ func (s *Server) handleAdminPasswordUpdate(w http.ResponseWriter, r *http.Reques
 	pw := *body.Password
 	if len(pw) > 1024 || strings.TrimSpace(pw) != pw || strings.ContainsFunc(pw, unicode.IsControl) {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "密码最多 1024 字节，不能包含首尾空白或控制字符"})
+		return
+	}
+	if err := config.ValidateAdminPassword(pw); err != nil {
+		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 

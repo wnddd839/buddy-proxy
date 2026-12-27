@@ -11,6 +11,7 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/atomicwrite"
 )
 
+// envFileMu 串行化本进程内所有 .env 写入事务（含读-改-写与回滚）。
 var envFileMu sync.Mutex
 
 // LoadDotEnv 从就近 env 文件加载 KEY=VALUE 到进程环境。
@@ -180,6 +181,11 @@ func UpsertEnvFile(path string, values map[string]string) error {
 	}
 	envFileMu.Lock()
 	defer envFileMu.Unlock()
+	return upsertEnvFileLocked(path, values)
+}
+
+// upsertEnvFileLocked 要求调用方已持有 envFileMu。
+func upsertEnvFileLocked(path string, values map[string]string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil && !os.IsExist(err) {
 		// 目录可能是 "."，忽略即可。
 		if filepath.Dir(path) != "." {
@@ -269,6 +275,28 @@ func UpsertEnvFile(path string, values map[string]string) error {
 
 	content := strings.Join(out, "\n") + "\n"
 	return atomicwrite.Write(path, []byte(content), 0o600)
+}
+
+// RestoreEnvFile 原子恢复 .env 快照（existed=false 表示回滚时应删除文件），
+// 与 UpsertEnvFile 共用同一把进程内写锁。
+func RestoreEnvFile(path string, data []byte, existed bool) error {
+	if path == "" {
+		return fmt.Errorf("empty env file path")
+	}
+	envFileMu.Lock()
+	defer envFileMu.Unlock()
+	if !existed {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if dir := filepath.Dir(path); dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	return atomicwrite.Write(path, data, 0o600)
 }
 
 func escapeEnvValue(value string) string {

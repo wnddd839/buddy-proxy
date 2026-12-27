@@ -254,6 +254,13 @@ func (s *Service) Close() error {
 	if s.Journal != nil {
 		err = s.Journal.Close()
 	}
+	// system prompt 事件持久化使用有界异步写队列：优雅退出时必须 flush，
+	// 否则已接受但尚未落盘的最后几条事件会在进程退出时丢失。
+	if s.SystemPromptStore != nil {
+		if storeErr := s.SystemPromptStore.Close(); storeErr != nil && err == nil {
+			err = storeErr
+		}
+	}
 	if s.Pool != nil {
 		if poolErr := s.Pool.Close(); poolErr != nil && err == nil {
 			err = poolErr

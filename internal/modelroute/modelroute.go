@@ -76,8 +76,21 @@ type Store struct {
 
 // File 是带锁的路由表文件。文件不存在视为空表。
 type File struct {
-	path string
-	mu   sync.Mutex
+	path  string
+	mu    sync.Mutex
+	cache *fileCache
+}
+
+// fileCache 按 (size, mtime) 缓存已解析配置：请求路径每次都会读路由表与标题路由，
+// 配置未变化时避免重复读盘与 JSON 反序列化；Write 成功后主动失效。
+type fileCache struct {
+	key   fileStatKey
+	store Store
+}
+
+type fileStatKey struct {
+	size    int64
+	modNano int64
 }
 
 func Open(path string) *File { return &File{path: path} }
@@ -95,9 +108,22 @@ func (f *File) Read() (Store, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	info, err := os.Stat(f.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			f.cache = nil
+			return Store{Version: 1, Rules: []Rule{}}, nil
+		}
+		return Store{}, err
+	}
+	key := fileStatKey{size: info.Size(), modNano: info.ModTime().UnixNano()}
+	if f.cache != nil && f.cache.key == key {
+		return cloneStore(f.cache.store), nil
+	}
 	raw, err := os.ReadFile(f.path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			f.cache = nil
 			return Store{Version: 1, Rules: []Rule{}}, nil
 		}
 		return Store{}, err
@@ -112,7 +138,22 @@ func (f *File) Read() (Store, error) {
 	if store.Rules == nil {
 		store.Rules = []Rule{}
 	}
-	return store, nil
+	f.cache = &fileCache{key: key, store: store}
+	return cloneStore(store), nil
+}
+
+func cloneStore(store Store) Store {
+	out := store
+	if store.Rules != nil {
+		out.Rules = append([]Rule(nil), store.Rules...)
+	} else {
+		out.Rules = []Rule{}
+	}
+	if store.TitleRoute != nil {
+		title := *store.TitleRoute
+		out.TitleRoute = &title
+	}
+	return out
 }
 
 func (f *File) Write(store Store) error {
@@ -135,7 +176,11 @@ func (f *File) Write(store Store) error {
 	if err != nil {
 		return err
 	}
-	return atomicwrite.Write(f.path, append(raw, '\n'), 0o600)
+	if err := atomicwrite.Write(f.path, append(raw, '\n'), 0o600); err != nil {
+		return err
+	}
+	f.cache = nil
+	return nil
 }
 
 // ValidateTitleRoute 校验标题改写配置。

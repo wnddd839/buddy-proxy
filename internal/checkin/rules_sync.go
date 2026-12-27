@@ -5,6 +5,17 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/strutil"
 )
 
+// LockRules 获取规则读改写事务锁，返回解锁函数。
+// server 保存规则时需与后台账号自动同步（SyncDomesticRules）共用这把锁，
+// 避免管理员保存与自动同步互相覆盖；锁顺序固定为：调用方业务锁 -> Rules 锁 -> File.mu。
+func (r *Runner) LockRules() func() {
+	if r == nil {
+		return func() {}
+	}
+	r.rulesSyncMu.Lock()
+	return r.rulesSyncMu.Unlock
+}
+
 // SyncDomesticRules 给尚未配置规则的国内站账号补一条默认启用规则（仿人随机，mode=human），
 // 并立即写回 proxy-checkin.json —— 新账号加入后无需用户再手动勾选/保存。
 //

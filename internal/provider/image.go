@@ -82,7 +82,20 @@ func (c *Client) Image(ctx context.Context, opts ChatOptions, req ImageRequest) 
 		return ImageResult{}, fmt.Errorf("CodeBuddy image request transport error: %w [region=%s site=%s endpoint=%s domain=%s model=%s]", err, region, config.NormalizeSite(opts.Site), endpoint, domain, model)
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	var guard *stallGuard
+	var respBody io.Reader = resp.Body
+	if g := newStallGuard(resp.Body, c.StallTimeout, c.StallTimeoutAfterFirstByte); g != nil {
+		guard = g
+		defer g.timer.Stop()
+		respBody = g
+	}
+	raw, err := io.ReadAll(io.LimitReader(respBody, 8<<20))
+	if guard != nil && guard.fired.Load() {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		return ImageResult{}, fmt.Errorf("CodeBuddy image request read stalled: %w [region=%s site=%s endpoint=%s model=%s]", err, region, config.NormalizeSite(opts.Site), endpoint, model)
+	}
 	if err != nil {
 		return ImageResult{}, fmt.Errorf("CodeBuddy image request read error: %w [region=%s site=%s endpoint=%s model=%s]", err, region, config.NormalizeSite(opts.Site), endpoint, model)
 	}

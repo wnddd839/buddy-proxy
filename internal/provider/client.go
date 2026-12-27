@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -1564,17 +1565,31 @@ func (c *Client) readSSE(body io.Reader, opts ChatOptions) (Result, error) {
 		}
 	}
 	for {
-		line, err := reader.ReadString('\n')
+		line, err := readSSELine(reader, maxSSELineBytes)
 		bytesRead += int64(len(line))
+		if errors.Is(err, errSSELineTooLong) {
+			if !delivered {
+				return Result{}, fmt.Errorf("CodeBuddy chat completion stream: %w", err)
+			}
+			return Result{Turn: Turn{Delivered: delivered}}, fmt.Errorf("CodeBuddy chat completion stream after delivering content: %w", err)
+		}
 		if len(line) > 0 {
 			trimmed := strings.TrimRight(line, "\r\n")
 			if trimmed == "" {
 				flush()
 			} else if payload, ok := strings.CutPrefix(trimmed, "data:"); ok {
+				payload = strings.TrimSpace(payload)
+				if dataBuf.Len()+len(payload)+1 > maxSSEEventBytes {
+					err := fmt.Errorf("SSE event data exceeds %d bytes: %w", maxSSEEventBytes, errSSELineTooLong)
+					if !delivered {
+						return Result{}, fmt.Errorf("CodeBuddy chat completion stream: %w", err)
+					}
+					return Result{Turn: Turn{Delivered: delivered}}, fmt.Errorf("CodeBuddy chat completion stream after delivering content: %w", err)
+				}
 				if dataBuf.Len() > 0 {
 					dataBuf.WriteByte('\n')
 				}
-				dataBuf.WriteString(strings.TrimSpace(payload))
+				dataBuf.WriteString(payload)
 			}
 		}
 		if err == io.EOF {
@@ -1620,6 +1635,37 @@ func (c *Client) readSSE(body io.Reader, opts ChatOptions) (Result, error) {
 		DeltaCount:    deltaCount,
 		UpstreamModel: acc.upstreamModel,
 	}, nil
+}
+
+// SSE 单行/单事件上限。单行允许整段大工具参数随一个 chunk 到达，但拒绝病态无换行流。
+const (
+	maxSSELineBytes  = 16 << 20
+	maxSSEEventBytes = 64 << 20
+)
+
+var errSSELineTooLong = errors.New("SSE line exceeds limit")
+
+// readSSELine 读取一行，但累计长度不超过 limit 就立即报错，避免 ReadString
+// 把一条无换行的超大行完整读进内存。返回值与 bufio.Reader.ReadString 语义一致。
+func readSSELine(r *bufio.Reader, limit int) (string, error) {
+	frag, err := r.ReadSlice('\n')
+	if err == nil || err != bufio.ErrBufferFull {
+		if len(frag) > limit {
+			return "", fmt.Errorf("%w: exceeds %d bytes", errSSELineTooLong, limit)
+		}
+		return string(frag), err
+	}
+	var b strings.Builder
+	for {
+		if b.Len()+len(frag) > limit {
+			return "", fmt.Errorf("%w: exceeds %d bytes", errSSELineTooLong, limit)
+		}
+		b.Write(frag)
+		if err != bufio.ErrBufferFull {
+			return b.String(), err
+		}
+		frag, err = r.ReadSlice('\n')
+	}
 }
 
 // openAISSEChunk 覆盖 protocol_direct 主流式帧，避免每事件 Unmarshal(map)。
@@ -1811,10 +1857,10 @@ func mapOpenAIDelta(payload map[string]any) []Event {
 }
 
 type accumulator struct {
-	text       string
-	thinking   string
+	text       strings.Builder
+	thinking   strings.Builder
 	toolUses   []ToolUse
-	fragments  map[int]*ToolUse
+	fragments  map[int]*toolFragment
 	errors     []string
 	stopReason string
 	usage      Usage
@@ -1824,16 +1870,23 @@ type accumulator struct {
 	upstreamModel string
 }
 
+type toolFragment struct {
+	ID    string
+	Name  string
+	Input map[string]any
+	args  strings.Builder
+}
+
 func newAccumulator() *accumulator {
-	return &accumulator{fragments: map[int]*ToolUse{}}
+	return &accumulator{fragments: map[int]*toolFragment{}}
 }
 
 func (a *accumulator) push(event Event) {
 	switch event.Type {
 	case "text_delta":
-		a.text += event.Text
+		a.text.WriteString(event.Text)
 	case "thinking_delta":
-		a.thinking += event.Text
+		a.thinking.WriteString(event.Text)
 	case "tool_use":
 		a.toolUses = append(a.toolUses, ToolUse{
 			ID:     strutil.First(event.ID, "toolu_"+strutil.RandomHex(8)),
@@ -1844,7 +1897,7 @@ func (a *accumulator) push(event Event) {
 	case "tool_call_delta":
 		frag := a.fragments[event.Index]
 		if frag == nil {
-			frag = &ToolUse{Input: map[string]any{}}
+			frag = &toolFragment{Input: map[string]any{}}
 			a.fragments[event.Index] = frag
 		}
 		if event.ID != "" {
@@ -1854,11 +1907,7 @@ func (a *accumulator) push(event Event) {
 			frag.Name = event.Name
 		}
 		if event.ArgumentsDelta != "" {
-			if existing, ok := frag.Input["__args"].(string); ok {
-				frag.Input["__args"] = existing + event.ArgumentsDelta
-			} else {
-				frag.Input["__args"] = event.ArgumentsDelta
-			}
+			frag.args.WriteString(event.ArgumentsDelta)
 		}
 		for k, v := range event.Input {
 			frag.Input[k] = v
@@ -1882,6 +1931,8 @@ func (a *accumulator) push(event Event) {
 }
 
 func (a *accumulator) snapshot(promptFn func() string) Turn {
+	text := a.text.String()
+	thinking := a.thinking.String()
 	tools := append([]ToolUse{}, a.toolUses...)
 	truncatedTools := false
 	indexes := make([]int, 0, len(a.fragments))
@@ -1892,7 +1943,7 @@ func (a *accumulator) snapshot(promptFn func() string) Turn {
 	for _, index := range indexes {
 		frag := a.fragments[index]
 		input := map[string]any{}
-		if args, ok := frag.Input["__args"].(string); ok && args != "" {
+		if args := frag.args.String(); args != "" {
 			// 上游流断在工具参数中途：把半截 JSON 包成 {"input":原文} 外发，
 			// 等于伪造一个参数残缺的"合法"工具调用，agent 会拿它去执行。
 			// 丢弃并记 WARN；若因此整轮变空，由空回合守卫接管。
@@ -1905,9 +1956,6 @@ func (a *accumulator) snapshot(promptFn func() string) Turn {
 			input = normalizeToolInput(args)
 		} else {
 			for k, v := range frag.Input {
-				if k == "__args" {
-					continue
-				}
 				input[k] = v
 			}
 		}
@@ -1942,11 +1990,11 @@ func (a *accumulator) snapshot(promptFn func() string) Turn {
 		if promptFn != nil {
 			prompt = promptFn()
 		}
-		usage = estimateUsage(prompt, a.text)
+		usage = estimateUsage(prompt, text)
 	}
 	return Turn{
-		Text:           a.text,
-		Thinking:       a.thinking,
+		Text:           text,
+		Thinking:       thinking,
 		ToolUses:       tools,
 		Errors:         append([]string{}, a.errors...),
 		StopReason:     stop,

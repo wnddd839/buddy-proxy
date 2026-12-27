@@ -2,6 +2,7 @@ package provider
 
 import (
 	"maps"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -286,30 +287,85 @@ func stripBlockedContains(s string, rules []string) (string, int, bool) {
 	for pass := 0; pass < maxContainsStripPasses; pass++ {
 		// 只产出归一化串（1 字节/字符），不再同时建 []int 偏移表（8 字节/字符）。
 		// 偏移只在命中后才用 mapNormIndex 现算 —— 未命中时完全不产生映射开销。
-		norm := normalizeOnly(s, len(s))
+		//
+		// 归一化上限不能按 len(s)：U+023A/U+023E 等码位小写后 UTF-8 变长，
+		// 按原串字节数截断会漏掉尾部命中。按 2x+8 留足余量。
+		maxNorm := len(s)*2 + 8
+		norm := normalizeOnly(s, maxNorm)
 		if norm == "" {
 			break
 		}
-		cut := false
+		// 一轮找出所有规则的全部命中，按起点排序后合并为互不重叠区间，
+		// 一次删完（旧实现每轮只删一处，超过 256 处就会残留指纹）。
+		type normMatch struct {
+			start int
+			end   int
+		}
+		var matches []normMatch
 		for _, rule := range rules {
 			if rule == "" {
 				continue
 			}
-			idx := strings.Index(norm, rule)
-			if idx < 0 {
+			for from := 0; from < len(norm); {
+				idx := strings.Index(norm[from:], rule)
+				if idx < 0 {
+					break
+				}
+				start := from + idx
+				matches = append(matches, normMatch{start: start, end: start + len(rule)})
+				from = start + len(rule)
+			}
+		}
+		if len(matches) == 0 {
+			break
+		}
+		sort.Slice(matches, func(i, j int) bool {
+			if matches[i].start != matches[j].start {
+				return matches[i].start < matches[j].start
+			}
+			return matches[i].end > matches[j].end
+		})
+		selected := matches[:0]
+		prevEnd := 0
+		for _, m := range matches {
+			if m.start < prevEnd {
 				continue
 			}
-			start, end, ok := mapNormIndex(s, len(s), idx, idx+len(rule))
+			selected = append(selected, m)
+			prevEnd = m.end
+		}
+		var b strings.Builder
+		b.Grow(len(s))
+		// 命中后只重建一次偏移表，把所有选中区间一次性映射回原串；
+		// 避免每命中一处都 mapNormIndex 全串重扫（O(命中数 × 正文长度)）。
+		_, offsets := scanNormalizeBounded(s, maxNorm)
+		last := 0
+		removed := 0
+		for _, m := range selected {
+			start, end, ok := m.start, m.end, false
+			if m.end-1 < len(offsets) && m.start >= 0 && m.start < m.end {
+				origStart := offsets[m.start]
+				lastPos := offsets[m.end-1]
+				_, runeSize := decodeRune(s[lastPos:])
+				if runeSize > 0 {
+					start, end, ok = origStart, lastPos+runeSize, true
+				}
+			}
 			if !ok {
+				start, end, ok = mapNormIndex(s, maxNorm, m.start, m.end)
+			}
+			if !ok || start < last || end <= start {
 				continue
 			}
-			s = s[:start] + s[end:]
-			cut = true
+			b.WriteString(s[last:start])
+			last = end
+			removed += end - start
+		}
+		if removed == 0 {
 			break
 		}
-		if !cut {
-			break
-		}
+		b.WriteString(s[last:])
+		s = b.String()
 	}
 	if s == original {
 		return original, 0, false

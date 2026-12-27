@@ -6,14 +6,21 @@
 // write-back cache, so a power loss in that window leaves a file whose length
 // is correct but whose contents are zeroes.
 //
-// The temp file is named "<base>.tmp" (a fixed, sibling name) so that an
-// interrupted write leaves at most one stale temp per target, which the next
-// successful write replaces; the file is synced before the rename, so a crash
-// or power loss leaves either the old file or the complete new one.
+// The temp file is created in the same directory with a random, unique name
+// using O_CREATE|O_EXCL (and O_NOFOLLOW on Unix), so concurrent writers never
+// share a temp file and a pre-planted symlink cannot redirect the write. The
+// file is synced before the rename, so a crash or power loss leaves either the
+// old file or the complete new one.
 package atomicwrite
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 )
 
 // syncFile is indirected so tests can assert the sync happens before rename.
@@ -26,10 +33,27 @@ func Write(path string, data []byte, perm os.FileMode) error {
 	if path == "" {
 		return os.ErrInvalid
 	}
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
-	if err != nil {
+	dir, base := filepath.Dir(path), filepath.Base(path)
+	var f *os.File
+	var tmp string
+	for attempt := 0; attempt < 32; attempt++ {
+		var suffix [12]byte
+		if _, err := rand.Read(suffix[:]); err != nil {
+			return err
+		}
+		tmp = filepath.Join(dir, "."+base+".tmp-"+hex.EncodeToString(suffix[:]))
+		var err error
+		f, err = openExclusiveNoFollow(tmp, perm)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, fs.ErrExist) {
+			continue
+		}
 		return err
+	}
+	if f == nil {
+		return fmt.Errorf("atomicwrite: cannot allocate unique temp file for %s", path)
 	}
 	cleanup := func() { _ = os.Remove(tmp) }
 

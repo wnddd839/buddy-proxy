@@ -12,11 +12,13 @@ import (
 )
 
 type testUpdateHandoff struct {
-	committed  bool
-	restarted  bool
-	message    string
-	commitErr  error
-	restartErr error
+	committed    bool
+	restarted    bool
+	message      string
+	commitErr    error
+	restartErr   error
+	fallbackErr  error
+	fallbackUsed bool
 }
 
 func (h *testUpdateHandoff) Commit() error {
@@ -27,6 +29,14 @@ func (h *testUpdateHandoff) Commit() error {
 func (h *testUpdateHandoff) RestartOriginal(message string) error {
 	h.restarted, h.message = true, message
 	return h.restartErr
+}
+
+func (h *testUpdateHandoff) Recover(message string) error {
+	if err := h.RestartOriginal(message); err == nil {
+		return nil
+	}
+	h.fallbackUsed = true
+	return h.fallbackErr
 }
 
 func TestFinishUpdateRestartsOriginalAfterDrainTimeout(t *testing.T) {
@@ -106,9 +116,50 @@ func TestFinishUpdateCommitsOnlyAfterSuccessfulDrain(t *testing.T) {
 
 func TestFinishUpdateReportsRecoveryHandoffFailure(t *testing.T) {
 	drainErr, restartErr := errors.New("drain failed"), errors.New("helper unavailable")
-	handoff := &testUpdateHandoff{restartErr: restartErr}
+	handoff := &testUpdateHandoff{restartErr: restartErr, fallbackErr: restartErr}
 	err := finishUpdate(t.Context(), func(context.Context) error { return drainErr }, handoff)
 	if !errors.Is(err, drainErr) || !strings.Contains(err.Error(), restartErr.Error()) || handoff.committed {
 		t.Fatalf("unexpected failure: %v handoff=%+v", err, handoff)
+	}
+}
+
+func TestFinishUpdateCommitFailureRestartsOriginal(t *testing.T) {
+	commitErr := errors.New("broken helper pipe")
+	handoff := &testUpdateHandoff{commitErr: commitErr}
+	err := finishUpdate(t.Context(), func(context.Context) error { return nil }, handoff)
+	if err != nil {
+		t.Fatalf("commit failure must recover instead of exiting: %v", err)
+	}
+	if !handoff.committed || !handoff.restarted || !handoff.fallbackUsed && handoff.restartErr != nil {
+		t.Fatalf("unexpected handoff state: %+v", handoff)
+	}
+	if !strings.Contains(handoff.message, "更新交接失败") || !strings.Contains(handoff.message, commitErr.Error()) {
+		t.Fatalf("missing commit failure reason: %q", handoff.message)
+	}
+}
+
+func TestFinishUpdateCommitFailureFallsBackWhenHelperDead(t *testing.T) {
+	commitErr := errors.New("pipe closed")
+	handoff := &testUpdateHandoff{commitErr: commitErr, restartErr: errors.New("helper gone")}
+	err := finishUpdate(t.Context(), func(context.Context) error { return nil }, handoff)
+	if err != nil {
+		t.Fatalf("fallback restart should recover: %v", err)
+	}
+	if !handoff.fallbackUsed || !handoff.restarted {
+		t.Fatalf("fallback restart not attempted: %+v", handoff)
+	}
+	if !strings.Contains(handoff.message, commitErr.Error()) {
+		t.Fatalf("missing failure reason: %q", handoff.message)
+	}
+}
+
+func TestFinishUpdateCommitFailureReportsWhenFallbackFails(t *testing.T) {
+	commitErr := errors.New("pipe closed")
+	restartErr := errors.New("helper gone")
+	fallbackErr := errors.New("spawn failed")
+	handoff := &testUpdateHandoff{commitErr: commitErr, restartErr: restartErr, fallbackErr: fallbackErr}
+	err := finishUpdate(t.Context(), func(context.Context) error { return nil }, handoff)
+	if err == nil || !strings.Contains(err.Error(), commitErr.Error()) || !strings.Contains(err.Error(), fallbackErr.Error()) {
+		t.Fatalf("unexpected failure: %v", err)
 	}
 }

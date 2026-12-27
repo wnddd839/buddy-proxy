@@ -43,6 +43,19 @@ func TestMain(m *testing.M) {
 		for {
 			time.Sleep(time.Hour)
 		}
+	case "fallback":
+		cwd, err := os.Getwd()
+		if err != nil {
+			os.Exit(3)
+		}
+		out, err := json.Marshal(childResult{Args: os.Args[1:], Cwd: cwd, Message: os.Getenv(resultEnv)})
+		if err != nil {
+			os.Exit(4)
+		}
+		if err := os.WriteFile(os.Getenv(testResultEnv), out, 0600); err != nil {
+			os.Exit(5)
+		}
+		os.Exit(0)
 	}
 	os.Exit(m.Run())
 }
@@ -102,6 +115,61 @@ func TestProcessUpdateRollsBackOnFailedStart(t *testing.T) {
 }
 func TestProcessUpdateDrainFailureRestartsOriginal(t *testing.T) {
 	runProcessScenario(t, false, true)
+}
+
+// Commit 失败（helper 管道已断）时，Handoff.Recover 必须直接拉起原程序，
+// 而不是让服务因 Shutdown 已关闭监听而永久退出。
+func TestHandoffRecoverFallsBackToDirectSpawn(t *testing.T) {
+	d := t.TempDir()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(d, "exe"+exeSuffix())
+	if err := os.WriteFile(exe, bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	result := filepath.Join(d, "fallback-result.json")
+	t.Setenv(testModeEnv, "fallback")
+	t.Setenv(testResultEnv, result)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close() // 读端关闭后写端返回 EPIPE，模拟 helper 已死
+	h := &Handoff{input: w, exe: exe, args: []string{"--resume", "from-fallback"}, dir: d}
+	msg := "更新交接失败，已重新启动原程序：broken pipe"
+	if err := h.Recover(msg); err != nil {
+		t.Fatalf("recover failed: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	var raw []byte
+	for time.Now().Before(deadline) {
+		if raw, err = os.ReadFile(result); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("fallback child did not run: %v", err)
+	}
+	var got childResult
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Args, []string{"--resume", "from-fallback"}) {
+		t.Fatalf("fallback args=%v", got.Args)
+	}
+	if !sameDir(got.Cwd, d) {
+		t.Fatalf("fallback cwd=%q want %q", got.Cwd, d)
+	}
+	if got.Message != msg {
+		t.Fatalf("fallback message=%q want %q", got.Message, msg)
+	}
 }
 
 // runProcessScenario 真实走一遍 helper → replace → 启动新进程 → 就绪/回滚。

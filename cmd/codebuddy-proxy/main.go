@@ -128,6 +128,7 @@ func main() {
 type updateHandoff interface {
 	Commit() error
 	RestartOriginal(string) error
+	Recover(string) error
 }
 
 // finishUpdate 在排空失败时保留助手，让它等本进程退出后重启原版本。
@@ -135,12 +136,21 @@ type updateHandoff interface {
 func finishUpdate(ctx context.Context, shutdown func(context.Context) error, handoff updateHandoff) error {
 	if err := shutdown(ctx); err != nil {
 		message := fmt.Sprintf("更新排空失败，已取消更新并重新启动原程序：%v", err)
-		if restartErr := handoff.RestartOriginal(message); restartErr != nil {
+		if restartErr := handoff.Recover(message); restartErr != nil {
 			return fmt.Errorf("更新排空失败：%w；重启原程序交接失败：%v", err, restartErr)
 		}
 		return nil
 	}
-	return handoff.Commit()
+	if err := handoff.Commit(); err != nil {
+		// 监听已关闭且 Commit 未送达：不能直接 exit 让服务永久消失。
+		// 先尝试经助手重启原程序；助手已死时 Recover 会直接拉起原二进制。
+		message := fmt.Sprintf("更新交接失败，已取消更新并重新启动原程序：%v", err)
+		if restartErr := handoff.Recover(message); restartErr != nil {
+			return fmt.Errorf("更新交接失败：%w；重启原程序交接失败：%v", err, restartErr)
+		}
+		return nil
+	}
+	return nil
 }
 
 func logLevel() slog.Level {

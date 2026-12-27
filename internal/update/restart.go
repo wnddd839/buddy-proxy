@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/version"
@@ -24,9 +25,10 @@ type handoff struct {
 }
 
 type Handoff struct {
-	cmd    *exec.Cmd
-	input  io.WriteCloser
-	helper string
+	cmd              *exec.Cmd
+	input            io.WriteCloser
+	helper, exe, dir string
+	args             []string
 }
 
 // Prepare 只复制当前程序作为短命助手；它收到排空许可并等旧进程退出后才替换。
@@ -79,7 +81,7 @@ func (m *Manager) Prepare(stage string) (*Handoff, error) {
 		os.Remove(helper)
 		return nil, err
 	}
-	return &Handoff{cmd: cmd, input: input, helper: helper}, nil
+	return &Handoff{cmd: cmd, input: input, helper: helper, exe: job.Exe, dir: job.Dir, args: append([]string(nil), job.Args...)}, nil
 }
 
 // Commit 必须在现有 Shutdown 成功后调用。管道仍保持打开，随旧进程退出关闭。
@@ -94,10 +96,66 @@ func (h *Handoff) RestartOriginal(message string) error {
 }
 
 func (h *Handoff) Abort() {
-	h.input.Close()
-	h.cmd.Process.Kill()
-	h.cmd.Wait()
-	os.Remove(h.helper)
+	if h == nil {
+		return
+	}
+	if h.input != nil {
+		_ = h.input.Close()
+	}
+	if h.cmd != nil && h.cmd.Process != nil {
+		_ = h.cmd.Process.Kill()
+		_ = h.cmd.Wait()
+	}
+	if h.helper != "" {
+		_ = os.Remove(h.helper)
+	}
+}
+
+// Recover 在交接受阻后尽最大努力恢复服务：先让仍存活的助手按原路径重启
+// 原程序；若助手也已失效（Commit/RestartOriginal 写管道失败），则直接以
+// 分离进程方式拉起原二进制。原二进制在 Commit 失败路径上尚未被替换。
+func (h *Handoff) Recover(message string) error {
+	restartErr := h.RestartOriginal(message)
+	if restartErr == nil {
+		return nil
+	}
+	h.Abort()
+	if strings.TrimSpace(h.exe) == "" {
+		return fmt.Errorf("重启原程序交接失败：%w；缺少原程序路径", restartErr)
+	}
+	if err := launchDetached(h.exe, h.args, h.dir, message); err != nil {
+		return fmt.Errorf("重启原程序交接失败：%w；直接启动原程序失败：%v", restartErr, err)
+	}
+	return nil
+}
+
+// launchDetached 直接启动原程序；不等待其退出，父进程随后正常结束。
+func launchDetached(exe string, args []string, dir, message string) error {
+	st, err := os.Stat(exe)
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("原程序不是普通文件：%s", exe)
+	}
+	cmd := exec.Command(exe, args...)
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, readyEnv+"=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env, resultEnv+"="+message)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	detach(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
 }
 
 func reserve(dir, kind string) (string, error) {
