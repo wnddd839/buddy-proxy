@@ -133,7 +133,8 @@ type Config struct {
 	// 零值 = 回传。DeepSeek 规范要求带 tools 时回传 reasoning_content，
 	// LiteLLM / OpenRouter / vLLM 也都回传；置 true 才退回旧的「一律删除」。
 	ReasoningReplayDisabled bool
-	// QuotaFloorCredits 是账号积分低于该值时不再参与选号（0 = 不启用）。
+	// QuotaFloorCredits 是账号积分低于该值时不再参与付费模型选号（0 = 不启用；
+	// 0 credit 免费模型豁免该保护）。
 	// 数据源是缓存的 billing credits（QuotaRemaining），与配额耗尽同一口径。
 	QuotaFloorCredits float64
 	// SystemEchoUser 为 true 时，在透传 system 的同时把同一份内容复制一份

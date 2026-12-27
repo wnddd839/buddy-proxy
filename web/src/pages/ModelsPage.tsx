@@ -380,7 +380,8 @@ export function ModelsPage({
           : [];
       const free = isModelFree(m, fallbackSite);
       const priceBadges = modelPriceBadges(m, fallbackSite);
-      const avail = computeModelAvailability(id, sites, accounts, quotaFloorSaved);
+      // 免费模型（0 credit）不受积分下限保护影响；仅付费模型按 quotaFloor 计不可用。
+      const avail = computeModelAvailability(id, sites, accounts, free ? 0 : quotaFloorSaved);
       return { id, displayName, free, priceBadges, sites, description: m.description || '', avail };
     });
   }, [models, accounts, quotaFloorSaved, modelsScope]);

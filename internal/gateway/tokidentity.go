@@ -70,7 +70,7 @@ func (s *Service) TokIdentityCheck(ctx context.Context, site, model string) (Tok
 	}
 
 	sel, err := s.Pool.Select(accounts.SelectOptions{
-		Site: site, Model: model, PreferQuota: true,
+		Site: site, Model: model, PreferQuota: true, FreeModel: s.isFreeModel(site, model),
 	})
 	if err != nil {
 		return out, err

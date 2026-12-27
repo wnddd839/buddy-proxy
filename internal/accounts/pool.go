@@ -814,8 +814,18 @@ func quotaBlockedFloor(account Account, nowMillis int64, floor float64) bool {
 }
 
 func unavailableUntil(account Account, nowMillis int64, model string) int64 {
-	until := max(account.CooldownUntil, account.ModelCooldowns[model])
-	if QuotaBlocked(account, nowMillis) {
+	return unavailableUntilForModel(account, nowMillis, model, false)
+}
+
+// unavailableUntilForModel 与 unavailableUntil 相同，但免费模型忽略 quota 来源
+// 冷却与额度耗尽阻塞（上游/模型级冷却仍然生效）。
+func unavailableUntilForModel(account Account, nowMillis int64, model string, freeModel bool) int64 {
+	cooldown := account.CooldownUntil
+	if freeModel && account.CooldownSource == CooldownSourceQuota {
+		cooldown = 0
+	}
+	until := max(cooldown, account.ModelCooldowns[model])
+	if !freeModel && QuotaBlocked(account, nowMillis) {
 		until = max(until, account.QuotaResetAt)
 	}
 	return until
@@ -832,13 +842,19 @@ func unavailableUntil(account Account, nowMillis int64, model string) int64 {
 // 注意：这里不包含 Select 的「全冷却兜底」——那个兜底只在确实无号时降级，
 // 不属于「有可用候选」的语义。
 func UsableForModel(account Account, nowMillis int64, model string, floor float64) bool {
+	return UsableForModelEx(account, nowMillis, model, floor, false)
+}
+
+// UsableForModelEx 是 UsableForModel 的免费模型感知版本：freeModel=true 时
+// 忽略积分下限、额度耗尽阻塞与 quota 来源冷却保护。
+func UsableForModelEx(account Account, nowMillis int64, model string, floor float64, freeModel bool) bool {
 	if !account.Enabled || !HasCredentials(account) {
 		return false
 	}
-	if QuotaBelowFloor(account, nowMillis, floor) {
+	if !freeModel && QuotaBelowFloor(account, nowMillis, floor) {
 		return false
 	}
-	return unavailableUntil(account, nowMillis, model) <= nowMillis
+	return unavailableUntilForModel(account, nowMillis, model, freeModel) <= nowMillis
 }
 
 // deductQuotaLocked 按上游实际扣费扣减余额并累计记账。
@@ -980,10 +996,10 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 			if opts.Site != "" && config.NormalizeSite(account.Site) != config.NormalizeSite(opts.Site) {
 				return Selection{}, fmt.Errorf("CodeBuddy account site mismatch: account=%s, configured=%s", account.Site, config.NormalizeSite(opts.Site))
 			}
-			if QuotaBelowFloor(account, now, floor) {
+			if !opts.FreeModel && QuotaBelowFloor(account, now, floor) {
 				return Selection{}, fmt.Errorf("%w: %s", ErrQuotaBelowFloor, opts.AccountID)
 			}
-			if opts.CheckCooldown && unavailableUntil(account, now, opts.Model) > now {
+			if opts.CheckCooldown && unavailableUntilForModel(account, now, opts.Model, opts.FreeModel) > now {
 				return Selection{}, fmt.Errorf("%w: %s", ErrAccountCoolingDown, opts.AccountID)
 			}
 			store.Accounts[i].LastSelectedAt = now
@@ -1017,7 +1033,7 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 		exclude[id] = struct{}{}
 	}
 	if opts.PreferQuota {
-		if sel, ok := p.pickHighestQuotaLocked(&store, now, opts.Site, opts.Model, opts.RequestID, exclude); ok {
+		if sel, ok := p.pickHighestQuotaLocked(&store, now, opts.Site, opts.Model, opts.RequestID, exclude, opts.FreeModel); ok {
 			p.mem = store
 			p.markDirtyLocked()
 			return sel, nil
@@ -1076,15 +1092,15 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 		// 这类号成为「全冷却兜底」候选的唯一后果就是白打一次上游换 429，
 		// 更糟的是它一旦侥幸成功（免费模型）就会触发 clearQuotaCache，
 		// 把「额度耗尽」这个事实抹掉。
-		if QuotaBelowFloor(account, now, floor) {
+		if !opts.FreeModel && QuotaBelowFloor(account, now, floor) {
 			skipped[SkipQuotaFloor]++
 			continue
 		}
-		if QuotaBlocked(account, now) {
+		if !opts.FreeModel && QuotaBlocked(account, now) {
 			skipped[SkipQuotaBlocked]++
 			continue
 		}
-		if blockedUntil := unavailableUntil(account, now, opts.Model); blockedUntil > now {
+		if blockedUntil := unavailableUntilForModel(account, now, opts.Model, opts.FreeModel); blockedUntil > now {
 			if blockedUntil > 0 && (fallbackIdx < 0 || blockedUntil < fallbackUntil) {
 				fallbackIdx = idx
 				fallbackUntil = blockedUntil
@@ -1188,7 +1204,7 @@ func quotaScore(account Account) (float64, bool) {
 	return *account.QuotaRemaining, true
 }
 
-func (p *Pool) pickHighestQuotaLocked(store *Store, now int64, site, model, requestID string, exclude map[string]struct{}) (Selection, bool) {
+func (p *Pool) pickHighestQuotaLocked(store *Store, now int64, site, model, requestID string, exclude map[string]struct{}, freeModel bool) (Selection, bool) {
 	floor := p.QuotaFloor()
 	bestIdx := -1
 	var bestRemaining float64
@@ -1203,7 +1219,10 @@ func (p *Pool) pickHighestQuotaLocked(store *Store, now int64, site, model, requ
 		if _, skip := exclude[account.ID]; skip {
 			continue
 		}
-		if QuotaBelowFloor(account, now, floor) || unavailableUntil(account, now, model) > now {
+		if !freeModel && QuotaBelowFloor(account, now, floor) {
+			continue
+		}
+		if unavailableUntilForModel(account, now, model, freeModel) > now {
 			continue
 		}
 		remaining, ok := quotaScore(account)
@@ -1245,6 +1264,9 @@ type SelectOptions struct {
 	Model         string
 	RequestID     string // 代理请求 ID，透传进 Selection 供额度对账
 	CheckCooldown bool   // 会话软钉号检查冷却；显式固定账号仍可直接请求。
+	// FreeModel 表示本次请求使用不计费（0 credit）的免费模型：不应用积分下限、
+	// 额度耗尽阻塞与 quota 来源冷却保护，但仍尊重普通/模型级上游冷却。
+	FreeModel bool
 }
 
 // InCooldown reports whether the account is temporarily excluded from pool rotation.
@@ -1282,8 +1304,13 @@ func (p *Pool) MarkResult(selection Selection, ok bool, errMsg string, cooldown 
 		if ok {
 			p.mem.Accounts[i].SuccessRequests++
 			p.mem.Accounts[i].LastError = ""
-			p.mem.Accounts[i].CooldownUntil = 0
-			p.mem.Accounts[i].CooldownSource = ""
+			// 免费模型（credit<=0）的成功不能证明额度冷却已恢复；保留 quota 来源
+			// 的冷却，避免免费请求把付费模型的积分保护清掉。
+			wasQuotaCooldown := p.mem.Accounts[i].CooldownSource == CooldownSourceQuota
+			if !wasQuotaCooldown || credit > 0 {
+				p.mem.Accounts[i].CooldownUntil = 0
+				p.mem.Accounts[i].CooldownSource = ""
+			}
 			p.mem.Accounts[i].ModelCooldowns = maps.Clone(p.mem.Accounts[i].ModelCooldowns)
 			delete(p.mem.Accounts[i].ModelCooldowns, selection.Model)
 			// 全冷却降级打成功且原本是「额度耗尽阻塞」快照时，说明旧快照已过期，清空它；

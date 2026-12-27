@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import {
   annotateModelList,
   buildCheckinTimelinePoints,
+  computeModelAvailability,
   checkin48hProgress,
   isModelFree,
   mergeModelLists,
@@ -240,6 +241,15 @@ describe('模型公开目录规范化（-free）+ sitePricing 展示契约', () 
     expect(models).toContain("const raw = m.id || m.modelId || m.upstreamId || m.name || m.model || 'model';");
     const fallback = region(models, 'const fallbackFreeModels =', 'const titleDomOptions');
     expect(fallback).toContain('m.id || m.modelId || m.upstreamId');
+  });
+
+  it('免费模型不受积分下限保护：ModelsPage 对 free 模型按 floor=0 计算可用性', () => {
+    const models = src('pages/ModelsPage.tsx');
+    expect(models).toContain('free ? 0 : quotaFloorSaved');
+    const now = Date.now();
+    const account = { id: 'a', enabled: true, hasCredentials: true, site: 'domestic', quotaRemaining: 5, quotaCheckedAt: now, quotaUnlimited: false } as AccountSummary;
+    expect(computeModelAvailability('foo', ['domestic'], [account], 20, now).blocked).toBe(1);
+    expect(computeModelAvailability('foo-free', ['domestic'], [account], 0, now).ok).toBe(1);
   });
 
   it('annotateModelList 单站模型在无 sitePricing 时仍按 fallbackSite 识别免费', () => {

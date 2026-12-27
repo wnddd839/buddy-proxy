@@ -22,7 +22,8 @@ func (s *Service) ImageFromPool(ctx context.Context, opts ImageOptions) (ImageRe
 	}
 	site := s.requestSite(CompleteOptions{Site: opts.Site})
 	upstreamModel := s.resolveUpstreamModel(site, opts.Model)
-	if opts.AccountID == "" && opts.RetryDepth == 0 && s.needsQuotaRefresh(opts.ExcludeIDs, site) {
+	freeModel := s.isFreeModel(site, opts.Model)
+	if !freeModel && opts.AccountID == "" && opts.RetryDepth == 0 && s.needsQuotaRefresh(opts.ExcludeIDs, site) {
 		s.refreshCandidateQuotas(ctx, opts.ExcludeIDs, true, site)
 	}
 	selection, err := s.Pool.Select(accounts.SelectOptions{
@@ -32,6 +33,7 @@ func (s *Service) ImageFromPool(ctx context.Context, opts ImageOptions) (ImageRe
 		PreferQuota: opts.AccountID == "",
 		Model:       strings.TrimSpace(opts.Model),
 		RequestID:   opts.RequestID,
+		FreeModel:   freeModel,
 	})
 	if err != nil {
 		return ImageResult{}, err

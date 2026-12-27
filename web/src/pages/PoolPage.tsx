@@ -1808,7 +1808,7 @@ export function PoolPage({
                 : quotaFloorDirty
                   ? `积分下限尚未保存；当前生效值：${quotaFloorSaved}`
                   : quotaFloorSaved && quotaFloorSaved > 0
-                    ? `当前：已启用 —— 缓存余额低于 ${quotaFloorSaved} 的账号会被跳过，不参与选号`
+                    ? `当前：已启用 —— 缓存余额低于 ${quotaFloorSaved} 的账号会被跳过，不参与付费模型选号（免费模型不受此限制）`
                     : '当前：未启用 · 所有账号都参与选号'}
             </p>
           </section>

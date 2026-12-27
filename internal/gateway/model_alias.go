@@ -16,11 +16,25 @@ func (s *Service) storeModelAliases(site string, list []models.Model) {
 		return
 	}
 	aliases := models.ModelAliases(list)
+	free := make(map[string]bool, len(list))
+	for _, m := range list {
+		publicID := strings.TrimSpace(m.ID)
+		if publicID == "" {
+			publicID = strings.TrimSpace(m.ModelID)
+		}
+		if publicID != "" {
+			free[publicID] = m.IsFree()
+		}
+	}
 	s.modelAliasesMu.Lock()
 	if s.modelAliases == nil {
 		s.modelAliases = map[string]map[string]string{}
 	}
+	if s.modelFree == nil {
+		s.modelFree = map[string]map[string]bool{}
+	}
 	s.modelAliases[site] = aliases
+	s.modelFree[site] = free
 	s.modelAliasesMu.Unlock()
 }
 
@@ -34,6 +48,20 @@ func (s *Service) noteModelCatalog(site string, listed models.ListResult) {
 		return
 	}
 	s.storeModelAliases(strutil.First(listed.Site, site), listed.Models)
+}
+
+// isFreeModel 判断公开模型在指定站点是否已知为 0 credit 免费模型。
+// 仅消费编目给出的三态 free（缺失/未知按非免费处理，保持积分保护保守）；
+// 未加载编目的冷启动/未知名不豁免。
+func (s *Service) isFreeModel(site, model string) bool {
+	model = strings.TrimSpace(model)
+	if s == nil || model == "" {
+		return false
+	}
+	s.modelAliasesMu.RLock()
+	free := s.modelFree[config.NormalizeSite(site)][model]
+	s.modelAliasesMu.RUnlock()
+	return free
 }
 
 // resolveUpstreamModel 把公开目录模型名翻译成实际发给上游的模型 ID。

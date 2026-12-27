@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/accounts"
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
@@ -41,6 +42,59 @@ func TestModelMismatchAcceptsCatalogAliasEcho(t *testing.T) {
 		if got := modelMismatch(c.requested, c.routed, c.upstream); got != c.want {
 			t.Fatalf("%s: modelMismatch(%q,%q,%q)=%v want %v", c.name, c.requested, c.routed, c.upstream, got, c.want)
 		}
+	}
+}
+
+func TestIsFreeModelFromCatalog(t *testing.T) {
+	svc := &Service{}
+	yes, no := true, false
+	svc.storeModelAliases("domestic", []models.Model{
+		{ID: "foo-free", ModelID: "foo-free", UpstreamID: "foo", Free: &yes},
+		{ID: "foo", ModelID: "foo", UpstreamID: "foo-paid", Free: &no},
+		{ID: "unknown", ModelID: "unknown", UpstreamID: "unknown"},
+	})
+	if !svc.isFreeModel("domestic", "foo-free") {
+		t.Fatal("foo-free should be free")
+	}
+	if svc.isFreeModel("domestic", "foo") || svc.isFreeModel("domestic", "unknown") {
+		t.Fatal("paid/unknown must not be free")
+	}
+	if svc.isFreeModel("global", "foo-free") {
+		t.Fatal("free map must be site isolated")
+	}
+}
+
+func TestCompleteFromPoolFreeModelBypassesQuotaFloor(t *testing.T) {
+	dir := t.TempDir()
+	svc := New(config.Config{Site: "domestic", AccountsPath: dir + "/accounts.json"}, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { _ = svc.Close() })
+	now := time.Now().UnixMilli()
+	rem := 5.0
+	if _, _, err := svc.Pool.Upsert(accounts.CreateAccount(accounts.Account{Label: "low", Site: "domestic", BearerToken: "token-a", Enabled: true, QuotaRemaining: &rem, QuotaCheckedAt: now, QuotaResetAt: now + 3600_000})); err != nil {
+		t.Fatal(err)
+	}
+	svc.Pool.SetQuotaFloor(20)
+	transport := &scriptedChatTransport{byAuth: map[string]int{"token-a": http.StatusOK}}
+	svc.Provider.HTTP = &http.Client{Transport: transport}
+	yes, no := true, false
+	svc.storeModelAliases("domestic", []models.Model{
+		{ID: "foo-free", ModelID: "foo-free", UpstreamID: "foo-free-up", Free: &yes},
+		{ID: "foo", ModelID: "foo", UpstreamID: "foo-up", Free: &no},
+	})
+	if !svc.siteHasUsableAccount("domestic", "foo-free") {
+		t.Fatal("free model should see below-floor account as usable")
+	}
+	if svc.siteHasUsableAccount("domestic", "foo") {
+		t.Fatal("paid model should still treat below-floor account as unusable")
+	}
+	if _, err := svc.CompleteFromPool(context.Background(), CompleteOptions{Model: "foo", Messages: []map[string]any{{"role": "user", "content": "hi"}}}); err == nil {
+		t.Fatal("paid model should be blocked by quota floor")
+	}
+	if _, err := svc.CompleteFromPool(context.Background(), CompleteOptions{Model: "foo-free", Messages: []map[string]any{{"role": "user", "content": "hi"}}}); err != nil {
+		t.Fatalf("free model should bypass quota floor: %v", err)
+	}
+	if got := transport.snapshotBodies(); len(got) != 1 {
+		t.Fatalf("want 1 chat request, got %d", len(got))
 	}
 }
 

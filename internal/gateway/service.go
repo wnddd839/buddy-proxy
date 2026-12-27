@@ -141,6 +141,7 @@ type Service struct {
 	// 由编目刷新时写入；请求路径只读它，不在热路径触发编目拉取。
 	modelAliasesMu sync.RWMutex
 	modelAliases   map[string]map[string]string
+	modelFree      map[string]map[string]bool
 	Pins           *sessionpin.Table
 	// Conversations 让钉住的会话在账号不变时复用上游 X-Conversation-ID。
 	Conversations *sessionpin.ConversationTable
@@ -852,6 +853,7 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 	}
 	site := s.requestSite(opts)
 	opts.UpstreamModel = s.resolveUpstreamModel(site, opts.Model)
+	freeModel := s.isFreeModel(site, opts.Model)
 	pinKey := SessionPinKey(opts.SessionKey, site)
 	if opts.AccountID == "" && pinKey != "" {
 		if id, ok := s.Pins.Lookup(pinKey); ok && !slices.Contains(opts.ExcludeIDs, id) {
@@ -860,7 +862,7 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 			s.Pins.Forget(pinKey)
 		}
 	}
-	if opts.AccountID == "" && opts.RetryDepth == 0 && s.needsQuotaRefresh(opts.ExcludeIDs, site) {
+	if !freeModel && opts.AccountID == "" && opts.RetryDepth == 0 && s.needsQuotaRefresh(opts.ExcludeIDs, site) {
 		s.refreshCandidateQuotas(ctx, opts.ExcludeIDs, true, site)
 	}
 	// 入站快照必须取在网关入口：provider 内部的 opts.Messages 已经过
@@ -884,6 +886,7 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 		Model:         opts.Model,
 		RequestID:     opts.RequestID,
 		CheckCooldown: !opts.FixedAccount && !opts.sameAccountRetry,
+		FreeModel:     freeModel,
 	})
 	if err != nil {
 		// 软钉号不可用时先清钉；冷却账号仍保留普通池的全冷却兜底资格。
@@ -2295,11 +2298,12 @@ func (s *Service) siteHasUsableAccount(site, model string) bool {
 	now := time.Now().UnixMilli()
 	floor := s.Pool.QuotaFloor()
 	want := config.NormalizeSite(site)
+	freeModel := s.isFreeModel(want, model)
 	for _, item := range store.Accounts {
 		if config.NormalizeSite(item.Site) != want {
 			continue
 		}
-		if !accounts.UsableForModel(item, now, model, floor) {
+		if !accounts.UsableForModelEx(item, now, model, floor, freeModel) {
 			continue
 		}
 		return true
@@ -2458,6 +2462,7 @@ func (s *Service) nextSelectableAccount(site, model string, excludeIDs []string)
 	}
 	now := time.Now().UnixMilli()
 	floor := s.Pool.QuotaFloor()
+	freeModel := s.isFreeModel(site, model)
 	exclude := make(map[string]struct{}, len(excludeIDs))
 	for _, id := range excludeIDs {
 		exclude[id] = struct{}{}
@@ -2469,7 +2474,7 @@ func (s *Service) nextSelectableAccount(site, model string, excludeIDs []string)
 		if _, skip := exclude[account.ID]; skip {
 			continue
 		}
-		if !accounts.UsableForModel(account, now, model, floor) {
+		if !accounts.UsableForModelEx(account, now, model, floor, freeModel) {
 			continue
 		}
 		return account.ID, true
