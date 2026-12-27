@@ -133,13 +133,9 @@ export function CheckinPage({
     return JSON.stringify(draft) !== savedSnapshot;
   }, [draft, savedSnapshot]);
 
-  // 自动签到仅支持国内站；国际站账号单独进入下方手动签到区。
+  // 自动签到仅覆盖国内站；所有账号都进入下方账号级手动签到区。
   const domesticAccounts = useMemo(
     () => accounts.filter((a) => normalizeSite(a.site) === 'domestic'),
-    [accounts],
-  );
-  const globalAccounts = useMemo(
-    () => accounts.filter((a) => normalizeSite(a.site) === 'global'),
     [accounts],
   );
 
@@ -429,7 +425,7 @@ export function CheckinPage({
     <div id="tab-checkin" className="ds-page-enter space-y-5">
       <PageHeader
         title="自动签到与错峰调度"
-        subtitle="自动签到仅支持国内站账号；新加入的国内账号会自动启用并保存规则，启动不补签、错过等次日。国际站账号不支持自动签到，可在页面底部逐个手动签到。"
+        subtitle="自动签到仅覆盖国内站账号；新加入的国内账号会自动启用并保存规则，启动不补签、错过等次日。国际站账号不会自动加入自动签到，所有账号都可以在下方按账号手动签到。"
         actions={
           <>
             <span
@@ -467,14 +463,14 @@ export function CheckinPage({
 
       <ScopeNote>
         口径：统计按北京时间自然日；「规则数」是本地草稿，不是已生效配置；
-        自动签到仅覆盖国内站账号，保存只持久化国内站规则；国际站账号请用下方手动签到。
+        自动签到只覆盖国内站账号，国际站账号不会自动加入；保存只持久化国内站规则；所有账号都可在下方按账号手动签到。
       </ScopeNote>
 
       {/* 范围说明 + 4 格统计 */}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div className="flex items-center gap-2 text-xs text-[var(--fg-2)] flex-wrap">
           <StatusBadge tone="info">自动签到 · 国内站</StatusBadge>
-          <span>新加入的国内账号会自动勾选并保存；国际站账号仅支持手动签到。</span>
+          <span>新加入的国内账号会自动勾选并保存；国际站账号不会自动加入自动签到。</span>
         </div>
         {draft?.auto && totalEnabledDraft === 0 && (
           <StatusBadge tone="warn">
@@ -755,7 +751,7 @@ export function CheckinPage({
             <div className="p-6">
               <EmptyState
                 title="账号池还没有国内站账号"
-                description="自动签到仅支持国内站账号；去「账号池与授权」添加国内账号后会自动启用并保存规则。国际站账号请在下方手动签到。"
+                description="自动签到仅覆盖国内站账号；去「账号池与授权」添加国内账号后会自动启用并保存规则。国际站账号不会自动加入，仍可在下方按账号手动签到。"
               />
             </div>
           ) : (
@@ -866,22 +862,22 @@ export function CheckinPage({
         </div>
       </Card>
 
-      {/* 国际站手动签到：不进自动签到列表，但支持账号级单账号手动签到 */}
+      {/* 账号级手动签到：所有账号都可逐个签到；国际站只是不会自动加入上方排程 */}
       <Card className="p-4 space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
-            <h2 className="text-sm font-medium text-[var(--fg)] m-0">国际站手动签到</h2>
+            <h2 className="text-sm font-medium text-[var(--fg)] m-0">账号级手动签到</h2>
             <p className="text-xs text-[var(--fg-3)] mt-1 m-0 leading-relaxed">
-              国际站账号不支持自动签到，因此不在上方可勾选列表中；需要时在这里逐账号手动签到，每次只签当前账号。
+              所有账号（国内站/国际站）都支持逐个手动签到，每次点击只签当前账号；国际站账号只是不会自动加入上方的自动签到排程。
             </p>
           </div>
-          <StatusBadge tone="neutral">手动 · {globalAccounts.length} 个账号</StatusBadge>
+          <StatusBadge tone="neutral">手动签到 · {accounts.length} 个账号</StatusBadge>
         </div>
-        {!globalAccounts.length ? (
-          <div className="text-xs text-[var(--fg-3)]">账号池里还没有国际站账号。</div>
+        {!accounts.length ? (
+          <div className="text-xs text-[var(--fg-3)]">账号池里还没有账号。</div>
         ) : (
           <div className="divide-y divide-[var(--border)]">
-            {globalAccounts.map((a) => {
+            {accounts.map((a) => {
               const st = a.checkinToday || 'none';
               const done = st === 'done' || st === 'already';
               const failed = st === 'failed';
@@ -893,6 +889,7 @@ export function CheckinPage({
                 >
                   <div className="flex items-center gap-2 min-w-0 flex-wrap">
                     <span className="font-medium text-[var(--fg)]">{a.label || a.id}</span>
+                    <StatusBadge tone="neutral">{siteLabel(a.site)}</StatusBadge>
                     <StatusBadge tone={done ? 'ok' : failed ? 'err' : 'neutral'}>
                       {done ? '今日已签' : failed ? '今日失败' : '今日未签'}
                     </StatusBadge>
@@ -905,7 +902,7 @@ export function CheckinPage({
                     variant="ghost"
                     size="xs"
                     loading={checkinBusyId === a.id}
-                    disabled={!!checkinBusyId || saving}
+                    disabled={!!checkinBusyId || saving || !a.enabled}
                     onClick={() => handleSingleCheckin(a)}
                   >
                     立即签到

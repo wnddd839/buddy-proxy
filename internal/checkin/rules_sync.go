@@ -8,8 +8,8 @@ import (
 // SyncDomesticRules 给尚未配置规则的国内站账号补一条默认启用规则（仿人随机，mode=human），
 // 并立即写回 proxy-checkin.json —— 新账号加入后无需用户再手动勾选/保存。
 //
-// 只新增缺失规则，绝不重新启用用户手动关闭的规则；国际站账号不参与自动签到：
-// 已有的国际站规则会被移除（国际站改由账号级手动签到）。
+// 只新增缺失规则，绝不重新启用用户手动关闭的规则；国际站账号不自动加入自动签到：
+// 已有的国际站自动签到规则会被移除（所有账号仍支持账号级手动签到）。
 func (r *Runner) SyncDomesticRules() error {
 	if r == nil || r.pool == nil || r.file == nil {
 		return nil
