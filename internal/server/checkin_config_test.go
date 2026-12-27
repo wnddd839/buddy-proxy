@@ -21,7 +21,7 @@ func TestAdminCheckinConfigRoundTrip(t *testing.T) {
 		srv.HTTP.Handler.ServeHTTP(rec, req)
 		return rec.Code
 	}
-	if code := post(`{"auto":true,"rules":[{"accountId":"a1","enabled":true,"start":"09:00","end":"11:00"},{"accountId":"a2","enabled":false,"start":"23:30"}]}`); code != http.StatusOK {
+	if code := post(`{"auto":true,"growthRedeem":true,"growthActivity":true,"rules":[{"accountId":"a1","enabled":true,"start":"09:00","end":"11:00"},{"accountId":"a2","enabled":false,"start":"23:30"}]}`); code != http.StatusOK {
 		t.Fatalf("save status=%d", code)
 	}
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:32126/direct-admin/api/checkin-config", nil)
@@ -31,9 +31,11 @@ func TestAdminCheckinConfigRoundTrip(t *testing.T) {
 		t.Fatalf("get status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	var got struct {
-		OK    bool `json:"ok"`
-		Auto  bool `json:"auto"`
-		Rules []struct {
+		OK             bool `json:"ok"`
+		Auto           bool `json:"auto"`
+		GrowthRedeem   bool `json:"growthRedeem"`
+		GrowthActivity bool `json:"growthActivity"`
+		Rules          []struct {
 			AccountID string `json:"accountId"`
 			Enabled   bool   `json:"enabled"`
 			Start     string `json:"start"`
@@ -43,7 +45,7 @@ func TestAdminCheckinConfigRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if !got.OK || !got.Auto || len(got.Rules) != 2 || got.Rules[0].End != "11:00" || got.Rules[1].Enabled {
+	if !got.OK || !got.Auto || !got.GrowthRedeem || !got.GrowthActivity || len(got.Rules) != 2 || got.Rules[0].End != "11:00" || got.Rules[1].Enabled {
 		t.Fatalf("roundtrip=%s", rec.Body.String())
 	}
 	if code := post(`{"auto":true,"rules":[{"accountId":"a1","enabled":true,"start":"09:00","end":"08:00"}]}`); code != http.StatusBadRequest {

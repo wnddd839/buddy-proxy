@@ -192,6 +192,8 @@ export interface CheckinConfigPayload {
   allowDirectFallback: boolean;
   checkinRetryMin: number;
   checkinRetryMax: number;
+  growthRedeem?: boolean;
+  growthActivity?: boolean;
   path?: string;
 }
 

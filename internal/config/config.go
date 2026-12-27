@@ -113,6 +113,10 @@ type Config struct {
 	CheckinRetryInterval time.Duration
 	// CheckinRetryMax 是当天最多重试几次（不含首次尝试，默认 1）。
 	CheckinRetryMax int
+	// CheckinGrowthRedeem 每天自动兑换可领的连签成长档位（默认关闭，CN/国际均支持）。
+	CheckinGrowthRedeem bool
+	// CheckinGrowthActivity 每天自动通过控制台会话点亮「今日活跃」（默认关闭；会消耗少量积分）。
+	CheckinGrowthActivity bool
 	// SystemPromptMode 是 system 提示词处理策略，取值 auto / keep / fold / strip。
 	SystemPromptMode string
 	// SystemStripDisabled 是「首试前剥掉已知指纹」的总开关（**跳过式**）。
@@ -197,6 +201,8 @@ func Load() Config {
 		CheckinAllowDirectFallback: envBool("CODEBUDDY_PROXY_CHECKIN_ALLOW_DIRECT_FALLBACK", "", false),
 		CheckinRetryInterval:       envDuration("CODEBUDDY_PROXY_CHECKIN_RETRY_INTERVAL_MS", "", DefaultCheckinRetryInterval),
 		CheckinRetryMax:            envInt("CODEBUDDY_PROXY_CHECKIN_RETRY_MAX", "", DefaultCheckinRetryMax),
+		CheckinGrowthRedeem:        envBool("CODEBUDDY_PROXY_CHECKIN_GROWTH_REDEEM", "", false),
+		CheckinGrowthActivity:      envBool("CODEBUDDY_PROXY_CHECKIN_GROWTH_ACTIVITY", "", false),
 		QuotaFloorCredits:          envFloat("CODEBUDDY_PROXY_QUOTA_FLOOR_CREDITS", 0),
 		SystemEchoUser:             envBool("CODEBUDDY_PROXY_SYSTEM_ECHO_USER", "", false),
 		TokFingerprintDisabled:     envBool("CODEBUDDY_PROXY_TOK_FP_OFF", "", false),

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/provider"
@@ -420,6 +421,87 @@ func TestFetchConsoleIgnoresCLIV3Failure(t *testing.T) {
 	ids := modelIDSet(got)
 	if _, ok := ids["hy4-preview"]; !ok {
 		t.Fatalf("missing hy4-preview: %v", ids)
+	}
+}
+
+// 国际站必须用桌面身份读 /v3/config，并让桌面行的 credits 覆盖 console 行；
+// 这正是 Kimi K3.2 Flash 国际限免 x0.00 能进入 freeModels 的前提。
+func TestGlobalCatalogDesktopIdentityOverridesConsoleCredits(t *testing.T) {
+	var desktopCalls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case consoleModelsPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": []map[string]any{
+				{"id": "kimi-k3.2-flash", "name": "Kimi", "credits": "x0.10", "maxAllowedSize": 1000000},
+				{"id": "console-only", "name": "Console Only", "credits": "x0.10"},
+			}})
+		case upstreamConfigPath:
+			ua := r.Header.Get("User-Agent")
+			switch {
+			case strings.Contains(ua, "WorkBuddy/") && strings.Contains(ua, "workbuddy-ai/"):
+				desktopCalls.Add(1)
+				if got := r.Header.Get("X-IDE-Type"); got != "WorkBuddy" {
+					t.Errorf("desktop /v3/config X-IDE-Type=%q want WorkBuddy", got)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"models": []map[string]any{
+					{"id": "kimi-k3.2-flash", "name": "Kimi", "credits": "x0.00", "maxAllowedSize": 1000000},
+					{"id": "kimi-k3.2-flash-paid", "name": "Kimi Paid", "credits": "x0.10", "maxAllowedSize": 1000000},
+					{"id": "desktop-only", "name": "Desktop Only", "credits": "x0.20"},
+				}}})
+			case strings.HasPrefix(ua, "CLI/"):
+				_ = json.NewEncoder(w).Encode(map[string]any{"models": []map[string]any{
+					{"id": "kimi-k3.2-flash", "credits": "x0.10"},
+					{"id": "cli-only", "credits": "x0.10"},
+				}})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"models": []map[string]any{
+					{"id": "kimi-k3.2-flash", "reasoning": map[string]any{"supportedEfforts": []any{"high"}}},
+				}})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := &provider.Client{
+		HTTP: &http.Client{Transport: rewriteHostsTransport{
+			hosts: map[string]*httptest.Server{
+				"www.codebuddy.ai":    srv,
+				"copilot.tencent.com": srv,
+			},
+		}},
+	}
+	got := NewLister().List(context.Background(), client, ListOptions{
+		BearerToken: "test-token",
+		Site:        "global",
+		BaseURL:     "https://www.codebuddy.ai",
+	})
+	if desktopCalls.Load() == 0 {
+		t.Fatal("global catalog never requested /v3/config with WorkBuddy desktop identity")
+	}
+	var kimi *Model
+	ids := map[string]bool{}
+	for i := range got.Models {
+		ids[got.Models[i].ID] = true
+		if got.Models[i].ID == "kimi-k3.2-flash" {
+			kimi = &got.Models[i]
+		}
+	}
+	if kimi == nil {
+		t.Fatalf("missing kimi-k3.2-flash in catalog: %v", ids)
+	}
+	if kimi.Credits != "x0.00" {
+		t.Fatalf("desktop credits must override console: got %q", kimi.Credits)
+	}
+	if kimi.CreditMultiplier == nil || *kimi.CreditMultiplier != 0 || kimi.Free == nil || !*kimi.Free {
+		t.Fatalf("kimi should be free from desktop row: mult=%v free=%v", kimi.CreditMultiplier, kimi.Free)
+	}
+	for _, id := range []string{"console-only", "cli-only", "desktop-only", "kimi-k3.2-flash-paid"} {
+		if !ids[id] {
+			t.Fatalf("missing %s in merged catalog: %v", id, ids)
+		}
 	}
 }
 

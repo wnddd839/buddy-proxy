@@ -20,6 +20,14 @@ import (
 const upstreamConfigPath = "/v3/config"
 const consoleModelsPath = "/console/enterprises/personal/models"
 
+// WorkBuddy 桌面端身份（用于 /v3/config 目录请求）。
+// 该端点按客户端身份下发不同目录：CLI 身份可能没有 K3.2/推广信息，
+// 桌面身份才给出完整模型列表与真实 credits（国际站限免模型为 x0.00）。
+const (
+	workbuddyDesktopVersion    = "5.13.4"
+	workbuddyDesktopCLIVersion = "2.185.0"
+)
+
 var fallbackPaths = []string{
 	"/v2/models",
 	"/v2/plugin/models",
@@ -474,6 +482,13 @@ func (c *Lister) fetchConsole(ctx context.Context, client *provider.Client, opts
 	if len(cliV3) > 0 {
 		merged = mergeSupplementByPublicID(merged, cliV3)
 	}
+	// 国际站：桌面身份 /v3/config 的 credits 才是推广后的真实倍率（如限免 x0.00）。
+	// console/CLI 行只做补充，不能覆盖桌面行；失败按最佳努力忽略。
+	if config.NormalizeSite(opts.Site) == "global" {
+		if desktopRows := c.fetchDesktopV3(ctx, client, opts); len(desktopRows) > 0 {
+			merged = mergeDesktopOverlay(merged, desktopRows)
+		}
+	}
 	for _, row := range merged {
 		ensureCanDisableThinking(row)
 	}
@@ -502,6 +517,90 @@ func withCLIIdentity(opts provider.ChatOptions) provider.ChatOptions {
 	out.ExtraHeaders["User-Agent"] = fmt.Sprintf("CLI/%s CodeBuddy/%s", config.DefaultIDEVersion, config.DefaultIDEVersion)
 	delete(out.ExtraHeaders, "X-Product-Version")
 	delete(out.ExtraHeaders, "X-Env-ID")
+	return out
+}
+
+// withDesktopIdentity 复制 ChatOptions 并换成 WorkBuddy 桌面客户端身份。
+// /v3/config 按 UA/客户端形态下发不同模型表与 credits：桌面身份才带限免档。
+func withDesktopIdentity(opts provider.ChatOptions) provider.ChatOptions {
+	out := opts
+	if opts.ExtraHeaders == nil {
+		out.ExtraHeaders = map[string]string{}
+	} else {
+		out.ExtraHeaders = maps.Clone(opts.ExtraHeaders)
+	}
+	brand := "WorkBuddy"
+	if config.NormalizeSite(opts.Site) == "global" {
+		brand = "workbuddy-ai"
+	}
+	out.ExtraHeaders["X-IDE-Type"] = "WorkBuddy"
+	out.ExtraHeaders["X-IDE-Name"] = "WorkBuddy"
+	out.ExtraHeaders["X-IDE-Version"] = workbuddyDesktopVersion
+	out.ExtraHeaders["X-Product-Version"] = workbuddyDesktopVersion
+	out.ExtraHeaders["X-Env-ID"] = "production"
+	out.ExtraHeaders["User-Agent"] = fmt.Sprintf("WorkBuddy/%s %s/%s CLI/%s",
+		workbuddyDesktopVersion, brand, workbuddyDesktopVersion, workbuddyDesktopCLIVersion)
+	return out
+}
+
+// fetchDesktopV3 用桌面身份只读主站 /v3/config，返回完整的模型行（含 credits）。
+// 仅使用当前区域主站，不混入另一站点的目录。
+func (c *Lister) fetchDesktopV3(ctx context.Context, client *provider.Client, opts provider.ChatOptions) []map[string]any {
+	base := strings.TrimSpace(provider.ResolveProtocolDirectBaseURL(opts))
+	if base == "" {
+		return nil
+	}
+	headers, _ := client.BuildProtocolDirectHeaders(withDesktopIdentity(opts))
+	headers.Set("Accept", "application/json")
+	rows, err := c.fetchJSONModels(ctx, client.HTTP, provider.NormalizeBaseURL(base)+upstreamConfigPath, headers)
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	return rows
+}
+
+// mergeDesktopOverlay 用桌面目录覆盖同 ID 的 console/CLI 行（credits/reasoning 等以桌面为准），
+// 同时保留 console/CLI 独有的模型，并追加桌面目录新增的模型。
+func mergeDesktopOverlay(base, desktop []map[string]any) []map[string]any {
+	desktopByID := make(map[string]map[string]any, len(desktop))
+	for _, row := range desktop {
+		if id := PublicModelID(modelRowID(row)); id != "" {
+			desktopByID[id] = row
+		}
+	}
+	seen := make(map[string]struct{}, len(base)+len(desktop))
+	out := make([]map[string]any, 0, len(base)+len(desktop))
+	for _, row := range base {
+		id := PublicModelID(modelRowID(row))
+		if id == "" {
+			out = append(out, row)
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if d, ok := desktopByID[id]; ok {
+			merged := maps.Clone(row)
+			for k, v := range d {
+				merged[k] = v
+			}
+			out = append(out, merged)
+			continue
+		}
+		out = append(out, row)
+	}
+	for _, row := range desktop {
+		id := PublicModelID(modelRowID(row))
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, row)
+	}
 	return out
 }
 

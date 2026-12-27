@@ -40,6 +40,8 @@ type SiteFilter = '' | 'domestic' | 'global';
 
 interface DraftConfig {
   auto: boolean;
+  growthRedeem: boolean;
+  growthActivity: boolean;
   allowDirectFallback: boolean;
   checkinRetryMin: number;
   checkinRetryMax: number;
@@ -101,6 +103,8 @@ export function CheckinPage({
     if (!config) return;
     const normalized: DraftConfig = {
       auto: !!config.auto,
+      growthRedeem: !!config.growthRedeem,
+      growthActivity: !!config.growthActivity,
       allowDirectFallback: !!config.allowDirectFallback,
       checkinRetryMin: config.checkinRetryMin ?? 10,
       checkinRetryMax: config.checkinRetryMax ?? 1,
@@ -539,6 +543,55 @@ export function CheckinPage({
           </div>
         </div>
       </Card>
+
+      {/* 成长中心自动任务（与自动签到总开关相互独立） */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <Card className="p-4 flex items-start justify-between gap-3">
+          <div>
+            <div className="text-xs font-medium text-[var(--fg)]">自动兑换成长奖励</div>
+            <div className="text-[11px] text-[var(--fg-3)] mt-0.5 leading-relaxed">
+              开启：每天为池内每个账号兑换上游标记为可领的连签档位，已锁的档位跳过，因此重复运行不会重复写。国内版与国际版均可用。
+            </div>
+          </div>
+          <select
+            id="checkinGrowthRedeem"
+            aria-label="自动兑换成长奖励"
+            disabled={!draft || saving}
+            value={draft?.growthRedeem ? 'on' : 'off'}
+            onChange={(e) => {
+              setJustSaved(false);
+              setDraft((p) => (p ? { ...p, growthRedeem: e.target.value === 'on' } : p));
+            }}
+            className="ds-select px-2.5 py-1.5 text-xs shrink-0"
+          >
+            <option value="off">关闭</option>
+            <option value="on">开启</option>
+          </select>
+        </Card>
+
+        <Card className="p-4 flex items-start justify-between gap-3">
+          <div>
+            <div className="text-xs font-medium text-[var(--fg)]">自动点亮「今日活跃」</div>
+            <div className="text-[11px] text-[var(--fg-3)] mt-0.5 leading-relaxed">
+              开启：每天通过控制台会话为池内每个账号发一条简短对话，点亮「今日活跃」。这会消耗少量积分；今日已活跃的账号不会发。国内版与国际版均可用。
+            </div>
+          </div>
+          <select
+            id="checkinGrowthActivity"
+            aria-label="自动点亮今日活跃"
+            disabled={!draft || saving}
+            value={draft?.growthActivity ? 'on' : 'off'}
+            onChange={(e) => {
+              setJustSaved(false);
+              setDraft((p) => (p ? { ...p, growthActivity: e.target.value === 'on' } : p));
+            }}
+            className="ds-select px-2.5 py-1.5 text-xs shrink-0"
+          >
+            <option value="off">关闭</option>
+            <option value="on">开启</option>
+          </select>
+        </Card>
+      </div>
 
       {/* 全局策略 3 卡片 */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">

@@ -1168,6 +1168,8 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			"allowDirectFallback": cfg.CheckinAllowDirectFallback,
 			"checkinRetryMin":     int(cfg.CheckinRetryInterval / time.Minute),
 			"checkinRetryMax":     cfg.CheckinRetryMax,
+			"growthRedeem":        s.Checkin.GrowthRedeem(),
+			"growthActivity":      s.Checkin.GrowthActivity(),
 		})
 		return
 	case path == "/direct-admin/api/checkin-config" && r.Method == http.MethodPost:
@@ -1180,6 +1182,9 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			// 重试参数：分钟 + 次数。0 分钟 = 不重试。
 			CheckinRetryMin *int `json:"checkinRetryMin"`
 			CheckinRetryMax *int `json:"checkinRetryMax"`
+			// 成长中心自动任务开关（指针区分未传与显式 false）。
+			GrowthRedeem   *bool `json:"growthRedeem"`
+			GrowthActivity *bool `json:"growthActivity"`
 		}
 		if err := httputil.ReadJSONLimited(r, &body, s.maxJSONBodyBytes); err != nil {
 			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
@@ -1197,7 +1202,19 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		httputil.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "auto": body.Auto})
+		if body.GrowthRedeem != nil {
+			if err := s.Checkin.SetGrowthRedeem(*body.GrowthRedeem); err != nil {
+				httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+		}
+		if body.GrowthActivity != nil {
+			if err := s.Checkin.SetGrowthActivity(*body.GrowthActivity); err != nil {
+				httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+		}
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "auto": body.Auto, "growthRedeem": s.Checkin.GrowthRedeem(), "growthActivity": s.Checkin.GrowthActivity()})
 		return
 	// system 提示词面板：模式热切换 / 实时事件流 / 按天历史回溯。
 	// 三个都是只读观测 + 一个模式开关，不碰账号与请求路径。

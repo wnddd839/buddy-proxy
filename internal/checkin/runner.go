@@ -41,6 +41,13 @@ type Runner struct {
 	// 没有这把钥匙也算不出某账号某天几点几分几秒签到。
 	jitterKey []byte
 	jitterMu  sync.RWMutex
+
+	// 成长中心自动任务（独立于自动签到总开关）。
+	growthRedeem    atomic.Bool
+	growthActivity  atomic.Bool
+	growthKick      chan struct{}
+	growthStatePath string
+	growthMu        sync.Mutex
 }
 
 // NewRunner 装配调度器。results 为 nil 时退化成「不落盘」，
@@ -51,6 +58,10 @@ func NewRunner(file *File, results *Log, pool *accounts.Pool, client *provider.C
 	}
 	r := &Runner{file: file, results: results, pool: pool, provider: client, log: logger, config: cfg}
 	r.auto.Store(cfg().CheckinAuto)
+	r.growthRedeem.Store(cfg().CheckinGrowthRedeem)
+	r.growthActivity.Store(cfg().CheckinGrowthActivity)
+	r.growthKick = make(chan struct{}, 1)
+	r.growthStatePath = filepath.Join(filepath.Dir(file.Path()), "proxy-growth-state.json")
 	// 抖动密钥与规则文件同目录；加载失败不致命（退化为进程内随机），
 	// 但会打警告 —— 那种情况下重启后排班表会变。
 	keyPath := filepath.Join(filepath.Dir(file.Path()), "proxy-checkin-jitter.key")
@@ -99,6 +110,7 @@ func (r *Runner) SetAuto(enabled bool) error {
 // 启动不补签：进程刚起来时把 last 设为当前时刻，之前错过的窗口等明天。
 // 上游 todayCheckedIn / code=10001 负责幂等。
 func (r *Runner) Run(ctx context.Context) {
+	go r.runGrowth(ctx)
 	last := time.Now()
 	for {
 		if ctx.Err() != nil {

@@ -361,7 +361,11 @@ export function ModelsPage({
       const id = bareModelId(raw);
       const displayName = bareModelId(m.displayName || m.name || id);
       const credits = m.credits ? String(m.credits) : '';
-      const free = m.free === true || /x0(\.0+)?\s*credits/i.test(credits);
+      // 国际站 credits 有时不带 "credits" 后缀（如 "x0.00"）；backend 已给出 free 时以它为准。
+      const free =
+        m.free === true ||
+        m.creditMultiplier === 0 ||
+        /^x0(?:\.0+)?(?:\s*credits?)?$/i.test(credits.trim());
       const mult = m.creditMultiplier ?? null;
       const sites = Array.isArray(m.sites) ? m.sites : undefined;
       const avail = computeModelAvailability(id, sites, accounts, quotaFloorSaved);

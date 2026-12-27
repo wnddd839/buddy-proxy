@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -175,21 +176,30 @@ func (l *Log) Today(accountID, day string) (Entry, bool) {
 	return best, found
 }
 
-// Count48h 统计该账号在最近 48 小时内**成功**签到的次数。
+// Count48h 统计该账号在最近 48 小时内成功签到的**北京时间自然日数**。
 // 前端「48 小时 N/2」的分子就是它；分母由 UI 硬编码为 2。
+//
+// 必须按自然日去重：同一天自动签到后再手动点一次、或重复点击，每次都会落一条
+// OK=true（Already=true）记录；旧实现逐条计数会让 N 很快超过 2，甚至同一天
+// 刷成 2/2。一天最多算 1 次，Already 记录只表示当天已签，不再叠加次数。
 func (l *Log) Count48h(accountID string, now time.Time) int {
 	entries, err := l.Read()
 	if err != nil {
 		return 0
 	}
 	cutoff := now.Add(-Retention).UnixMilli()
-	n := 0
+	seen := make(map[string]struct{}, 2)
 	for _, e := range entries {
-		if e.AccountID == accountID && e.OK && e.ExecutedAt() >= cutoff {
-			n++
+		if e.AccountID != accountID || !e.OK || e.ExecutedAt() < cutoff {
+			continue
 		}
+		day := strings.TrimSpace(e.Day)
+		if day == "" {
+			day = time.UnixMilli(e.ExecutedAt()).In(beijing).Format("2006-01-02")
+		}
+		seen[day] = struct{}{}
 	}
-	return n
+	return len(seen)
 }
 
 // AttemptsToday 统计该账号在指定日期（北京时间 YYYY-MM-DD）的签到尝试次数。

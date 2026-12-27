@@ -76,12 +76,12 @@ func TestLogCount48h(t *testing.T) {
 	dir := t.TempDir()
 	l := checkin.OpenLog(filepath.Join(dir, "log.json"))
 	now := time.Now()
-	_ = l.Append(checkin.Entry{AccountID: "x", At: now.Add(-1 * time.Hour).UnixMilli(), OK: true})
-	_ = l.Append(checkin.Entry{AccountID: "x", At: now.Add(-25 * time.Hour).UnixMilli(), OK: true})
-	_ = l.Append(checkin.Entry{AccountID: "x", At: now.Add(-40 * time.Hour).UnixMilli(), OK: true})
-	_ = l.Append(checkin.Entry{AccountID: "x", At: now.Add(-60 * time.Hour).UnixMilli(), OK: true})
-	_ = l.Append(checkin.Entry{AccountID: "y", At: now.Add(-1 * time.Hour).UnixMilli(), OK: true})
-	_ = l.Append(checkin.Entry{AccountID: "x", At: now.Add(-2 * time.Hour).UnixMilli(), OK: false})
+	_ = l.Append(checkin.Entry{AccountID: "x", Day: "2026-12-27", At: now.Add(-1 * time.Hour).UnixMilli(), OK: true})
+	_ = l.Append(checkin.Entry{AccountID: "x", Day: "2026-12-26", At: now.Add(-25 * time.Hour).UnixMilli(), OK: true})
+	_ = l.Append(checkin.Entry{AccountID: "x", Day: "2026-12-25", At: now.Add(-40 * time.Hour).UnixMilli(), OK: true})
+	_ = l.Append(checkin.Entry{AccountID: "x", Day: "2026-12-23", At: now.Add(-60 * time.Hour).UnixMilli(), OK: true})
+	_ = l.Append(checkin.Entry{AccountID: "y", Day: "2026-12-27", At: now.Add(-1 * time.Hour).UnixMilli(), OK: true})
+	_ = l.Append(checkin.Entry{AccountID: "x", Day: "2026-12-27", At: now.Add(-2 * time.Hour).UnixMilli(), OK: false})
 
 	if got := l.Count48h("x", now); got != 3 {
 		t.Fatalf("Count48h: want 3 (只在 48h 内且 OK), got %d", got)
@@ -91,6 +91,22 @@ func TestLogCount48h(t *testing.T) {
 	}
 	if got := l.Count48h("none", now); got != 0 {
 		t.Fatalf("Count48h(none): want 0, got %d", got)
+	}
+}
+
+// 同一北京时间自然日内的多次成功（包括 Already 重复手动签到）只能算一天；
+// N/2 不能因为重复点击或自动+手动叠加而虚高。
+func TestLogCount48hDedupesSameDay(t *testing.T) {
+	dir := t.TempDir()
+	l := checkin.OpenLog(filepath.Join(dir, "log.json"))
+	now := time.Now()
+	_ = l.Append(checkin.Entry{AccountID: "x", Day: "2026-12-27", At: now.Add(-1 * time.Hour).UnixMilli(), OK: true})
+	_ = l.Append(checkin.Entry{AccountID: "x", Day: "2026-12-27", At: now.Add(-50 * time.Minute).UnixMilli(), OK: true, Already: true})
+	_ = l.Append(checkin.Entry{AccountID: "x", Day: "2026-12-27", At: now.Add(-40 * time.Minute).UnixMilli(), OK: true, Already: true})
+	_ = l.Append(checkin.Entry{AccountID: "x", Day: "2026-12-26", At: now.Add(-25 * time.Hour).UnixMilli(), OK: true})
+	_ = l.Append(checkin.Entry{AccountID: "x", Day: "2026-12-26", At: now.Add(-24 * time.Hour).UnixMilli(), OK: true})
+	if got := l.Count48h("x", now); got != 2 {
+		t.Fatalf("Count48h duplicate/Already entries: want 2 distinct days, got %d", got)
 	}
 }
 
