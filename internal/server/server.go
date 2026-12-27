@@ -1038,11 +1038,26 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			return
 		}
 		var body struct {
-			Site string `json:"site"`
+			Site      string `json:"site"`
+			AccountID string `json:"accountId"`
 		}
 		_ = httputil.ReadJSON(r, &body)
-		poolSite := config.NormalizeSite(strutil.First(body.Site, s.Svc.ActivePoolSite()))
-		result := billing.RunPoolCheckin(r.Context(), s.Svc.Provider, store, s.Svc.Config(), poolSite)
+		var result billing.CheckinBatchResult
+		if strings.TrimSpace(body.AccountID) != "" {
+			var err error
+			result, err = billing.RunAccountCheckin(r.Context(), s.Svc.Provider, store, s.Svc.Config(), body.AccountID)
+			if err != nil {
+				code := http.StatusBadRequest
+				if errors.Is(err, billing.ErrCheckinAccountNotFound) {
+					code = http.StatusNotFound
+				}
+				httputil.WriteJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+		} else {
+			poolSite := config.NormalizeSite(strutil.First(body.Site, s.Svc.ActivePoolSite()))
+			result = billing.RunPoolCheckin(r.Context(), s.Svc.Provider, store, s.Svc.Config(), poolSite)
+		}
 		// 手动签到也写结果日志：否则用户点完「每日签到」后徽章仍显示「未签到」，
 		// 前端看不出这一轮到底成没成。
 		s.recordCheckinBatch(result)
@@ -1157,6 +1172,9 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		return
 	// 每账号自动签到：总开关写 .env，规则写 proxy-checkin.json，保存后立即生效。
 	case path == "/direct-admin/api/checkin-config" && r.Method == http.MethodGet:
+		if err := s.Checkin.SyncDomesticRules(); err != nil && s.Svc != nil && s.Svc.Log != nil {
+			s.Svc.Log.Warn("checkin: 同步国内账号规则失败", "error", err)
+		}
 		store, err := s.Checkin.Rules()
 		if err != nil {
 			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
@@ -1820,6 +1838,11 @@ func (s *Server) summarizeStore(store accounts.Store, path string) accounts.Stor
 func (s *Server) injectCheckinSummary(payload *accounts.StoreSummary) {
 	if payload == nil || s.Checkin == nil {
 		return
+	}
+	// 账号新增/导入后状态接口会立刻走到这里：顺手把国内账号自动加入自动签到规则并落盘，
+	// 这样用户加入账号后无需再去签到页手动勾选保存。
+	if err := s.Checkin.SyncDomesticRules(); err != nil && s.Svc != nil && s.Svc.Log != nil {
+		s.Svc.Log.Warn("checkin: 同步国内账号规则失败", "error", err)
 	}
 	logStore := s.Checkin.Log()
 	if logStore == nil {

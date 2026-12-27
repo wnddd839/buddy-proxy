@@ -48,6 +48,7 @@ type Runner struct {
 	growthKick      chan struct{}
 	growthStatePath string
 	growthMu        sync.Mutex
+	rulesSyncMu     sync.Mutex
 }
 
 // NewRunner 装配调度器。results 为 nil 时退化成「不落盘」，
@@ -111,10 +112,18 @@ func (r *Runner) SetAuto(enabled bool) error {
 // 上游 todayCheckedIn / code=10001 负责幂等。
 func (r *Runner) Run(ctx context.Context) {
 	go r.runGrowth(ctx)
+	if err := r.SyncDomesticRules(); err != nil {
+		r.log.Warn("checkin: 同步国内账号规则失败", "error", err)
+	}
 	last := time.Now()
 	for {
 		if ctx.Err() != nil {
 			return
+		}
+		// 账号池可能被外部导入/登录流程修改；每轮唤醒都补齐新国内账号，
+		// 让它无需用户手动勾选即可进入自动签到。
+		if err := r.SyncDomesticRules(); err != nil {
+			r.log.Warn("checkin: 同步国内账号规则失败", "error", err)
 		}
 		// 先算「下一个到点时刻」；没有规则就退化成 20 秒轮询（等待规则被添加）。
 		next, ok := r.nextDueAt(last)

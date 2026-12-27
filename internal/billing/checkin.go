@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -61,6 +62,13 @@ type CheckinSummary struct {
 	Unsupported int `json:"unsupported,omitzero"`
 	Failed      int `json:"failed,omitzero"`
 }
+
+var (
+	// ErrCheckinAccountNotFound 表示单账号手动签到时找不到该账号。
+	ErrCheckinAccountNotFound = errors.New("checkin account not found")
+	// ErrCheckinAccountUnavailable 表示账号已禁用或缺少凭据。
+	ErrCheckinAccountUnavailable = errors.New("checkin account unavailable")
+)
 
 func CheckinNoteForSite(site string) string {
 	if config.NormalizeSite(site) == "global" {
@@ -226,6 +234,31 @@ func RunPoolCheckin(ctx context.Context, client *provider.Client, store accounts
 		out.Note = siteLabelForEmptyNote(poolSite) + "号池没有可签到的启用账号。"
 	}
 	return out
+}
+
+// RunAccountCheckin 手动签到单个账号（国内/国际均可，不受自动签到站点限制）。
+// 返回与批量接口一致的 CheckinBatchResult(单条结果)，便于前端复用同一套渲染/落日志。
+func RunAccountCheckin(ctx context.Context, client *provider.Client, store accounts.Store, cfg config.Config, accountID string) (CheckinBatchResult, error) {
+	accountID = strings.TrimSpace(accountID)
+	var account *accounts.Account
+	for i := range store.Accounts {
+		if store.Accounts[i].ID == accountID {
+			account = &store.Accounts[i]
+			break
+		}
+	}
+	if account == nil {
+		return CheckinBatchResult{}, fmt.Errorf("%w: %s", ErrCheckinAccountNotFound, accountID)
+	}
+	if !account.Enabled || !accounts.HasCredentials(*account) {
+		return CheckinBatchResult{}, fmt.Errorf("%w: %s", ErrCheckinAccountUnavailable, accountID)
+	}
+	site := config.NormalizeSite(strutil.First(account.Site, cfg.Site, "domestic"))
+	out := CheckinBatchResult{OK: true, PoolSite: site, Note: CheckinNoteForSite(site)}
+	reqCtx, cancel := context.WithTimeout(ctx, checkinRequestTimeout)
+	defer cancel()
+	out.add(DailyCheckinForAccount(reqCtx, client, *account, cfg))
+	return out, nil
 }
 
 // add appends a per-account result and folds it into the batch summary.

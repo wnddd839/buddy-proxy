@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, FileText, RefreshCw, Sparkles } from 'lucide-react';
 import type {
   AccountSummary,
@@ -6,6 +6,7 @@ import type {
   CheckinLogEntry,
   CheckinMode,
   CheckinRule,
+  PoolCheckinResult,
 } from '@/types/api';
 import {
   inferCheckinMode,
@@ -25,7 +26,6 @@ import { Button } from '@/components/ui/Button';
 import { Card, EmptyState, PageHeader, StatCard } from '@/components/ui/Card';
 import { ScopeNote } from '@/components/ui/ScopeNote';
 import { DirtySaveBar } from '@/components/ui/DirtySaveBar';
-import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { SlideDrawer } from '@/components/ui/SlideDrawer';
 import { StatusBadge } from '@/components/ui/StatusBadge';
 
@@ -34,9 +34,8 @@ interface CheckinPageProps {
   config: CheckinConfigPayload | null;
   loadError: string;
   onConfigSaved: (next: CheckinConfigPayload) => void;
+  onRefreshStatus?: () => Promise<void> | void;
 }
-
-type SiteFilter = '' | 'domestic' | 'global';
 
 interface DraftConfig {
   auto: boolean;
@@ -55,27 +54,24 @@ function normalizeRulesForAccounts(
   const byId = new Map<string, CheckinRule>();
   for (const r of existingRules) byId.set(r.accountId, r);
 
-  const accountIds = new Set(accounts.map((a) => a.id));
-  const merged: CheckinRule[] = accounts.map((a) => {
-    const r = byId.get(a.id);
-    if (!r) {
-      return { accountId: a.id, enabled: false, mode: 'human', start: '', end: '', offset: 0 };
-    }
-    return {
-      accountId: a.id,
-      enabled: !!r.enabled,
-      mode: inferCheckinMode(r),
-      start: r.start || '',
-      end: r.end || '',
-      offset: Number(r.offset || 0),
-    };
-  });
-
-  // 保留不在当前列表但原配置中存在的规则，避免意外丢失
-  for (const r of existingRules) {
-    if (!accountIds.has(r.accountId)) merged.push(r);
-  }
-  return merged;
+  // 自动签到只支持国内站；国际站账号不进入自动签到可勾选列表。
+  // 新加入的国内账号默认启用并自动保存，不需要用户再手动勾选。
+  return accounts
+    .filter((a) => normalizeSite(a.site) === 'domestic')
+    .map((a) => {
+      const r = byId.get(a.id);
+      if (!r) {
+        return { accountId: a.id, enabled: true, mode: 'human', start: '', end: '', offset: 0 };
+      }
+      return {
+        accountId: a.id,
+        enabled: !!r.enabled,
+        mode: inferCheckinMode(r),
+        start: r.start || '',
+        end: r.end || '',
+        offset: Number(r.offset || 0),
+      };
+    });
 }
 
 export function CheckinPage({
@@ -83,15 +79,17 @@ export function CheckinPage({
   config,
   loadError,
   onConfigSaved,
+  onRefreshStatus,
 }: CheckinPageProps) {
   const { showToast } = useToast();
-  const [siteFilter, setSiteFilter] = useState<SiteFilter>('');
   const [draft, setDraft] = useState<DraftConfig | null>(null);
   const [savedSnapshot, setSavedSnapshot] = useState('');
+  const savedSnapshotRef = useRef('');
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [justSaved, setJustSaved] = useState(false);
   const [presetValue, setPresetValue] = useState('');
+  const [checkinBusyId, setCheckinBusyId] = useState('');
 
   // 48h 审计日志抽屉
   const [logOpen, setLogOpen] = useState(false);
@@ -113,10 +111,18 @@ export function CheckinPage({
     const snap = JSON.stringify(normalized);
     setDraft((prev) => {
       if (!prev) {
+        savedSnapshotRef.current = snap;
         setSavedSnapshot(snap);
         return normalized;
       }
-      // 如果账号列表变化，把新增账号补进草稿，但不覆盖用户正在编辑的规则
+      // 没有未保存修改时，跟随服务端配置刷新（例如新账号已被后端自动写入规则）；
+      // 有未保存修改时只把新账号补进草稿，不覆盖用户正在编辑的规则。
+      const clean = savedSnapshotRef.current !== '' && JSON.stringify(prev) === savedSnapshotRef.current;
+      if (clean) {
+        savedSnapshotRef.current = snap;
+        setSavedSnapshot(snap);
+        return normalized;
+      }
       const nextRules = normalizeRulesForAccounts(prev.rules, accounts);
       return { ...prev, rules: nextRules };
     });
@@ -127,17 +133,15 @@ export function CheckinPage({
     return JSON.stringify(draft) !== savedSnapshot;
   }, [draft, savedSnapshot]);
 
-  const siteById = useMemo(() => {
-    const m: Record<string, string> = {};
-    for (const a of accounts) m[a.id] = normalizeSite(a.site);
-    return m;
-  }, [accounts]);
-
-  // 当前站点过滤下的可见账号（列表与统计真正保持一致！）
-  const visibleAccounts = useMemo(() => {
-    if (!siteFilter) return accounts;
-    return accounts.filter((a) => normalizeSite(a.site) === siteFilter);
-  }, [accounts, siteFilter]);
+  // 自动签到仅支持国内站；国际站账号单独进入下方手动签到区。
+  const domesticAccounts = useMemo(
+    () => accounts.filter((a) => normalizeSite(a.site) === 'domestic'),
+    [accounts],
+  );
+  const globalAccounts = useMemo(
+    () => accounts.filter((a) => normalizeSite(a.site) === 'global'),
+    [accounts],
+  );
 
   // 今日结果用已保存的规则统计，不随尚未保存的草稿变动。
   const summary = useMemo(() => {
@@ -145,20 +149,16 @@ export function CheckinPage({
     let done = 0;
     let none = 0;
     let failed = 0;
-    for (const a of visibleAccounts) {
+    for (const a of domesticAccounts) {
       if (!a.enabled || !scheduled.has(a.id)) continue;
       const st = a.checkinToday || 'none';
       if (st === 'done' || st === 'already') done++;
       else if (st === 'failed') failed++;
       else none++;
     }
-    const enabledRules = (draft?.rules || []).filter((r) => {
-      if (!r.enabled) return false;
-      if (!siteFilter) return true;
-      return siteById[r.accountId] === siteFilter;
-    }).length;
+    const enabledRules = (draft?.rules || []).filter((r) => r.enabled).length;
     return { done, none, failed, enabledRules };
-  }, [visibleAccounts, config, draft, siteFilter, siteById]);
+  }, [domesticAccounts, config, draft]);
 
   // 24h 时间轴分布点（优先用服务端 checkinNextAt，其次用草稿固定/窗口中心时刻）
   const timelinePoints = useMemo(() => {
@@ -174,7 +174,7 @@ export function CheckinPage({
       detail: string;
     }> = [];
 
-    for (const a of visibleAccounts) {
+    for (const a of domesticAccounts) {
       if (!a.enabled) continue;
       const r = ruleById.get(a.id);
       const st = a.checkinToday || 'none';
@@ -223,7 +223,7 @@ export function CheckinPage({
       }
     }
     return points.sort((x, y) => x.minute - y.minute);
-  }, [visibleAccounts, draft]);
+  }, [domesticAccounts, draft]);
 
   const updateRule = (accountId: string, patch: Partial<CheckinRule>) => {
     setJustSaved(false);
@@ -238,7 +238,7 @@ export function CheckinPage({
   };
 
   const setAllVisibleEnabled = (enabled: boolean) => {
-    const targetIds = new Set(visibleAccounts.map((a) => a.id));
+    const targetIds = new Set(domesticAccounts.map((a) => a.id));
     setJustSaved(false);
     setDraft((prev) => {
       if (!prev) return prev;
@@ -252,13 +252,13 @@ export function CheckinPage({
   const applyPreset = (v: string) => {
     setPresetValue('');
     if (!v || !draft) return;
-    const targetIds = visibleAccounts.map((a) => a.id);
+    const targetIds = domesticAccounts.map((a) => a.id);
     if (!targetIds.length) {
-      showToast('当前范围没有账号', 'error');
+      showToast('还没有国内站账号', 'error');
       return;
     }
     const targetSet = new Set(targetIds);
-    const scopeLabel = siteFilter ? siteLabel(siteFilter) : '全部';
+    const scopeLabel = '国内站';
 
     if (v === 'spread') {
       const winStart = 8 * 60;
@@ -329,6 +329,7 @@ export function CheckinPage({
         body: JSON.stringify(draft),
       });
       const nextSnap = JSON.stringify(draft);
+      savedSnapshotRef.current = nextSnap;
       setSavedSnapshot(nextSnap);
       setJustSaved(true);
       onConfigSaved({ ...draft, ok: true });
@@ -344,9 +345,40 @@ export function CheckinPage({
 
   const handleReset = () => {
     if (!savedSnapshot) return;
+    savedSnapshotRef.current = savedSnapshot;
     setDraft(JSON.parse(savedSnapshot) as DraftConfig);
     setSaveError('');
     setJustSaved(false);
+  };
+
+  const handleSingleCheckin = async (account: AccountSummary) => {
+    if (checkinBusyId) return;
+    setCheckinBusyId(account.id);
+    try {
+      const data = await apiRequest<PoolCheckinResult>('/direct-admin/api/codebuddy/checkin', {
+        method: 'POST',
+        body: JSON.stringify({ accountId: account.id }),
+      });
+      const item = (data.results || [])[0];
+      const name = item?.label || account.label || account.id || '账号';
+      if (item) {
+        const msg = !item.supported
+          ? item.message || '不支持签到'
+          : item.ok
+            ? item.alreadyCheckedIn
+              ? '今日已签到'
+              : item.message || `签到成功 +${item.rewardCredits || 0} 积分`
+            : item.message || '签到失败';
+        showToast(`${name}：${msg}`, item.ok ? 'success' : 'error');
+      } else {
+        showToast(data.note || '未返回签到结果', data.ok ? 'success' : 'error');
+      }
+      await onRefreshStatus?.();
+    } catch (e: unknown) {
+      showToast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setCheckinBusyId('');
+    }
   };
 
   const openLogDrawer = async () => {
@@ -397,7 +429,7 @@ export function CheckinPage({
     <div id="tab-checkin" className="ds-page-enter space-y-5">
       <PageHeader
         title="自动签到与错峰调度"
-        subtitle="统一按北京时间执行；启动不补签，错过等次日。范围过滤同步作用于统计、时间轴与下方列表，保存时始终持久化两站全部规则。"
+        subtitle="自动签到仅支持国内站账号；新加入的国内账号会自动启用并保存规则，启动不补签、错过等次日。国际站账号不支持自动签到，可在页面底部逐个手动签到。"
         actions={
           <>
             <span
@@ -435,22 +467,15 @@ export function CheckinPage({
 
       <ScopeNote>
         口径：统计按北京时间自然日；「规则数」是本地草稿，不是已生效配置；
-        保存始终包含两站全部规则，范围过滤只影响统计与批量操作。
-            </ScopeNote>
+        自动签到仅覆盖国内站账号，保存只持久化国内站规则；国际站账号请用下方手动签到。
+      </ScopeNote>
 
-      {/* 范围切换 + 4 格统计 */}
+      {/* 范围说明 + 4 格统计 */}
       <div className="flex items-center justify-between flex-wrap gap-3">
-        <SegmentedControl<SiteFilter>
-          id="checkinSiteSeg"
-          ariaLabel="签到统计范围"
-          value={siteFilter}
-          onChange={setSiteFilter}
-          options={[
-            { value: '', label: '全部站点', dataAttrs: { 'data-cksite': '' } },
-            { value: 'domestic', label: '国内站', dataAttrs: { 'data-cksite': 'domestic' } },
-            { value: 'global', label: '国际站', dataAttrs: { 'data-cksite': 'global' } },
-          ]}
-        />
+        <div className="flex items-center gap-2 text-xs text-[var(--fg-2)] flex-wrap">
+          <StatusBadge tone="info">自动签到 · 国内站</StatusBadge>
+          <span>新加入的国内账号会自动勾选并保存；国际站账号仅支持手动签到。</span>
+        </div>
         {draft?.auto && totalEnabledDraft === 0 && (
           <StatusBadge tone="warn">
             ⚠ 总开关已开启但尚未勾选任何账号，当前不会自动签到
@@ -683,7 +708,7 @@ export function CheckinPage({
         <div className="px-4 py-3 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2.5 bg-[var(--surface-2)]/50">
           <div className="text-sm font-medium text-[var(--fg)] flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-[var(--fg-2)]" />
-            逐账号排程规则（{visibleAccounts.length}）
+            国内站自动签到排程（{domesticAccounts.length}）
           </div>
           <div className="flex items-center gap-2 flex-wrap">
             <Button
@@ -726,15 +751,15 @@ export function CheckinPage({
         </div>
 
         <div id="checkinRules" className="divide-y divide-[var(--border)]">
-          {!visibleAccounts.length ? (
+          {!domesticAccounts.length ? (
             <div className="p-6">
               <EmptyState
-                title={accounts.length ? '当前站点过滤下没有账号' : '账号池还没有账号'}
-                description="先去「账号池与授权」添加账号，即可在此配置每账号独立的自动签到排程。"
+                title="账号池还没有国内站账号"
+                description="自动签到仅支持国内站账号；去「账号池与授权」添加国内账号后会自动启用并保存规则。国际站账号请在下方手动签到。"
               />
             </div>
           ) : (
-            visibleAccounts.map((a) => {
+            domesticAccounts.map((a) => {
               const r = ruleMap.get(a.id) || {
                 accountId: a.id,
                 enabled: false,
@@ -841,11 +866,62 @@ export function CheckinPage({
         </div>
       </Card>
 
+      {/* 国际站手动签到：不进自动签到列表，但支持账号级单账号手动签到 */}
+      <Card className="p-4 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-medium text-[var(--fg)] m-0">国际站手动签到</h2>
+            <p className="text-xs text-[var(--fg-3)] mt-1 m-0 leading-relaxed">
+              国际站账号不支持自动签到，因此不在上方可勾选列表中；需要时在这里逐账号手动签到，每次只签当前账号。
+            </p>
+          </div>
+          <StatusBadge tone="neutral">手动 · {globalAccounts.length} 个账号</StatusBadge>
+        </div>
+        {!globalAccounts.length ? (
+          <div className="text-xs text-[var(--fg-3)]">账号池里还没有国际站账号。</div>
+        ) : (
+          <div className="divide-y divide-[var(--border)]">
+            {globalAccounts.map((a) => {
+              const st = a.checkinToday || 'none';
+              const done = st === 'done' || st === 'already';
+              const failed = st === 'failed';
+              return (
+                <div
+                  key={a.id}
+                  data-id={a.id}
+                  className="checkin-manual-row py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+                >
+                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                    <span className="font-medium text-[var(--fg)]">{a.label || a.id}</span>
+                    <StatusBadge tone={done ? 'ok' : failed ? 'err' : 'neutral'}>
+                      {done ? '今日已签' : failed ? '今日失败' : '今日未签'}
+                    </StatusBadge>
+                    <span className="text-[11px] ds-mono text-[var(--fg-3)]">
+                      48h {Number(a.checkinCount48h || 0)}/2
+                    </span>
+                    {!a.enabled && <StatusBadge tone="neutral">已禁用</StatusBadge>}
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    loading={checkinBusyId === a.id}
+                    disabled={!!checkinBusyId || saving}
+                    onClick={() => handleSingleCheckin(a)}
+                  >
+                    立即签到
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Card>
+
       <DirtySaveBar
         visible={isDirty}
         saving={saving}
         message="自动签到配置有未保存的更改"
-        subMessage="保存将同时持久化国内与国际两站规则并立即生效"
+        subMessage="保存将持久化国内站自动签到规则并立即生效"
         onReset={handleReset}
         onSave={handleSave}
       />

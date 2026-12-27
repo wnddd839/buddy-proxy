@@ -262,7 +262,7 @@ describe('口径说明（旧 internal/admin/panel_semantics_test.go / panel_sema
       [pool, '快照 6 小时内有效'],
       [checkin, '北京时间'],
       [checkin, '本地草稿'],
-      [checkin, '保存始终包含两站全部规则'],
+      [checkin, '自动签到仅覆盖国内站账号'],
       [client, '并列的三个端点'],
       [models, '本页三块<strong>互不依赖</strong>'],
       [models, '从两个站各拉一份'],

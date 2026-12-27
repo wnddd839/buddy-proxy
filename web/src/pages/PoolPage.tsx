@@ -403,12 +403,37 @@ export function PoolPage({
   // 单账号操作
   const handleAccountAction = async (
     account: AccountSummary,
-    action: 'test' | 'usage' | 'toggle' | 'refresh' | 'delete',
+    action: 'test' | 'usage' | 'checkin' | 'toggle' | 'refresh' | 'delete',
   ) => {
     setOpenMenuId(null);
     const key = `${account.id}:${action}`;
     setBusyAction(key);
     try {
+      if (action === 'checkin') {
+        const res = await apiRequest<PoolCheckinResult>('/direct-admin/api/codebuddy/checkin', {
+          method: 'POST',
+          body: JSON.stringify({ accountId: account.id }),
+        });
+        const item = (res.results || [])[0];
+        const name = item?.label || account.label || account.id || '账号';
+        if (item) {
+          const msg = !item.supported
+            ? item.message || '不支持签到'
+            : item.ok
+              ? item.alreadyCheckedIn
+                ? '今日已签到'
+                : item.message || `签到成功 +${item.rewardCredits || 0} 积分`
+              : item.message || '签到失败';
+          showToast(`${name}：${msg}`, item.ok ? 'success' : 'error');
+        } else if (res.note) {
+          showToast(res.note, res.ok ? 'success' : 'error');
+        }
+        if (item?.ok && !item.alreadyCheckedIn) {
+          await onFetchAccountUsage(account.id, true);
+        }
+        await onRefreshStatus();
+        return;
+      }
       if (action === 'usage') {
         await onFetchAccountUsage(account.id, false);
         return;
@@ -1217,6 +1242,14 @@ export function PoolPage({
                             <Button
                               variant="ghost"
                               size="xs"
+                              loading={busyAction === `${a.id}:checkin`}
+                              onClick={() => handleAccountAction(a, 'checkin')}
+                            >
+                              签到
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="xs"
                               loading={busyAction === `${a.id}:test`}
                               onClick={() => handleAccountAction(a, 'test')}
                             >
@@ -1336,6 +1369,13 @@ export function PoolPage({
                           onClick={(e) => e.stopPropagation()}
                           className="absolute right-0 top-full mt-1.5 z-30 w-36 py-1 rounded-[var(--radius-sm)] bg-[var(--surface)] border border-[var(--border-strong)] shadow-[var(--shadow-lg)] flex flex-col text-xs"
                         >
+                          <button
+                            type="button"
+                            onClick={() => handleAccountAction(a, 'checkin')}
+                            className="px-3 py-1.5 text-left text-[var(--fg-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer"
+                          >
+                            立即签到
+                          </button>
                           <button
                             type="button"
                             onClick={() => handleAccountAction(a, 'toggle')}

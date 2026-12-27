@@ -441,6 +441,18 @@ function ConsoleApp() {
   );
   const concurrency = useMemo(() => summarizeConcurrency(concurrencyRaw), [concurrencyRaw]);
   const allAccounts = status?.accounts?.accounts || [];
+  const accountIdsKey = useMemo(() => allAccounts.map((a) => a.id).sort().join('|'), [allAccounts]);
+
+  // 账号新增/导入后，后端会自动给国内账号写入默认启用的签到规则；账号集合变化时
+  // 重新拉一次签到配置，让签到页拿到最新规则（不显示虚假的「未保存」状态）。
+  useEffect(() => {
+    apiRequest<CheckinConfigPayload>('/direct-admin/api/checkin-config')
+      .then((d) => {
+        setCheckinConfig(d);
+        setCheckinLoadError('');
+      })
+      .catch((e: unknown) => setCheckinLoadError(e instanceof Error ? e.message : String(e)));
+  }, [accountIdsKey]);
 
   const { healthOk, healthText, healthTitle } = useMemo(() => {
     if (statusError) {
@@ -568,6 +580,7 @@ function ConsoleApp() {
             config={checkinConfig}
             loadError={checkinLoadError}
             onConfigSaved={(next) => setCheckinConfig(next)}
+            onRefreshStatus={() => refreshStatus(false)}
           />
         )}
 
