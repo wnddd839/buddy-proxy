@@ -57,6 +57,16 @@ func main() {
 	}
 	srv := server.New(cfg, svc)
 	go srv.Checkin.Run(watchCtx)
+	// 启动后后台预热两站公开模型目录：既填充 60s 缓存，也建立公开模型名
+	// → 真实上游 ID 的别名映射（如 hy4.1-flash-free → hy4.1-flash），
+	// 避免进程刚重启时首个使用规范公开名的请求还没拿到映射。
+	go func() {
+		warmCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		for _, site := range []string{"domestic", "global"} {
+			_, _ = svc.ListModelsForSite(warmCtx, site, false)
+		}
+	}()
 
 	printStartupBanner(cfg, generatedKey)
 	logger.Debug("codebuddy proxy starting",
