@@ -17,6 +17,15 @@ type contentCaptureTransport struct {
 }
 
 func (transport *contentCaptureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// 模型编目/余额等 GET 请求没有聊天 body：直接返回 404，让调用方按最佳努力回落。
+	if req.Body == nil || req.Method != http.MethodPost || !strings.Contains(req.URL.Path, "chat/completions") {
+		return &http.Response{
+			StatusCode: http.StatusNotFound,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":"not found"}`)),
+			Request:    req,
+		}, nil
+	}
 	var body struct {
 		Messages []map[string]any `json:"messages"`
 	}

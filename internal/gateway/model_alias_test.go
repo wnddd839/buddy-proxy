@@ -368,3 +368,20 @@ func TestInvalidateModelsCacheClearsAliasesAndFreeMap(t *testing.T) {
 		t.Fatalf("invalidation must clear alias map, got %q", got)
 	}
 }
+
+func TestModelAliasMergeKeepsExistingOnPartialCatalog(t *testing.T) {
+	svc := &Service{}
+	yes := true
+	svc.storeModelAliasesFor("global", "codebuddy", []models.Model{{ID: "deepseek-v4.1-flash-free", ModelID: "deepseek-v4.1-flash-free", UpstreamID: "deepseek-v4.1-flash", Free: &yes}})
+	// 模拟暂时/局部编目（缺少旧模型）不应抹掉已有别名映射。
+	svc.storeModelAliasesFor("global", "codebuddy", []models.Model{{ID: "other-model", ModelID: "other-model", UpstreamID: "other-raw"}})
+	if got := svc.resolveUpstreamModelFor("global", "codebuddy", "deepseek-v4.1-flash-free"); got != "deepseek-v4.1-flash" {
+		t.Fatalf("existing alias lost after partial catalog: got %q", got)
+	}
+	if got := svc.resolveUpstreamModelFor("global", "codebuddy", "other-model"); got != "other-raw" {
+		t.Fatalf("new alias not stored: got %q", got)
+	}
+	if svc.isFreeModelFor("global", "codebuddy", "deepseek-v4.1-flash-free") {
+		t.Fatal("partial catalog should fail closed on free table (not present)")
+	}
+}

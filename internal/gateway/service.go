@@ -143,6 +143,7 @@ type Service struct {
 	modelAliases   map[string]map[string]string
 	modelFree      map[string]map[string]bool
 	modelFreeAt    map[string]int64
+	modelMissAt    map[string]int64
 	Pins           *sessionpin.Table
 	// Conversations 让钉住的会话在账号不变时复用上游 X-Conversation-ID。
 	Conversations *sessionpin.ConversationTable
@@ -854,8 +855,13 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 	}
 	site := s.requestSite(opts)
 	product := s.ActiveProduct()
+	// 带 -free 的规范公开名可能不是上游真实 ID：必须先兜底刷新编目/别名，
+	// 再解析公开名→上游真实 ID；否则冷启动/切换后首次请求会把公开名原样发上游报 11102。
+	freeModel := s.isFreeModelFor(site, product, opts.Model)
+	if strings.HasSuffix(strings.TrimSpace(opts.Model), "-free") {
+		freeModel = s.modelIsFreeWithRefresh(ctx, site, product, opts.Model)
+	}
 	opts.UpstreamModel = s.resolveUpstreamModelFor(site, product, opts.Model)
-	freeModel := s.modelIsFreeWithRefresh(ctx, site, product, opts.Model)
 	pinKey := SessionPinKey(opts.SessionKey, site)
 	if opts.AccountID == "" && pinKey != "" {
 		if id, ok := s.Pins.Lookup(pinKey); ok && !slices.Contains(opts.ExcludeIDs, id) {
@@ -1802,6 +1808,7 @@ func (s *Service) invalidateModelsCache() {
 	s.modelAliases = map[string]map[string]string{}
 	s.modelFree = map[string]map[string]bool{}
 	s.modelFreeAt = map[string]int64{}
+	s.modelMissAt = map[string]int64{}
 	s.modelAliasesMu.Unlock()
 }
 

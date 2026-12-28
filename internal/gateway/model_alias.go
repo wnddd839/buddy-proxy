@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"time"
 
@@ -54,7 +55,17 @@ func (s *Service) storeModelAliasesFor(site, product string, list []models.Model
 	if s.modelFreeAt == nil {
 		s.modelFreeAt = map[string]int64{}
 	}
-	s.modelAliases[scope] = aliases
+	// 合并而不是覆盖别名表：一次暂时/局部编目（例如桌面 /v3/config 失败回落）
+	// 不应把仍可用的公开名→上游 ID 映射整表抹掉；新编目覆盖同 ID 映射。
+	mergedAliases := aliases
+	if prev := s.modelAliases[scope]; len(prev) > 0 {
+		mergedAliases = maps.Clone(prev)
+		for k, v := range aliases {
+			mergedAliases[k] = v
+		}
+	}
+	s.modelAliases[scope] = mergedAliases
+	// 免费表仍整体替换（配合 5min TTL fail-closed），避免已结束的限免继续豁免。
 	s.modelFree[scope] = free
 	s.modelFreeAt[scope] = time.Now().UnixNano()
 	s.modelAliasesMu.Unlock()
@@ -109,22 +120,49 @@ func (s *Service) freeStatusFresh(site, product string) bool {
 	return at > 0 && time.Since(time.Unix(0, at)) <= modelFreeTTL
 }
 
-// modelIsFreeWithRefresh 是请求热路径的免费判定：命中直接返回；冷启动/过期时
-// 仅对带 -free 公开后缀的模型做一次有界同步编目刷新（后缀仅用于触发刷新，
-// 是否免费仍以编目权威分类为准，不信任后缀本身）。
+// modelIsFreeWithRefresh 是请求热路径的免费判定与编目兜底刷新：
+//   - 冷启动/切换站点产品/免费表过期（!freeStatusFresh）时，任何模型都先做一次
+//     有界同步编目刷新，确保调用方随后能解析公开名→真实上游 ID；
+//   - 免费表新鲜但带 -free 的公开模型查不到时，强制 fresh=1 回源一次（按模型
+//     30s 节流），避免暂时/局部编目缺失导致把公开名直接发给上游报 11102。
+//
+// 后缀只用于触发刷新，是否免费仍以编目权威分类为准。
 func (s *Service) modelIsFreeWithRefresh(ctx context.Context, site, product, model string) bool {
+	model = strings.TrimSpace(model)
 	if s.isFreeModelFor(site, product, model) {
 		return true
 	}
-	if s.freeStatusFresh(site, product) || !strings.HasSuffix(strings.TrimSpace(model), "-free") {
+	if !strings.HasSuffix(model, "-free") {
 		return false
+	}
+	forceFresh := false
+	if s.freeStatusFresh(site, product) {
+		if !s.allowFreeMissRefresh(site, product, model) {
+			return false
+		}
+		forceFresh = true
 	}
 	refreshCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if _, err := s.ListModelsForSite(refreshCtx, site, false); err != nil {
+	if _, err := s.ListModelsForSite(refreshCtx, site, forceFresh); err != nil {
 		return false
 	}
 	return s.isFreeModelFor(site, product, model)
+}
+
+func (s *Service) allowFreeMissRefresh(site, product, model string) bool {
+	key := modelCatalogScope(site, product) + "\x1e" + strings.TrimSpace(model)
+	now := time.Now().UnixNano()
+	s.modelAliasesMu.Lock()
+	defer s.modelAliasesMu.Unlock()
+	if s.modelMissAt == nil {
+		s.modelMissAt = map[string]int64{}
+	}
+	if last := s.modelMissAt[key]; last > 0 && time.Since(time.Unix(0, last)) < 30*time.Second {
+		return false
+	}
+	s.modelMissAt[key] = now
+	return true
 }
 
 // resolveUpstreamModel 把公开目录模型名翻译成实际发给上游的模型 ID。
