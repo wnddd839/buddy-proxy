@@ -142,6 +142,7 @@ type Service struct {
 	modelAliasesMu sync.RWMutex
 	modelAliases   map[string]map[string]string
 	modelFree      map[string]map[string]bool
+	modelFreeAt    map[string]int64
 	Pins           *sessionpin.Table
 	// Conversations 让钉住的会话在账号不变时复用上游 X-Conversation-ID。
 	Conversations *sessionpin.ConversationTable
@@ -852,8 +853,9 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 		opts.SessionKey, opts.SessionKeySource = sessionpin.Key(nil, "", opts.Messages)
 	}
 	site := s.requestSite(opts)
-	opts.UpstreamModel = s.resolveUpstreamModel(site, opts.Model)
-	freeModel := s.isFreeModel(site, opts.Model)
+	product := s.ActiveProduct()
+	opts.UpstreamModel = s.resolveUpstreamModelFor(site, product, opts.Model)
+	freeModel := s.modelIsFreeWithRefresh(ctx, site, product, opts.Model)
 	pinKey := SessionPinKey(opts.SessionKey, site)
 	if opts.AccountID == "" && pinKey != "" {
 		if id, ok := s.Pins.Lookup(pinKey); ok && !slices.Contains(opts.ExcludeIDs, id) {
@@ -1727,7 +1729,7 @@ func (s *Service) listModelsForSite(ctx context.Context, activeSite string, fres
 	cacheKey := strings.Join([]string{activeSite, product, account.ID, site, baseURL, internet, account.Proxy}, "|")
 	if !fresh {
 		if cached, ok := s.cachedModels(cacheKey); ok {
-			s.noteModelCatalog(site, cached)
+			s.noteModelCatalogFor(site, product, cached)
 			return cached, nil
 		}
 	}
@@ -1760,7 +1762,7 @@ func (s *Service) listModelsForSite(ctx context.Context, activeSite string, fres
 		return out, nil
 	})
 	// 缓存命中路径也要写一次：进程刚启动时快照为空，而缓存可能已在。
-	s.noteModelCatalog(site, listed)
+	s.noteModelCatalogFor(site, product, listed)
 	return listed, err
 }
 
@@ -1795,6 +1797,12 @@ func (s *Service) invalidateModelsCache() {
 	s.modelsCacheMu.Lock()
 	s.modelsCache = map[string]modelsCacheEntry{}
 	s.modelsCacheMu.Unlock()
+	// 切换站点/产品后旧编目的别名与免费表不可继续复用（防止过期免费豁免）。
+	s.modelAliasesMu.Lock()
+	s.modelAliases = map[string]map[string]string{}
+	s.modelFree = map[string]map[string]bool{}
+	s.modelFreeAt = map[string]int64{}
+	s.modelAliasesMu.Unlock()
 }
 
 // ProbeUpstream 按号池里有凭证的区域做廉价可达性探测（空 POST、无 token）。

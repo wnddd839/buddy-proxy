@@ -327,3 +327,44 @@ func TestTitleRouteTargetUsesAliasTranslation(t *testing.T) {
 		t.Fatalf("RoutedModel=%q want hy4.1-flash", res.RoutedModel)
 	}
 }
+
+func TestModelFreeMapProductIsolationAndTTL(t *testing.T) {
+	svc := &Service{}
+	yes, no := true, false
+	svc.storeModelAliasesFor("domestic", "codebuddy", []models.Model{{ID: "foo-free", ModelID: "foo-free", UpstreamID: "foo", Free: &yes}})
+	if !svc.isFreeModelFor("domestic", "codebuddy", "foo-free") {
+		t.Fatal("codebuddy foo-free should be free")
+	}
+	if svc.isFreeModelFor("domestic", "workbuddy", "foo-free") {
+		t.Fatal("workbuddy must not reuse codebuddy free map")
+	}
+	svc.storeModelAliasesFor("domestic", "workbuddy", []models.Model{{ID: "foo-free", ModelID: "foo-free", UpstreamID: "foo-work", Free: &no}})
+	if svc.isFreeModelFor("domestic", "workbuddy", "foo-free") {
+		t.Fatal("workbuddy paid model must not be free")
+	}
+	if !svc.isFreeModelFor("domestic", "codebuddy", "foo-free") {
+		t.Fatal("codebuddy free map must remain after workbuddy update")
+	}
+	svc.modelAliasesMu.Lock()
+	svc.modelFreeAt[modelCatalogScope("domestic", "codebuddy")] = time.Now().Add(-modelFreeTTL - time.Second).UnixNano()
+	svc.modelAliasesMu.Unlock()
+	if svc.isFreeModelFor("domestic", "codebuddy", "foo-free") {
+		t.Fatal("expired free map must fail closed")
+	}
+}
+
+func TestInvalidateModelsCacheClearsAliasesAndFreeMap(t *testing.T) {
+	svc := &Service{}
+	yes := true
+	svc.storeModelAliasesFor("domestic", "codebuddy", []models.Model{{ID: "foo-free", ModelID: "foo-free", UpstreamID: "foo-up", Free: &yes}})
+	if svc.resolveUpstreamModelFor("domestic", "codebuddy", "foo-free") != "foo-up" {
+		t.Fatal("alias should resolve before invalidation")
+	}
+	svc.invalidateModelsCache()
+	if svc.isFreeModelFor("domestic", "codebuddy", "foo-free") {
+		t.Fatal("invalidation must clear free map")
+	}
+	if got := svc.resolveUpstreamModelFor("domestic", "codebuddy", "foo-free"); got != "foo-free" {
+		t.Fatalf("invalidation must clear alias map, got %q", got)
+	}
+}

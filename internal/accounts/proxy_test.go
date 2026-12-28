@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/accounts"
+	"github.com/wnddd839/codebuddy-proxy/internal/proxies"
 )
 
 func sampleAccount() accounts.Account {
@@ -43,6 +44,9 @@ func TestSummaryMasksProxyPassword(t *testing.T) {
 	summary := accounts.SummarizeAccount(account)
 	if summary.Proxy != "socks5h://***@127.0.0.1:1080" {
 		t.Fatalf("摘要里的出口应打码: %q", summary.Proxy)
+	}
+	if summary.ProxyID != proxies.ID("socks5h://alice:s3cret@127.0.0.1:1080") {
+		t.Fatalf("摘要 proxyId 应对应原始出口 URL: %q", summary.ProxyID)
 	}
 }
 

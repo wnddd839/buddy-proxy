@@ -81,3 +81,37 @@ func TestFreeModelBypassesQuotaFloorAndQuotaCooldown(t *testing.T) {
 		t.Fatalf("paid model must remain blocked after free success, got %v", err)
 	}
 }
+
+func TestPaidCreditZeroSuccessStillClearsQuotaCooldown(t *testing.T) {
+	p := NewPool(t.TempDir() + "/accounts.json")
+	defer p.Close()
+	zero := 0.0
+	now := time.Now().UnixMilli()
+	reset := now + 3600_000
+	acc, _, err := p.Upsert(CreateAccount(Account{
+		Label: "q", BearerToken: "tok", Site: "global",
+		QuotaRemaining: &zero, QuotaCheckedAt: now, QuotaResetAt: reset,
+		CooldownUntil: reset, CooldownSource: CooldownSourceQuota,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.MarkResult(Selection{Source: "pool", Account: acc, BypassedCooldown: true, FreeModel: false, Model: "paid"}, true, "", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	store, err := p.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range store.Accounts {
+		if a.ID != acc.ID {
+			continue
+		}
+		if a.CooldownUntil != 0 || a.CooldownSource != "" {
+			t.Fatalf("non-free credit=0 success should clear cooldown as before: %+v", a)
+		}
+		if !QuotaBlocked(a, time.Now().UnixMilli()) {
+			t.Fatal("quota snapshot should remain blocked")
+		}
+	}
+}

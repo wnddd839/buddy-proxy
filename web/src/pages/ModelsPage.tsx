@@ -378,10 +378,12 @@ export function ModelsPage({
         : fallbackSite
           ? [fallbackSite]
           : [];
-      const free = isModelFree(m, fallbackSite);
+      const freeSites = modelFreeSites(m, fallbackSite);
+      const free = freeSites.length > 0 || isModelFree(m, fallbackSite);
       const priceBadges = modelPriceBadges(m, fallbackSite);
-      // 免费模型（0 credit）不受积分下限保护影响；仅付费模型按 quotaFloor 计不可用。
-      const avail = computeModelAvailability(id, sites, accounts, free ? 0 : quotaFloorSaved);
+      // 免费模型（0 credit）不受积分下限/额度耗尽/quota 冷却保护影响；
+      // 按站点传入 freeSites，付费/未知站点仍按 quotaFloor 计算。
+      const avail = computeModelAvailability(id, sites, accounts, quotaFloorSaved, Date.now(), freeSites);
       return { id, displayName, free, priceBadges, sites, description: m.description || '', avail };
     });
   }, [models, accounts, quotaFloorSaved, modelsScope]);

@@ -184,6 +184,7 @@ type Selection struct {
 	Index            int
 	Store            Store
 	BypassedCooldown bool // 全部账号冷却时降级选最快恢复者
+	FreeModel        bool // 本次请求是 0 credit 免费模型（豁免 quota 保护）
 	Model            string
 	ModelRateLimited bool
 	RequestID        string
@@ -1017,7 +1018,7 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 				Chosen:     store.Accounts[i].ID,
 				Source:     SelSourcePin,
 			})
-			return Selection{Source: "pool", Account: cloneAccount(store.Accounts[i]), Index: i, Store: cloneStore(store), Model: opts.Model, RequestID: opts.RequestID}, nil
+			return Selection{Source: "pool", Account: cloneAccount(store.Accounts[i]), Index: i, Store: cloneStore(store), FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
 		}
 		return Selection{}, fmt.Errorf("%w: %s", ErrAccountNotFound, opts.AccountID)
 	}
@@ -1113,7 +1114,7 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 		p.mem = store
 		p.markDirtyLocked()
 		p.emitSelection(SelectionEvent{RequestID: opts.RequestID, Site: opts.Site, Model: opts.Model, Candidates: candidates, Examined: examined, Chosen: store.Accounts[idx].ID, Skipped: cloneCounts(skipped), Source: SelSourceRotation})
-		return Selection{Source: "pool", Account: cloneAccount(store.Accounts[idx]), Index: idx, Store: cloneStore(store), Model: opts.Model, RequestID: opts.RequestID}, nil
+		return Selection{Source: "pool", Account: cloneAccount(store.Accounts[idx]), Index: idx, Store: cloneStore(store), FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
 	}
 	// 全部候选都只是「这个模型」在限流窗口内 ⇒ 不降级、明确报错。
 	if modelResetAt > 0 && fallbackIdx < 0 {
@@ -1141,6 +1142,7 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 			Index:            fallbackIdx,
 			Store:            cloneStore(store),
 			BypassedCooldown: true,
+			FreeModel:        opts.FreeModel,
 			Model:            opts.Model,
 			RequestID:        opts.RequestID,
 		}, nil
@@ -1251,7 +1253,7 @@ func (p *Pool) pickHighestQuotaLocked(store *Store, now int64, site, model, requ
 	})
 	return Selection{
 		Source: "pool", Account: cloneAccount(store.Accounts[bestIdx]),
-		Index: bestIdx, Store: cloneStore(*store), Model: model,
+		Index: bestIdx, Store: cloneStore(*store), FreeModel: freeModel, Model: model,
 		RequestID: requestID,
 	}, true
 }
@@ -1304,10 +1306,12 @@ func (p *Pool) MarkResult(selection Selection, ok bool, errMsg string, cooldown 
 		if ok {
 			p.mem.Accounts[i].SuccessRequests++
 			p.mem.Accounts[i].LastError = ""
-			// 免费模型（credit<=0）的成功不能证明额度冷却已恢复；保留 quota 来源
-			// 的冷却，避免免费请求把付费模型的积分保护清掉。
-			wasQuotaCooldown := p.mem.Accounts[i].CooldownSource == CooldownSourceQuota
-			if !wasQuotaCooldown || credit > 0 {
+			// 只有免费模型请求（selection.FreeModel）且 credit<=0 的成功不能证明
+			// 额度冷却已恢复；保留 quota 来源冷却，避免免费请求把付费模型的积分
+			// 保护清掉。付费模型缺失 billing credit（credit=0）仍按原逻辑清除。
+			preserveQuotaCooldown := selection.FreeModel && credit <= 0 &&
+				p.mem.Accounts[i].CooldownSource == CooldownSourceQuota
+			if !preserveQuotaCooldown {
 				p.mem.Accounts[i].CooldownUntil = 0
 				p.mem.Accounts[i].CooldownSource = ""
 			}
@@ -1698,8 +1702,10 @@ type Summary struct {
 	APIEndpoint         string `json:"apiEndpoint,omitempty"`
 	ChatCompletionsPath string `json:"chatCompletionsPath,omitempty"`
 	Transport           string `json:"transport"`
-	// Proxy 回显为打码后的 URL（密码替换成 ***），前端据此显示「已绑出口」。
-	Proxy               string `json:"proxy,omitempty"`
+	// Proxy 回显为打码后的 URL（完整 userinfo 替换成 ***），前端据此显示「已绑出口」。
+	Proxy string `json:"proxy,omitempty"`
+	// ProxyID 是原始出口 URL 的稳定短 ID，前端用它匹配候选出口（打码 URL 无法区分同 host 不同凭据）。
+	ProxyID             string `json:"proxyId,omitempty"`
 	AuthType            string `json:"authType"`
 	HasCredentials      bool   `json:"hasCredentials"`
 	LoggedIn            bool   `json:"loggedIn"`
@@ -1740,6 +1746,15 @@ type Summary struct {
 	ModelCooldowns map[string]int64 `json:"modelCooldowns,omitempty"`
 }
 
+func summarizeProxyID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:6])
+}
+
 func SummarizeAccount(account Account) Summary {
 	loggedIn := HasCredentials(account)
 	if account.AuthStatus.LoggedIn != nil {
@@ -1758,6 +1773,7 @@ func SummarizeAccount(account Account) Summary {
 		ChatCompletionsPath: account.ChatCompletionsPath,
 		Transport:           account.Transport,
 		Proxy:               egress.Mask(account.Proxy),
+		ProxyID:             summarizeProxyID(account.Proxy),
 		AuthType:            account.AuthType,
 		HasCredentials:      HasCredentials(account),
 		LoggedIn:            loggedIn,

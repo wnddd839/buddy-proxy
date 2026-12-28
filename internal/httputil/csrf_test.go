@@ -164,3 +164,35 @@ func TestReadJSONAcceptsSmallBody(t *testing.T) {
 		t.Fatalf("dst=%v", dst)
 	}
 }
+
+func TestAdminMutationAllowsBasicJSONCliWithoutProvenance(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "https://proxy.example.com/direct-admin/api/quota-floor", strings.NewReader(`{"quotaFloor":1}`))
+	req.Host = "proxy.example.com"
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	req.SetBasicAuth("admin", "secret")
+	if !AdminMutationAllowed(req) {
+		t.Fatal("Basic JSON CLI should be allowed")
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if AdminMutationAllowed(req) {
+		t.Fatal("Basic form body must remain blocked without provenance")
+	}
+}
+
+func TestAdminSideEffectGETRequiresProvenance(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "https://proxy.example.com/direct-admin/api/status?fresh=1", nil)
+	req.Host = "proxy.example.com"
+	if AdminSideEffectAllowed(req) {
+		t.Fatal("cross-site style GET without provenance must be denied")
+	}
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	if !AdminSideEffectAllowed(req) {
+		t.Fatal("same-origin browser GET should be allowed")
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "https://proxy.example.com/direct-admin/api/status?fresh=1", nil)
+	req2.Host = "proxy.example.com"
+	req2.Header.Set("Authorization", "Bearer admin-pass")
+	if !AdminSideEffectAllowed(req2) {
+		t.Fatal("Bearer CLI GET should be allowed")
+	}
+}

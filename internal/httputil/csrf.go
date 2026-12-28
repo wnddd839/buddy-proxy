@@ -1,6 +1,7 @@
 package httputil
 
 import (
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -31,7 +32,24 @@ func AdminMutationAllowedFor(r *http.Request, publicBaseURL string) bool {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return true
 	}
+	return adminRequestProvenanceAllowed(r, publicBaseURL)
+}
 
+// AdminSideEffectAllowed / AdminSideEffectAllowedFor 用于带副作用的 GET
+// （fresh=1 回源、编目拉取、规则同步写盘等）：不让跨站 <img>/<link>/导航
+// 触发上游调用或写盘，同时保留同源浏览器、Bearer CLI 与本地回环调用。
+func AdminSideEffectAllowed(r *http.Request) bool {
+	return AdminSideEffectAllowedFor(r, "")
+}
+
+func AdminSideEffectAllowedFor(r *http.Request, publicBaseURL string) bool {
+	if r == nil {
+		return false
+	}
+	return adminRequestProvenanceAllowed(r, publicBaseURL)
+}
+
+func adminRequestProvenanceAllowed(r *http.Request, publicBaseURL string) bool {
 	fetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
 	if fetchSite != "" && fetchSite != "same-origin" {
 		return false
@@ -57,11 +75,24 @@ func AdminMutationAllowedFor(r *http.Request, publicBaseURL string) bool {
 		return true
 	}
 	// Bearer 令牌不会被浏览器自动附带（Basic 会），因此显式 Bearer 调用
-	// 不构成 CSRF 面；Basic 或匿名请求必须提供同源源信息。
-	if _, _, basic := r.BasicAuth(); !basic && BearerToken(r) != "" {
+	// 不构成 CSRF 面。Basic CLI 发出 application/json 写请求时，跨站浏览器
+	// 表单无法携带该 Content-Type（fetch 会触发 CORS 预检），因此可安全放行；
+	// 其它 Content-Type（表单/text/plain）仍要求同源源信息。
+	if _, _, basic := r.BasicAuth(); basic {
+		return isJSONContentType(r)
+	}
+	if BearerToken(r) != "" {
 		return true
 	}
 	return false
+}
+
+func isJSONContentType(r *http.Request) bool {
+	mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if err != nil {
+		return false
+	}
+	return mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
 }
 
 func adminAllowedHosts(r *http.Request, publicBaseURL string) []string {

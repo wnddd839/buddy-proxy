@@ -752,6 +752,10 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		return
 	case path == "/direct-admin/api/status" && r.Method == http.MethodGet:
 		fresh := queryTruthy(r.URL.Query().Get("fresh"))
+		if fresh && !httputil.AdminSideEffectAllowedFor(r, s.Svc.Config().PublicBaseURL) {
+			httputil.WriteJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "cross-origin admin mutation blocked"})
+			return
+		}
 		_ = s.Svc.ProbeUpstream(r.Context(), fresh)
 		payload := s.Svc.Status()
 		if fresh {
@@ -1061,6 +1065,10 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		if q := r.URL.Query().Get("fresh"); q != "" {
 			fresh = queryTruthy(q)
 		}
+		if fresh && !httputil.AdminSideEffectAllowedFor(r, s.Svc.Config().PublicBaseURL) {
+			httputil.WriteJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "cross-origin admin mutation blocked"})
+			return
+		}
 		// site 缺省时沿用当前号池站点，保持老调用方行为不变。
 		// 传 domestic / global 可分别拉取两站的模型编目（两站模型集不同）。
 		site := config.NormalizeSite(strutil.First(r.URL.Query().Get("site"), s.Svc.ActivePoolSite()))
@@ -1129,6 +1137,10 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		return
 	// 跨区模型路由：列表（附当前可用模型，供前端下拉选择）。
 	case path == "/direct-admin/api/model-routes" && r.Method == http.MethodGet:
+		if !httputil.AdminSideEffectAllowedFor(r, s.Svc.Config().PublicBaseURL) {
+			httputil.WriteJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "cross-origin admin mutation blocked"})
+			return
+		}
 		store, err := s.ModelRoutes.Read()
 		if err != nil {
 			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
@@ -1237,6 +1249,10 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		return
 	// 每账号自动签到：总开关写 .env，规则写 proxy-checkin.json，保存后立即生效。
 	case path == "/direct-admin/api/checkin-config" && r.Method == http.MethodGet:
+		if !httputil.AdminSideEffectAllowedFor(r, s.Svc.Config().PublicBaseURL) {
+			httputil.WriteJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "cross-origin admin mutation blocked"})
+			return
+		}
 		if err := s.syncDomesticCheckinRules(); err != nil && s.Svc != nil && s.Svc.Log != nil {
 			s.Svc.Log.Warn("checkin: 同步国内账号规则失败", "error", err)
 		}
@@ -1563,6 +1579,10 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 		})
 		return
 	case r.Method == http.MethodGet && action == "usage":
+		if !httputil.AdminSideEffectAllowedFor(r, s.Svc.Config().PublicBaseURL) {
+			httputil.WriteJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "cross-origin admin mutation blocked"})
+			return
+		}
 		store, err := s.Svc.Pool.Read()
 		if err != nil {
 			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
@@ -1695,18 +1715,33 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 	}
 }
 
+// safeOAuthCookieToken 限制进 Cookie 的 token 字符集，防止 ;/CRLF 注入额外
+// Cookie 属性；同时避免在鉴权前就把它写入响应头。
+func safeOAuthCookieToken(token string) bool {
+	if token == "" || len(token) > 256 {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleOAuthLaunch(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	token := strings.TrimSpace(r.URL.Query().Get("token"))
-	setCookie := fmt.Sprintf("cursor_codebuddy_oauth=%s; Path=/; Max-Age=900; HttpOnly; SameSite=Lax", token)
 	// 在 service 锁内鉴权；禁止对共享 *OAuthSession 产生竞态。
 	s.oauthMu.Lock()
 	defer s.oauthMu.Unlock()
-	if !s.Svc.OAuthLaunchAuthorized(id, token) {
-		w.Header().Set("Set-Cookie", setCookie)
+	if !safeOAuthCookieToken(token) || !s.Svc.OAuthLaunchAuthorized(id, token) {
 		httputil.WriteHTML(w, http.StatusForbidden, admin.LaunchPage("登录入口已失效或参数不正确，请回到管理台重新生成 CodeBuddy 登录入口。", false))
 		return
 	}
+	setCookie := fmt.Sprintf("cursor_codebuddy_oauth=%s; Path=/; Max-Age=900; HttpOnly; SameSite=Lax", token)
 	session := s.Svc.CurrentOAuth()
 	if session.URL != "" && session.Status == "waiting" {
 		w.Header().Set("Set-Cookie", setCookie)
@@ -1722,16 +1757,15 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	token := strings.TrimSpace(r.URL.Query().Get("token"))
 	publicOrigin := httputil.PublicOrigin(r, s.Svc.Config().PublicBaseURL)
-	setCookie := fmt.Sprintf("cursor_codebuddy_oauth=%s; Path=/; Max-Age=900; HttpOnly; SameSite=Lax", token)
-	w.Header().Set("Set-Cookie", setCookie)
 	// 鉴权 + 轮询必须是同一临界区：否则旧回调可能通过鉴权后，新 start
 	// 重置会话，随后 PollOAuth 把新会话误标为 success/failed。
 	s.oauthMu.Lock()
 	defer s.oauthMu.Unlock()
-	if !s.Svc.OAuthLaunchAuthorized(id, token) {
+	if !safeOAuthCookieToken(token) || !s.Svc.OAuthLaunchAuthorized(id, token) {
 		httputil.WriteHTML(w, http.StatusForbidden, admin.LaunchPage("登录回调无效，请回到管理台重试。", false))
 		return
 	}
+	w.Header().Set("Set-Cookie", fmt.Sprintf("cursor_codebuddy_oauth=%s; Path=/; Max-Age=900; HttpOnly; SameSite=Lax", token))
 	payload, err := s.Svc.PollOAuth(r.Context(), publicOrigin)
 	if err != nil {
 		httputil.WriteHTML(w, http.StatusBadGateway, admin.LaunchPage("CodeBuddy 登录回调失败："+err.Error(), false))

@@ -143,3 +143,56 @@ func TestAdminPasswordRejectsShortAndWeakPasswords(t *testing.T) {
 		t.Fatalf("weak password changed live password to %q", live)
 	}
 }
+
+func TestAdminClientIPTrustsProxyHeadersOnlyFromLoopback(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:32126/direct-admin/", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	if got := adminClientIP(req); got != "127.0.0.1" {
+		t.Fatalf("loopback default got=%q", got)
+	}
+	req.Header.Set("X-Real-IP", "203.0.113.77")
+	if got := adminClientIP(req); got != "203.0.113.77" {
+		t.Fatalf("X-Real-IP got=%q", got)
+	}
+	req.Header.Del("X-Real-IP")
+	req.Header.Set("X-Forwarded-For", "198.51.100.1, 203.0.113.78")
+	if got := adminClientIP(req); got != "203.0.113.78" {
+		t.Fatalf("XFF rightmost got=%q", got)
+	}
+	req.RemoteAddr = "198.51.100.9:1111"
+	if got := adminClientIP(req); got != "198.51.100.9" {
+		t.Fatalf("public remote must ignore proxy headers, got=%q", got)
+	}
+}
+
+func TestAdminAuthRateLimitIsolatesRealClientIPBehindProxy(t *testing.T) {
+	srv := testServer(t, false, "admin-pass", "")
+	attackerReq := func(pass string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:32126/direct-admin/api/status", nil)
+		req.RemoteAddr = "127.0.0.1:43210"
+		req.Header.Set("X-Real-IP", "203.0.113.50")
+		req.SetBasicAuth("admin", pass)
+		addSameOriginAdminHeaders(req)
+		rec := httptest.NewRecorder()
+		srv.HTTP.Handler.ServeHTTP(rec, req)
+		return rec
+	}
+	for i := 0; i < 5; i++ {
+		if rec := attackerReq("wrong-pass"); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status=%d", i+1, rec.Code)
+		}
+	}
+	if rec := attackerReq("admin-pass"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("attacker should be rate limited, status=%d", rec.Code)
+	}
+	adminReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:32126/direct-admin/api/status", nil)
+	adminReq.RemoteAddr = "127.0.0.1:43210"
+	adminReq.Header.Set("X-Real-IP", "198.51.100.99")
+	adminReq.SetBasicAuth("admin", "admin-pass")
+	addSameOriginAdminHeaders(adminReq)
+	rec := httptest.NewRecorder()
+	srv.HTTP.Handler.ServeHTTP(rec, adminReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin behind same proxy must not be locked out: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}

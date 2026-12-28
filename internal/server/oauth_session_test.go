@@ -181,3 +181,16 @@ func TestOAuthStaleCallbackRejectedAfterNewSession(t *testing.T) {
 		t.Fatalf("stale callback changed live session: %+v", live)
 	}
 }
+
+func TestSafeOAuthCookieToken(t *testing.T) {
+	for _, ok := range []string{"abc", "tok-1_2.3~4", "A1b2C3"} {
+		if !safeOAuthCookieToken(ok) {
+			t.Fatalf("valid token rejected: %q", ok)
+		}
+	}
+	for _, bad := range []string{"", "a;b", "a b", "a\r\nb", "a=b", "a,b", "a/b", "a\"b", strings.Repeat("a", 257)} {
+		if safeOAuthCookieToken(bad) {
+			t.Fatalf("unsafe token accepted: %q", bad)
+		}
+	}
+}

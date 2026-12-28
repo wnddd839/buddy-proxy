@@ -31,6 +31,13 @@ function region(text: string, start: string, end: string): string {
   return text.slice(i, j + end.length);
 }
 
+describe('PoolPage 出口匹配', () => {
+  it('优先使用稳定 proxyId，避免同 host 不同凭据被去重匹配到错误候选', () => {
+    const pool = src('pages/PoolPage.tsx');
+    expect(pool).toContain('account.proxyId && c.id === account.proxyId');
+  });
+});
+
 describe('PoolPage 批量操作结果保留', () => {
   const pool = src('pages/PoolPage.tsx');
 
@@ -245,11 +252,19 @@ describe('模型公开目录规范化（-free）+ sitePricing 展示契约', () 
 
   it('免费模型不受积分下限保护：ModelsPage 对 free 模型按 floor=0 计算可用性', () => {
     const models = src('pages/ModelsPage.tsx');
-    expect(models).toContain('free ? 0 : quotaFloorSaved');
+    expect(models).toContain('freeSites');
+    expect(models).toContain('computeModelAvailability(id, sites, accounts, quotaFloorSaved, Date.now(), freeSites)');
     const now = Date.now();
-    const account = { id: 'a', enabled: true, hasCredentials: true, site: 'domestic', quotaRemaining: 5, quotaCheckedAt: now, quotaUnlimited: false } as AccountSummary;
-    expect(computeModelAvailability('foo', ['domestic'], [account], 20, now).blocked).toBe(1);
-    expect(computeModelAvailability('foo-free', ['domestic'], [account], 0, now).ok).toBe(1);
+    const low = { id: 'a', enabled: true, hasCredentials: true, site: 'domestic', quotaRemaining: 5, quotaCheckedAt: now, quotaUnlimited: false } as AccountSummary;
+    expect(computeModelAvailability('foo', ['domestic'], [low], 20, now).blocked).toBe(1);
+    expect(computeModelAvailability('foo-free', ['domestic'], [low], 20, now, ['domestic']).ok).toBe(1);
+    const exhausted = { id: 'b', enabled: true, hasCredentials: true, site: 'domestic', quotaRemaining: 0, quotaCheckedAt: now, quotaResetAt: now + 3600000, cooldownUntil: now + 3600000, cooldownSource: 'quota', quotaUnlimited: false } as AccountSummary;
+    const paidExhausted = computeModelAvailability('foo', ['domestic'], [exhausted], 20, now);
+    expect(paidExhausted.ok).toBe(0);
+    expect(paidExhausted.cool + paidExhausted.blocked).toBe(1);
+    expect(computeModelAvailability('foo-free', ['domestic'], [exhausted], 20, now, ['domestic']).ok).toBe(1);
+    const upstream = { id: 'c', enabled: true, hasCredentials: true, site: 'domestic', quotaCheckedAt: now, cooldownUntil: now + 3600000, cooldownSource: 'upstream', quotaUnlimited: false } as AccountSummary;
+    expect(computeModelAvailability('foo-free', ['domestic'], [upstream], 20, now, ['domestic']).cool).toBe(1);
   });
 
   it('annotateModelList 单站模型在无 sitePricing 时仍按 fallbackSite 识别免费', () => {

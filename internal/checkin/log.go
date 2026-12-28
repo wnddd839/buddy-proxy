@@ -104,17 +104,29 @@ func redactEgress(raw string) string {
 	if trimmed == "" {
 		return ""
 	}
-	if u, err := url.Parse(trimmed); err == nil && u.User != nil {
-		u.User = url.User("***")
+	if u, err := url.Parse(trimmed); err == nil && u.Host != "" {
+		if u.User != nil {
+			u.User = url.User("***")
+		}
+		// query/fragment 可能携带 ?token= 等凭据，统一丢弃。
+		u.RawQuery = ""
+		u.Fragment = ""
+		u.RawFragment = ""
 		return u.String()
 	}
-	// 解析失败的畸形 URL：按最后一个 @ 切开，绝不保留 userinfo。
+	// 解析失败的畸形 URL：按最后一个 @ 切开，绝不保留 userinfo；并丢弃 query/fragment。
 	if at := strings.LastIndex(trimmed, "@"); at >= 0 {
 		rest := trimmed[at+1:]
+		if q := strings.IndexAny(rest, "?#"); q >= 0 {
+			rest = rest[:q]
+		}
 		if idx := strings.Index(trimmed, "://"); idx >= 0 && idx < at {
 			return trimmed[:idx+3] + "***@" + rest
 		}
 		return "***@" + rest
+	}
+	if q := strings.IndexAny(trimmed, "?#"); q >= 0 {
+		return trimmed[:q]
 	}
 	return trimmed
 }

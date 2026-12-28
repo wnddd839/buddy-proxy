@@ -211,6 +211,7 @@ export function computeModelAvailability(
   accounts: AccountSummary[],
   quotaFloorSaved: number,
   now = Date.now(),
+  freeSites?: Site[],
 ): ModelAvailability {
   let ok = 0;
   let cool = 0;
@@ -218,21 +219,27 @@ export function computeModelAvailability(
 
   for (const a of accounts) {
     if (!a.enabled || !a.hasCredentials) continue;
-    if (sites && sites.length && !sites.includes(normalizeSite(a.site))) continue;
+    const accountSite = normalizeSite(a.site);
+    if (sites && sites.length && !sites.includes(accountSite)) continue;
+    const freeModel = !!freeSites && freeSites.includes(accountSite);
     const until = (a.modelCooldowns || {})[modelId] || 0;
-    const accountCool = (a.cooldownUntil || 0) > now;
+    // 免费模型豁免 quota 来源冷却与额度耗尽阻塞；普通/模型级上游冷却仍生效。
+    const quotaCooldown = freeModel && a.cooldownSource === 'quota';
+    const accountCool = (a.cooldownUntil || 0) > now && !quotaCooldown;
     if (until > now || accountCool) {
       cool++;
       continue;
     }
     const fresh = (a.quotaCheckedAt || 0) > 0 && now - (a.quotaCheckedAt || 0) <= 6 * 3_600_000;
     const quotaBlocked =
+      !freeModel &&
       !a.quotaUnlimited &&
       a.quotaRemaining != null &&
       Number(a.quotaRemaining) <= 0 &&
       (a.quotaResetAt || 0) > now &&
       (!a.quotaCheckedAt || fresh);
     const belowFloor =
+      !freeModel &&
       !a.quotaUnlimited &&
       a.quotaRemaining != null &&
       fresh &&

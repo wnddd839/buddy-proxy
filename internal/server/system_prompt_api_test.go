@@ -47,6 +47,9 @@ func doAdminRequest(t *testing.T, srv *Server, method, path, body string) *httpt
 // addSameOriginAdminHeaders simulates the admin console's same-origin fetch
 // for legacy tests that build relative admin requests without Origin/Referer.
 func addSameOriginAdminHeaders(req *http.Request) {
+	if req.Header.Get("Sec-Fetch-Site") == "" {
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+	}
 	switch req.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return

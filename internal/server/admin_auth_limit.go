@@ -115,6 +115,17 @@ func (l *adminAuthLimiter) pruneLocked(now time.Time) {
 	}
 }
 
+func canonicalAdminIP(raw string) string {
+	raw = strings.TrimSpace(strings.Trim(raw, "[]"))
+	if raw == "" {
+		return ""
+	}
+	if ip := net.ParseIP(raw); ip != nil {
+		return ip.String()
+	}
+	return ""
+}
+
 func adminClientIP(r *http.Request) string {
 	addr := strings.TrimSpace(r.RemoteAddr)
 	host, _, err := net.SplitHostPort(addr)
@@ -124,6 +135,23 @@ func adminClientIP(r *http.Request) string {
 	host = strings.Trim(host, "[]")
 	if host == "" {
 		return "unknown"
+	}
+	// 本机反代（nginx/cloudflared）连接来自回环；nginx 会覆盖 X-Real-IP
+	// 为真实客户端地址。仅对回环来源采信代理头，避免公网直连伪造 XFF
+	// 绕过限速；反代后不同管理员/攻击者不再共享同一个 127.0.0.1 桶，
+	// 防止单个远端 IP 用错误密码把管理台整体锁死。
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		if real := canonicalAdminIP(r.Header.Get("X-Real-IP")); real != "" {
+			return real
+		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				if ip := canonicalAdminIP(parts[i]); ip != "" {
+					return ip
+				}
+			}
+		}
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.String()

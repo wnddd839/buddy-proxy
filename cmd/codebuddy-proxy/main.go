@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -57,14 +58,34 @@ func main() {
 	}
 	srv := server.New(cfg, svc)
 	go srv.Checkin.Run(watchCtx)
-	// 启动后后台预热两站公开模型目录：既填充 60s 缓存，也建立公开模型名
-	// → 真实上游 ID 的别名映射（如 hy4.1-flash-free → hy4.1-flash），
-	// 避免进程刚重启时首个使用规范公开名的请求还没拿到映射。
+	// 启动后后台预热两站公开模型目录，并周期刷新：既填充 60s 缓存，也建立/更新
+	// 公开模型名 → 真实上游 ID 的别名与免费表（有 5min TTL，避免上游限免结束
+	// 后长期错误豁免积分保护）。两站独立超时，避免一站卡住拖死另一站。
 	go func() {
-		warmCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		for _, site := range []string{"domestic", "global"} {
-			_, _ = svc.ListModelsForSite(warmCtx, site, false)
+		warmAll := func() {
+			var wg sync.WaitGroup
+			for _, site := range []string{"domestic", "global"} {
+				site := site
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					warmCtx, cancel := context.WithTimeout(watchCtx, 15*time.Second)
+					defer cancel()
+					_, _ = svc.ListModelsForSite(warmCtx, site, false)
+				}()
+			}
+			wg.Wait()
+		}
+		warmAll()
+		ticker := time.NewTicker(2 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				warmAll()
+			}
 		}
 	}()
 

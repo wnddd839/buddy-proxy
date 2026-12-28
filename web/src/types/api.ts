@@ -45,6 +45,7 @@ export interface AccountSummary {
   userNickname?: string;
   authType?: string;
   proxy?: string;
+  proxyId?: string;
   successRequests?: number;
   failedRequests?: number;
   lastError?: string;

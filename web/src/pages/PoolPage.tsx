@@ -752,7 +752,9 @@ export function PoolPage({
     setEgressCustom('');
     setEgressCheckRaw('');
     const matched = (egressState.candidates || []).find(
-      (c) => account.proxy && c.url === account.proxy,
+      (c) =>
+        (account.proxyId && c.id === account.proxyId) ||
+        (account.proxy && c.url === account.proxy),
     );
     if (matched) setEgressSelect(matched.id);
     else if (account.proxy) setEgressSelect('__current__');

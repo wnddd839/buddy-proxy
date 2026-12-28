@@ -94,7 +94,7 @@ Query：
 - `credits`：上游返回的原始信元倍率字符串，存在即保留（如国内站 `"1"`、国际站 `"x0.00 credits"` / `"x0.29 credits"`）。
 - `credit_multiplier`：严格解析 `credits` 得到的数值倍率；接受 `x0.00 credits`、`x0.00`、`x0`、`0`、`0.00` 等写法（忽略大小写与空白），空串、`<nil>`、`NaN`、`Inf`、负数及尾部多余 token 均视为无法解析。
 - `free` 为三态：`true` = `credits` 解析成功且倍率为 `0`；`false` = `credits` 解析成功且倍率大于 `0`；**省略** = 没有 `credits` 或无法解析（定价未知）。客户端不得把省略当作 `false`。
-- **免费模型豁免积分保护**：0 credit 免费模型（规范公开名带 `-free` 且 `free=true`）选号时不受选号积分下限（`quotaFloor`）、额度耗尽阻塞与 quota 来源冷却保护影响；仍遵守普通/模型级上游冷却。免费请求的成功（credit=0）也不会清除账号的 quota 冷却快照。付费/未知定价模型仍按原保护选号。
+- **免费模型豁免积分保护**：0 credit 免费模型（规范公开名带 `-free` 且 `free=true`）选号时不受选号积分下限（`quotaFloor`）、额度耗尽阻塞与 quota 来源冷却保护影响；仍遵守普通/模型级上游冷却。免费请求的成功（credit=0）也不会清除账号的 quota 冷却快照。付费/未知定价模型仍按原保护选号；出图接口不按聊天免费模型名豁免。免费表 5 分钟过期（fail-closed），后台每 2 分钟刷新编目，带 `-free` 后缀的请求在冷启动/过期时会做一次有界同步刷新；切换站点/产品会清空别名与免费表。
 
 **零倍率是免费的权威口径**：`free` 只由 `credits` 解析结果决定，上游原始 ID 的 `-free` / `-paid` / `-sg` 等后缀以及 `tags` 都不是定价依据（例如 `*-free` 但 `credits` 为正倍率时 `free` 仍为 `false`；无后缀且 `credits` 为 `0` 时为 `true`）。同一模型 ID 在不同站点可以有不同倍率与 `free` 值。
 
@@ -432,7 +432,7 @@ usage chunk 形如：
 - **Basic Auth**：用户名 `admin` 或留空，密码为 admin 密码
 - **Bearer**：`Authorization: Bearer <admin 密码>`。网关 API Key 只用于 `/v1`，不再授予管理台权限：管理台会返回所有 Key 的明文，API Key 是分发给每个客户端的凭据，不能凭它读取或改动账号池
 
-> 认证失败按来源 IP 限速（连续失败 5 次后指数退避 2s→5min，返回 `429` + `Retry-After`；成功重置，不信任 `X-Forwarded-For`）。设置新管理密码要求至少 8 字符且拒绝常见弱口令/重复字符（空字符串仍表示关闭密码）；旧短密码仍可登录，仅新设置校验。OAuth start/poll/callback/launch 已在服务端串行化，旧在途轮询/回调不能覆盖新会话。
+> 认证失败按来源 IP 限速（连续失败 5 次后指数退避 2s→5min，返回 `429` + `Retry-After`；成功重置）。仅当连接来自本机回环反代（nginx/cloudflared）时采信 `X-Real-IP` / `X-Forwarded-For` 最右项作为真实客户端 IP；公网直连不信任代理头，避免共享代理 IP 导致限速锁死管理员。设置新管理密码要求至少 8 字符且拒绝常见弱口令/重复字符（空字符串仍表示关闭密码）；旧短密码仍可登录，仅新设置校验。OAuth start/poll/callback/launch 已在服务端串行化，旧在途轮询/回调不能覆盖新会话，Cookie token 仅接受安全字符集且鉴权通过后才下发。
 
 > 已移除 `?password=` query 认证——密钥会泄进代理日志、浏览器历史与 Referer。
 
@@ -444,7 +444,7 @@ usage chunk 形如：
 
 **安全响应头**：`/direct-admin`、`/direct-admin/api/*` 与 OAuth 页面/401/403 统一返回 `X-Frame-Options: DENY`、`Content-Security-Policy: frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-store`。
 
-**CSRF**：浏览器写请求（非 GET/HEAD）需满足：`Sec-Fetch-Site` 不得为跨站；`Origin`/`Referer` 必须匹配请求 `Host` 或配置的 `CODEBUDDY_PROXY_PUBLIC_BASE_URL`（**不信任 `X-Forwarded-Host`**，拒绝 `Origin: null`）。无 Origin/Referer 的本地回环（CLI/curl）或显式 Bearer 客户端（非公网 Basic 浏览器场景）仍可用；不满足时返回 `403`：
+**CSRF**：浏览器写请求（非 GET/HEAD）需满足：`Sec-Fetch-Site` 不得为跨站；`Origin`/`Referer` 必须匹配请求 `Host` 或配置的 `CODEBUDDY_PROXY_PUBLIC_BASE_URL`（**不信任 `X-Forwarded-Host`**，拒绝 `Origin: null`）。无 Origin/Referer 的本地回环（CLI/curl）、显式 Bearer 客户端，或 **Basic + `Content-Type: application/json`** 的脚本客户端仍可用（表单/跨站 fetch 无法携带 JSON 类型）；带副作用的 GET（`status?fresh=1`、`codebuddy/models?fresh=1`、`model-routes`、`checkin-config`）也要求同源证明、Bearer 或回环。不满足时返回 `403`：
 
 ```json
 {"ok":false,"error":"cross-origin admin mutation blocked"}
