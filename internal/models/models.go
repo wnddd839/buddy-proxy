@@ -596,11 +596,19 @@ func (c *Lister) fetchDesktopV3(ctx context.Context, client *provider.Client, op
 	}
 	headers, _ := client.BuildProtocolDirectHeaders(withDesktopIdentity(opts))
 	headers.Set("Accept", "application/json")
-	rows, err := c.fetchJSONModels(ctx, client.HTTP, provider.NormalizeBaseURL(base)+upstreamConfigPath, headers)
-	if err != nil || len(rows) == 0 {
+	raw, err := c.fetchRawJSONBody(ctx, client.HTTP, provider.NormalizeBaseURL(base)+upstreamConfigPath, headers)
+	if err != nil || len(raw) == 0 {
 		return nil
 	}
-	return rows
+	var payload any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil
+	}
+	rows := provider.NormalizeModels(payload)
+	if len(rows) == 0 {
+		return nil
+	}
+	return applyDesktopDimensions(rows, decodeDesktopDimensions(raw), time.Now())
 }
 
 // mergeDesktopOverlay 用桌面目录覆盖同 ID 的 console/CLI 行（credits/reasoning 等以桌面为准），

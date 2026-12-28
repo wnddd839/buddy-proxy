@@ -65,7 +65,7 @@ Query：
 |------|------|
 | `fresh` | `1` / `true` / `yes` / `on` 强制回源，忽略 60s 缓存 |
 
-返回 OpenAI `list` 形状。模型来源优先级：上游控制台目录 `/console/enterprises/personal/models`（对话可用模型，带 `credits`）拼合 **CLI 身份** `/v3/config` 补缺（console 元数据优先，例如 `glm-5.0-turbo` / `minimax-m2.7` / `hunyuan-image-alpha-edit` 只出现在 CLI 目录）→ console 失败时回落 `/v3/config` → 配置中的 `CODEBUDDY_PROXY_MODELS`（默认 `auto`）。不并 IDE/WorkBuddy 目录，避免混入 `codewise-*`。补缺只加新 id，不覆盖 console 已有行（`default` 与 CLI `auto` 同为对外 `auto` 时保留 console 行，避免丢 `credits`）。Desktop 试用别名（如 `hy4-preview-f`）在上游 Console 目录里就没有，因此也不出现在结果里。
+返回 OpenAI `list` 形状。模型来源优先级：上游控制台目录 `/console/enterprises/personal/models`（对话可用模型，带 `credits`）拼合 **CLI 身份** `/v3/config` 补缺（console 元数据优先，例如 `glm-5.0-turbo` / `minimax-m2.7` / `hunyuan-image-alpha-edit` 只出现在 CLI 目录）→ console 失败时回落 `/v3/config` → 配置中的 `CODEBUDDY_PROXY_MODELS`（默认 `auto`）。国际站另用 WorkBuddy 桌面身份 `/v3/config` 覆盖同 ID 行的 `credits`，并读取 `modelPromotions`（当前生效的整日折扣；分时/夜间促销不标免费）与 `productFeaturesConfig.ModelTrialBanner`（如 `hy4-preview-f`，继承 target 能力但定价保持未知）；`modelPromotions` 里夹带的出图/视频模型定义也会补入目录。不并 IDE/VSCode 目录，避免混入 `codewise-*`。补缺只加新 id，不覆盖 console 已有行；桌面行覆盖同 ID 的 console/CLI 行以保证国际站真实生效倍率。
 
 ```json
 {
@@ -93,17 +93,17 @@ Query：
 
 - `credits`：上游返回的原始信元倍率字符串，存在即保留（如国内站 `"1"`、国际站 `"x0.00 credits"` / `"x0.29 credits"`）。
 - `credit_multiplier`：严格解析 `credits` 得到的数值倍率；接受 `x0.00 credits`、`x0.00`、`x0`、`0`、`0.00` 等写法（忽略大小写与空白），空串、`<nil>`、`NaN`、`Inf`、负数及尾部多余 token 均视为无法解析。
-- `free` 为三态：`true` = `credits` 解析成功且倍率为 `0`；`false` = `credits` 解析成功且倍率大于 `0`；**省略** = 没有 `credits` 或无法解析（定价未知）。客户端不得把省略当作 `false`。
+- `free` 为三态：`true` = 生效倍率为 `0`；`false` = 生效倍率大于 `0`；**省略** = 没有 `credits` 或无法解析（定价未知）。生效倍率来自原始 `credits` 叠加当前生效的整日 `modelPromotions`（`enabled`、validFrom/validUntil 内、无 `daily` 分时窗；`discountedCredits` 可解析时优先，其次 `factor * 基础倍率`；折扣后为 0 时标记免费）。分时/夜间促销（带 `daily`）不标免费；试用横幅模型不继承 target 的牌价，保持未知。客户端不得把省略当作 `false`。
 - **免费模型豁免积分保护**：0 credit 免费模型（规范公开名带 `-free` 且 `free=true`）选号时不受选号积分下限（`quotaFloor`）、额度耗尽阻塞与 quota 来源冷却保护影响；仍遵守普通/模型级上游冷却。免费请求的成功（credit=0）也不会清除账号的 quota 冷却快照。付费/未知定价模型仍按原保护选号；出图接口不按聊天免费模型名豁免。免费表 5 分钟过期（fail-closed），后台每 2 分钟刷新编目，带 `-free` 后缀的请求在冷启动/过期时会做一次有界同步刷新；切换站点/产品会清空别名与免费表。
 
-**零倍率是免费的权威口径**：`free` 只由 `credits` 解析结果决定，上游原始 ID 的 `-free` / `-paid` / `-sg` 等后缀以及 `tags` 都不是定价依据（例如 `*-free` 但 `credits` 为正倍率时 `free` 仍为 `false`；无后缀且 `credits` 为 `0` 时为 `true`）。同一模型 ID 在不同站点可以有不同倍率与 `free` 值。
+**生效零倍率是免费的权威口径**：`free` 由 `credits` 与当前生效整日 `modelPromotions` 计算出的生效倍率决定；上游原始 ID 的 `-free` / `-paid` / `-sg` 等后缀以及 `tags` 都不是定价依据（例如 `*-free` 但生效倍率为正时 `free` 仍为 `false`；无后缀且生效倍率为 `0` 时为 `true`）。同一模型 ID 在不同站点可以有不同倍率与 `free` 值。
 
 **公开模型 ID 规范**：上游目录里的定价/区域副本后缀（`-paid`、`-sg`、`-free`）会被归并为模型族，公开列表不再暴露这些原始副本名：
 
 - 零消耗（`free=true`）的副本统一命名为 `<base>-free`（例如上游 `hy4.1-flash` 的 0 倍率行对外是 `hy4.1-flash-free`，`quick-answer` 对外是 `quick-answer-free`）。
 - 非零消耗或定价未知的副本对外使用正常基础名 `<base>`，优先保留无后缀行，其次 `-paid`、`-sg`；同族同价的付费副本只保留一个（例如 `hy4.1-flash-paid` 对外为 `hy4.1-flash`，`deepseek-v4.1-flash-sg` 对外为 `deepseek-v4.1-flash`，重复的 `kimi-k3.2-flash-paid` 被合并掉）。
 - `/v1/models` 的 `id` 与管理台模型目录的 `id`/`modelId` 都是上述规范公开名；管理台 JSON 的 `upstreamId` 保留真实上游 ID。客户端用公开 ID 请求对话/出图等接口时，代理按站点自动映射回真实上游 ID，用量记录里的 `routedModel` 体现实际发送名（例如请求 `hy4.1-flash-free` 时 `routedModel` 为 `hy4.1-flash`）。
-- 免费判定仍完全来自 `credits`（见上），规范的 `-free` 后缀只是对外展示标记，不会反过来影响定价。
+- 免费判定来自生效倍率（`credits` + 当前整日促销，见上），规范的 `-free` 后缀只是对外展示标记，不会反过来影响定价。
 
 `context_length` / `max_input_tokens` / `max_output_tokens` / `limit` 透传上游 `/v3/config` 的 `maxInputTokens`（缺省回落 `maxAllowedSize`）与 `maxOutputTokens`。客户端应使用这些值作为上下文窗与输出预算，而不是把 1M 窗口再按比例预留一大块输出（例如 DeepSeek V4 Flash 上游输出上限是 5 万）。
 
