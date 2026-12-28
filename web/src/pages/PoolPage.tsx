@@ -1181,7 +1181,7 @@ export function PoolPage({
           /* 紧凑表格视图 */
           <Card className="overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs min-w-[780px]">
+              <table className="w-full text-left border-collapse text-xs min-w-[960px]">
                 <thead>
                   <tr className="border-b border-[var(--border)] bg-[var(--surface-2)] text-[11px] uppercase tracking-wider text-[var(--fg-3)]">
                     <th className="py-2.5 px-3.5 font-medium">账号</th>
@@ -1280,6 +1280,31 @@ export function PoolPage({
                             >
                               出口
                             </Button>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              loading={busyAction === `${a.id}:toggle`}
+                              onClick={() => handleAccountAction(a, 'toggle')}
+                            >
+                              {a.enabled ? '禁用' : '启用'}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              loading={busyAction === `${a.id}:refresh`}
+                              onClick={() => handleAccountAction(a, 'refresh')}
+                            >
+                              刷新
+                            </Button>
+                            <button
+                              type="button"
+                              aria-label={`删除账号 ${a.label || a.id}`}
+                              disabled={busyAction === `${a.id}:delete`}
+                              onClick={() => handleAccountAction(a, 'delete')}
+                              className="px-1.5 py-1 rounded-[var(--radius-sm)] text-xs text-[var(--err)] hover:bg-[var(--err-bg)] disabled:opacity-50 cursor-pointer"
+                            >
+                              删除
+                            </button>
                           </div>
                         </td>
                       </tr>

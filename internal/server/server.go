@@ -1146,24 +1146,40 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		// 附带两站模型编目（缓存优先，不强制刷新），前端下拉直接用。
-		catalog := map[string][]string{}
+		// 附带两站模型编目（缓存优先，不强制刷新）：两站并发、每站只取一次，
+		// catalog 与 freeModels 复用同一份结果，避免冷调用串行 4 次编目拉取。
+		type siteModelCatalog struct {
+			names []string
+			free  []string
+		}
+		bySite := make(map[string]siteModelCatalog, 2)
+		var catalogMu sync.Mutex
+		var wg sync.WaitGroup
 		for _, site := range []string{"domestic", "global"} {
-			if listed, err := s.Svc.ListModelsForSite(r.Context(), site, false); err == nil {
+			site := site
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				listed, err := s.Svc.ListModelsForSite(r.Context(), site, false)
+				if err != nil {
+					return
+				}
 				names := make([]string, 0, len(listed.Models))
 				for _, m := range listed.Models {
 					names = append(names, m.ModelID)
 				}
-				catalog[site] = names
-			}
+				catalogMu.Lock()
+				bySite[site] = siteModelCatalog{names: names, free: modelspkg.FreeModelIDs(listed.Models)}
+				catalogMu.Unlock()
+			}()
 		}
-		// 标题改写可选的「免费模型」：统一复用 models.FreeModelIDs（零倍率且解析成功）。
-		// 只列免费模型是刻意的：这个功能的全部收益来自「不花积分」，
-		// 选一个付费模型就失去意义。
+		wg.Wait()
+		catalog := map[string][]string{}
 		freeModels := map[string][]string{}
 		for _, site := range []string{"domestic", "global"} {
-			if listed, err := s.Svc.ListModelsForSite(r.Context(), site, false); err == nil {
-				freeModels[site] = modelspkg.FreeModelIDs(listed.Models)
+			if entry, ok := bySite[site]; ok {
+				catalog[site] = entry.names
+				freeModels[site] = entry.free
 			}
 		}
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{

@@ -11,6 +11,7 @@ import type {
 import {
   buildCheckinTimelinePoints,
   checkin48hProgress,
+  groupCheckinTimelinePoints,
   inferCheckinMode,
   validateCheckinRules,
 } from '@/lib/domain';
@@ -160,6 +161,14 @@ export function CheckinPage({
   const timelinePoints = useMemo(() => {
     return buildCheckinTimelinePoints(domesticAccounts, draft?.rules || []);
   }, [domesticAccounts, draft]);
+  const timelineGroups = useMemo(() => groupCheckinTimelinePoints(timelinePoints), [timelinePoints]);
+  const [activeTimelineMinute, setActiveTimelineMinute] = useState<number | null>(null);
+  useEffect(() => {
+    if (activeTimelineMinute == null) return;
+    const close = () => setActiveTimelineMinute(null);
+    window.addEventListener('click', close);
+    return () => window.removeEventListener('click', close);
+  }, [activeTimelineMinute]);
 
   const updateRule = (accountId: string, patch: Partial<CheckinRule>) => {
     setJustSaved(false);
@@ -451,11 +460,11 @@ export function CheckinPage({
               24 小时错峰分布预览（北京时间）
             </div>
             <div className="text-xs text-[var(--fg-3)] mt-0.5">
-              展示已有预定时刻或固定/窗口排程的账号分布，悬停查看账号详情，一眼避免整点扎堆。
+              展示已有预定时刻或固定/窗口排程的账号分布；悬停、键盘聚焦或点击查看账号详情，同一分钟已聚合避免重叠。
             </div>
           </div>
           <span className="text-[11px] ds-mono text-[var(--fg-3)]">
-            已映射 {timelinePoints.length} 个时刻点
+            已映射 {timelinePoints.length} 个时刻点 · {timelineGroups.length} 个时间点
           </span>
         </div>
 
@@ -470,26 +479,55 @@ export function CheckinPage({
                 background: 'var(--info-bg)',
               }}
             />
-            {timelinePoints.map((pt) => {
-              const pct = (pt.minute / 1440) * 100;
+            {timelineGroups.map((group) => {
+              const pct = (group.minute / 1440) * 100;
               const dotBg =
-                pt.status === 'done'
+                group.status === 'done'
                   ? 'var(--ok)'
-                  : pt.status === 'failed'
+                  : group.status === 'failed'
                     ? 'var(--err)'
                     : 'var(--info)';
+              const open = activeTimelineMinute === group.minute;
+              const summary = group.points
+                .map((pt) => `${pt.label} · ${pt.hhmm} (${pt.detail})`)
+                .join('；');
               return (
                 <div
-                  key={pt.id}
-                  className="group absolute top-1/2 -translate-y-1/2 -translate-x-1/2 cursor-pointer"
+                  key={group.minute}
+                  className="group absolute top-1/2 -translate-y-1/2 -translate-x-1/2"
                   style={{ left: `${pct}%` }}
                 >
+                  <button
+                    type="button"
+                    aria-label={`${group.hhmm}，${group.points.length} 个账号：${summary}`}
+                    aria-expanded={open}
+                    title={`${group.hhmm} · ${group.points.map((pt) => pt.label).join('、')}`}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      setActiveTimelineMinute(group.minute);
+                    }}
+                    onFocus={() => setActiveTimelineMinute(group.minute)}
+                    onBlur={() => setActiveTimelineMinute((cur) => (cur === group.minute ? null : cur))}
+                    className="relative block w-4 h-4 p-0 rounded-full border-0 bg-transparent cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--info)]"
+                  >
+                    <span
+                      className="block w-3.5 h-3.5 rounded-full border-2 border-[var(--surface)] transition-transform group-hover:scale-125"
+                      style={{ background: dotBg }}
+                    />
+                    {group.points.length > 1 && (
+                      <span className="absolute -right-2 -top-2 min-w-4 h-4 px-0.5 rounded-full bg-[var(--info)] text-[var(--on-accent,white)] text-[9px] leading-4 text-center ds-mono pointer-events-none">
+                        {group.points.length}
+                      </span>
+                    )}
+                  </button>
                   <div
-                    className="w-3.5 h-3.5 rounded-full border-2 border-[var(--surface)] transition-transform group-hover:scale-125"
-                    style={{ background: dotBg }}
-                  />
-                  <div className="hidden group-hover:block absolute bottom-5 left-1/2 -translate-x-1/2 whitespace-nowrap px-2.5 py-1 text-[11px] ds-mono rounded-[var(--radius-sm)] bg-[var(--surface)] border border-[var(--border-strong)] shadow-[var(--shadow-lg)] text-[var(--fg)] z-20">
-                    {pt.label} · {pt.hhmm} ({pt.detail})
+                    className={`${open ? 'block' : 'hidden group-hover:block group-focus-within:block'} absolute bottom-6 left-1/2 -translate-x-1/2 whitespace-nowrap px-2.5 py-1 text-[11px] ds-mono rounded-[var(--radius-sm)] bg-[var(--surface)] border border-[var(--border-strong)] shadow-[var(--shadow-lg)] text-[var(--fg)] z-20 pointer-events-none`}
+                  >
+                    {group.points.map((pt) => (
+                      <div key={pt.id}>
+                        {pt.label} · {pt.hhmm} ({pt.detail})
+                      </div>
+                    ))}
                   </div>
                 </div>
               );

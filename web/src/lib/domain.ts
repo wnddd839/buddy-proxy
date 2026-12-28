@@ -652,6 +652,35 @@ export interface CheckinTimelinePoint {
   detail: string;
 }
 
+export interface CheckinTimelineGroup {
+  minute: number;
+  hhmm: string;
+  status: CheckinTimelinePoint['status'];
+  points: CheckinTimelinePoint[];
+}
+
+/** 同一分钟的时刻点聚合成一个标记，避免重叠圆点互相遮挡/只能 hover 到顶层。 */
+export function groupCheckinTimelinePoints(points: CheckinTimelinePoint[]): CheckinTimelineGroup[] {
+  const map = new Map<number, CheckinTimelinePoint[]>();
+  for (const pt of points || []) {
+    const list = map.get(pt.minute);
+    if (list) list.push(pt);
+    else map.set(pt.minute, [pt]);
+  }
+  return [...map.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([minute, group]) => ({
+      minute,
+      hhmm: group[0].hhmm,
+      status: group.some((p) => p.status === 'failed')
+        ? 'failed'
+        : group.every((p) => p.status === 'done')
+          ? 'done'
+          : 'pending',
+      points: group,
+    }));
+}
+
 /**
  * 24 小时错峰分布点。所有时刻统一按北京时间（UTC+8）解析与展示：
  * 后端 checkinNextAt 是毫秒时间戳，若用浏览器本地 getHours() 会在非 UTC+8

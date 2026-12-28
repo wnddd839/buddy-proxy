@@ -1,11 +1,13 @@
-import React, { useEffect } from 'react';
+import React, { useId } from 'react';
 import { X } from 'lucide-react';
+import { useDialogFocus } from './useDialogFocus';
 
 interface SlideDrawerProps {
   open: boolean;
   onClose: () => void;
   title: string;
   subtitle?: string;
+  titleId?: string;
   widthClass?: string;
   children: React.ReactNode;
 }
@@ -15,17 +17,13 @@ export function SlideDrawer({
   onClose,
   title,
   subtitle,
+  titleId,
   widthClass = 'max-w-lg',
   children,
 }: SlideDrawerProps) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  const autoTitleId = useId();
+  const resolvedTitleId = titleId || `drawer-title-${autoTitleId}`;
+  const dialogRef = useDialogFocus(open, onClose);
 
   if (!open) return null;
 
@@ -37,13 +35,16 @@ export function SlideDrawer({
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
-        className={`w-full ${widthClass} h-full bg-[var(--surface)] border-l border-[var(--border)] shadow-[var(--shadow-lg)] flex flex-col`}
+        aria-labelledby={resolvedTitleId}
+        className={`w-full ${widthClass} h-full bg-[var(--surface)] border-l border-[var(--border)] shadow-[var(--shadow-lg)] flex flex-col focus:outline-none`}
       >
         <div className="px-5 py-4 border-b border-[var(--border)] flex items-start justify-between gap-4 shrink-0">
           <div className="min-w-0">
-            <h3 className="ds-heading text-lg text-[var(--fg)] m-0">{title}</h3>
+            <h3 id={resolvedTitleId} className="ds-heading text-lg text-[var(--fg)] m-0">{title}</h3>
             {subtitle && (
               <p className="text-xs text-[var(--fg-3)] mt-1 leading-relaxed">{subtitle}</p>
             )}

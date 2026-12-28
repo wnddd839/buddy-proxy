@@ -6,6 +6,7 @@ import {
   annotateModelList,
   buildCheckinTimelinePoints,
   computeModelAvailability,
+  groupCheckinTimelinePoints,
   checkin48hProgress,
   isModelFree,
   mergeModelLists,
@@ -274,5 +275,45 @@ describe('模型公开目录规范化（-free）+ sitePricing 展示契约', () 
     expect(list[0].sites).toEqual(['global']);
     expect(modelFreeSites(list[0], 'global')).toEqual(['global']);
     expect(modelPriceBadges(list[0], 'global')).toEqual(['免费']);
+  });
+});
+
+describe('UX 可访问性与性能回归', () => {
+  it('签到时间轴按分钟聚合，状态优先级 failed > pending > done', () => {
+    const groups = groupCheckinTimelinePoints([
+      { id: 'a', label: 'A', minute: 540, hhmm: '09:00', status: 'done', detail: 'x' },
+      { id: 'b', label: 'B', minute: 540, hhmm: '09:00', status: 'pending', detail: 'y' },
+      { id: 'c', label: 'C', minute: 600, hhmm: '10:00', status: 'done', detail: 'z' },
+    ]);
+    expect(groups).toHaveLength(2);
+    expect(groups[0].points).toHaveLength(2);
+    expect(groups[0].status).toBe('pending');
+    expect(groups[1].status).toBe('done');
+  });
+  it('签到时间轴使用可聚焦按钮并支持点击/聚焦展开详情', () => {
+    const page = src('pages/CheckinPage.tsx');
+    expect(page).toContain('groupCheckinTimelinePoints');
+    expect(page).toContain('aria-label={`${group.hhmm}');
+    expect(page).toContain('onFocus={() => setActiveTimelineMinute(group.minute)}');
+    expect(page).toContain('onClick={(ev) =>');
+  });
+  it('Modal/SlideDrawer 使用共享焦点陷阱并正确绑定 aria-labelledby', () => {
+    const modal = src('components/ui/Modal.tsx');
+    const drawer = src('components/ui/SlideDrawer.tsx');
+    expect(modal).toContain("useDialogFocus(open, onClose)");
+    expect(modal).toContain('ref={dialogRef}');
+    expect(modal).toContain('aria-labelledby={resolvedTitleId}');
+    expect(drawer).toContain("useDialogFocus(open, onClose)");
+    expect(drawer).toContain('aria-labelledby={resolvedTitleId}');
+    const hook = src('components/ui/useDialogFocus.ts');
+    expect(hook).toContain("e.key === 'Escape'");
+    expect(hook).toContain("e.key !== 'Tab'");
+    expect(hook).toContain('previous?.focus?.({ preventScroll: true })');
+  });
+  it('PoolPage 紧凑表补齐禁用/刷新/删除操作', () => {
+    const pool = src('pages/PoolPage.tsx');
+    expect(pool).toContain("handleAccountAction(a, 'toggle')");
+    expect(pool).toContain("handleAccountAction(a, 'refresh')");
+    expect(pool).toContain("handleAccountAction(a, 'delete')");
   });
 });
