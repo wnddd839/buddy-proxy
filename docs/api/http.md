@@ -492,6 +492,8 @@ usage chunk 形如：
 | GET | `/direct-admin/api/codebuddy/accounts/{id}/usage` | 拉取该账号 Credits（剩余/总额） |
 | POST | `/direct-admin/api/codebuddy/accounts/{id}/refresh-token` | 强制刷新 token |
 | POST | `/direct-admin/api/codebuddy/accounts/{id}/test` | 钉死该账号发最小 chat，验证可用性与延迟；body 可选 `{"model":"..."}`，省略时取缓存目录最低倍率模型 |
+| GET | `/direct-admin/api/codebuddy/accounts/{id}/profile` | 返回该账号缓存的脱敏 WorkBuddy 画像（无缓存时 `profile: null`，**不请求上游**）。画像仅含脱敏手机/邮箱、联系方式布尔、去 query/fragment 的头像 URL 与企业身份字段与 `identities[]` 多身份列表；不返回原始 token/手机号/邮箱/uin/wechatOpenId/mpOpenId/oneidAccountId/uniqueUserId |
+| POST | `/direct-admin/api/codebuddy/accounts/{id}/profile/refresh` | 拉取 WorkBuddy 资料接口（CN/GL 主路径 `GET /v2/plugin/accounts`，CN 404/405/501 或结构不含/空 `accounts[]` 时回退 `GET /v2/plugin/account`；使用账号 Bearer、出口与 APIEndpoint/BaseURL/Domain 规则），校验 uid 一致性后持久化安全画像并返回。上游错误返回 `502` JSON（可带 `code`/`upstreamStatus`/缓存 `profile` 与 `warning`），uid 不一致返回 `409`；受现有 admin 鉴权与 CSRF 保护 |
 | POST | `/direct-admin/api/codebuddy/checkin` | 对指定号池内已启用账号批量每日签到；body 可选 `{"site":"domestic"}`，省略时跟随当前激活号池（`CODEBUDDY_SITE`） |
 | POST | `/direct-admin/api/codebuddy/test` | 对指定号池内已启用账号批量 chat 测试（串行 + 小间隔）；body 可选 `{"site":"...","model":"..."}`，路径与 `checkin` 同级以免被 `accounts/{id}` 吞掉 |
 

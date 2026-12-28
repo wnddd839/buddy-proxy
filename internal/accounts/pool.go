@@ -20,6 +20,7 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/atomicwrite"
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
 	"github.com/wnddd839/codebuddy-proxy/internal/egress"
+	"github.com/wnddd839/codebuddy-proxy/internal/profile"
 	"github.com/wnddd839/codebuddy-proxy/internal/strutil"
 )
 
@@ -30,6 +31,9 @@ var (
 	ErrNoCredentials      = errors.New("CodeBuddy account has no credentials")
 	ErrAccountCoolingDown = errors.New("CodeBuddy account is cooling down")
 	ErrQuotaBelowFloor    = errors.New("CodeBuddy account is below the quota floor")
+	// ErrProfileIdentityMismatch reports that a fetched profile belongs to a
+	// different uid than the account it would be written to.
+	ErrProfileIdentityMismatch = errors.New("profile uid does not match account identity")
 )
 
 // 持久化 IO 间接化，便于并发竞态测试编排精确的读写交错（默认仍走真实文件）。
@@ -132,22 +136,25 @@ type Account struct {
 	Transport           string `json:"transport"`
 	// Proxy 是该账号的专用出口（空 = 直连）。形如 socks5h://user:pass@host:port。
 	// 绑死后不随请求漂移：同号换 IP 比同 IP 多号更容易触发风控。
-	Proxy           string     `json:"proxy,omitempty"`
-	AuthType        string     `json:"authType"`
-	APIKey          string     `json:"apiKey,omitempty"`
-	BearerToken     string     `json:"bearerToken,omitempty"`
-	RefreshToken    string     `json:"refreshToken,omitempty"`
-	TokenExpiresAt  int64      `json:"tokenExpiresAt,omitempty"`
-	CredentialHash  string     `json:"credentialHash,omitempty"`
-	AuthStatus      AuthStatus `json:"authStatus"`
-	CreatedAt       int64      `json:"createdAt"`
-	UpdatedAt       int64      `json:"updatedAt"`
-	LastUsedAt      int64      `json:"lastUsedAt,omitempty"`
-	LastSelectedAt  int64      `json:"lastSelectedAt,omitempty"`
-	SuccessRequests int64      `json:"successRequests"`
-	FailedRequests  int64      `json:"failedRequests"`
-	LastError       string     `json:"lastError,omitempty"`
-	CooldownUntil   int64      `json:"cooldownUntil,omitempty"`
+	Proxy          string     `json:"proxy,omitempty"`
+	AuthType       string     `json:"authType"`
+	APIKey         string     `json:"apiKey,omitempty"`
+	BearerToken    string     `json:"bearerToken,omitempty"`
+	RefreshToken   string     `json:"refreshToken,omitempty"`
+	TokenExpiresAt int64      `json:"tokenExpiresAt,omitempty"`
+	CredentialHash string     `json:"credentialHash,omitempty"`
+	AuthStatus     AuthStatus `json:"authStatus"`
+	// Profile is the sanitized cached WorkBuddy profile (no raw tokens or
+	// sensitive identifiers). Nil means never fetched.
+	Profile         *profile.Profile `json:"profile,omitempty"`
+	CreatedAt       int64            `json:"createdAt"`
+	UpdatedAt       int64            `json:"updatedAt"`
+	LastUsedAt      int64            `json:"lastUsedAt,omitempty"`
+	LastSelectedAt  int64            `json:"lastSelectedAt,omitempty"`
+	SuccessRequests int64            `json:"successRequests"`
+	FailedRequests  int64            `json:"failedRequests"`
+	LastError       string           `json:"lastError,omitempty"`
+	CooldownUntil   int64            `json:"cooldownUntil,omitempty"`
 	// CooldownSource 记录冷却的来由，决定它能不能自动解除：
 	//   quota    —— 上游额度耗尽，冷却到 QuotaResetAt；余额恢复就成了脏数据，必须清掉。
 	//   upstream —— 请求被上游限流，只能靠一次成功请求（MarkResult ok）解除。
@@ -353,6 +360,7 @@ func cloneAccount(a Account) Account {
 	a.AuthStatus.LoggedIn = cloneBoolPtr(a.AuthStatus.LoggedIn)
 	a.ModelCooldowns = maps.Clone(a.ModelCooldowns)
 	a.QuotaRemaining = cloneFloatPtr(a.QuotaRemaining)
+	a.Profile = profile.Clone(a.Profile)
 	return a
 }
 
@@ -743,6 +751,11 @@ func NormalizeAccount(raw Account, now int64) Account {
 	proxy := strings.TrimSpace(raw.Proxy)
 
 	expiresAt := raw.TokenExpiresAt
+	enterpriseID := profile.NormalizeEnterpriseID(strutil.Compact(raw.EnterpriseID))
+	tenantID := profile.NormalizeEnterpriseID(strutil.Compact(raw.TenantID))
+	if tenantID == "" {
+		tenantID = enterpriseID
+	}
 	account := Account{
 		ID:                   id,
 		Provider:             "codebuddy",
@@ -755,8 +768,8 @@ func NormalizeAccount(raw Account, now int64) Account {
 		APIEndpoint:          strings.TrimRight(strutil.Compact(raw.APIEndpoint), "/"),
 		ChatCompletionsPath:  strutil.Compact(raw.ChatCompletionsPath),
 		Domain:               strutil.Compact(raw.Domain),
-		EnterpriseID:         strutil.Compact(raw.EnterpriseID),
-		TenantID:             strutil.First(strutil.Compact(raw.TenantID), strutil.Compact(raw.EnterpriseID)),
+		EnterpriseID:         enterpriseID,
+		TenantID:             tenantID,
 		DepartmentFullName:   strutil.Compact(raw.DepartmentFullName),
 		Transport:            transport,
 		Proxy:                proxy,
@@ -767,6 +780,7 @@ func NormalizeAccount(raw Account, now int64) Account {
 		TokenExpiresAt:       expiresAt,
 		CredentialHash:       credHash,
 		AuthStatus:           auth,
+		Profile:              profile.Normalize(raw.Profile),
 		CreatedAt:            created,
 		UpdatedAt:            updated,
 		LastUsedAt:           raw.LastUsedAt,
@@ -1575,6 +1589,11 @@ func upsertAccountInStore(store *Store, normalized Account) Account {
 			if strings.TrimSpace(normalized.Proxy) == "" {
 				normalized.Proxy = existing.Proxy
 			}
+			// Re-importing a credential snapshot must not erase the cached safe
+			// profile; only an explicit profile payload replaces it.
+			if normalized.Profile == nil {
+				normalized.Profile = profile.Clone(existing.Profile)
+			}
 			store.Accounts[i] = normalized
 			replaced = true
 			break
@@ -1798,6 +1817,101 @@ func (p *Pool) ReplaceAccount(account Account) (Account, Store, error) {
 	return p.UpdateAccount(account.ID, func(Account) Account { return account })
 }
 
+// ApplyProfile stores a freshly fetched sanitized profile with the same
+// concurrency and persistence rules as UpdateAccount (gen + persist). It
+// refuses to overwrite an account whose authStatus.UserID disagrees with the
+// fetched uid, and never clears existing identity fields with empty values.
+func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, error) {
+	fresh = *profile.Normalize(&fresh)
+	freshUID := strings.TrimSpace(fresh.UID)
+	if freshUID == "" {
+		return Account{}, Store{}, fmt.Errorf("%w: profile has no uid", ErrProfileIdentityMismatch)
+	}
+	p.mu.Lock()
+	if err := p.ensureLoadedLocked(); err != nil {
+		p.mu.Unlock()
+		return Account{}, Store{}, err
+	}
+	for i := range p.mem.Accounts {
+		if p.mem.Accounts[i].ID != id {
+			continue
+		}
+		current := cloneAccount(p.mem.Accounts[i])
+		oldProfileUID := ""
+		currentFetched := int64(0)
+		if current.Profile != nil {
+			oldProfileUID = strings.TrimSpace(current.Profile.UID)
+			currentFetched = current.Profile.FetchedAt
+		}
+		legacyUID := strings.TrimSpace(current.AuthStatus.UserID)
+		if oldProfileUID != "" {
+			if oldProfileUID != freshUID {
+				out := cloneStore(p.mem)
+				p.mu.Unlock()
+				return Account{}, out, fmt.Errorf("%w: account=%s", ErrProfileIdentityMismatch, id)
+			}
+		} else if legacyUID != "" && profile.IsWorkBuddyUID(legacyUID) && legacyUID != freshUID {
+			// A legacy authStatus.UserID is authoritative only when it already
+			// has the WorkBuddy UUID shape; email/phone/login names are ignored.
+			out := cloneStore(p.mem)
+			p.mu.Unlock()
+			return Account{}, out, fmt.Errorf("%w: account=%s", ErrProfileIdentityMismatch, id)
+		}
+		// Monotonic fetchedAt protection: an older snapshot must not overwrite
+		// a newer cached profile; return the current account unchanged.
+		if current.Profile != nil && fresh.FetchedAt > 0 && fresh.FetchedAt < currentFetched {
+			out := cloneStore(p.mem)
+			p.mu.Unlock()
+			return cloneAccount(current), out, nil
+		}
+		if fresh.FetchedAt <= 0 {
+			fresh.FetchedAt = time.Now().UnixMilli()
+		}
+		merged := profile.MergeProfiles(current.Profile, fresh)
+		if merged.FetchedAt == 0 {
+			merged.FetchedAt = time.Now().UnixMilli()
+		}
+		if strings.TrimSpace(merged.UID) == "" {
+			merged.UID = freshUID
+		}
+		updated := current
+		updated.Profile = &merged
+		// authStatus.UserID/UserName and the custom label stay untouched: the
+		// WorkBuddy uid is authoritative only inside Profile.UID.
+		if merged.Nickname != "" {
+			updated.AuthStatus.UserNickname = merged.Nickname
+		}
+		if strings.TrimSpace(updated.EnterpriseID) == "" && strings.TrimSpace(merged.EnterpriseID) != "" {
+			updated.EnterpriseID = strings.TrimSpace(merged.EnterpriseID)
+			if strings.TrimSpace(updated.TenantID) == "" {
+				updated.TenantID = updated.EnterpriseID
+			}
+		}
+		if strings.TrimSpace(updated.DepartmentFullName) == "" && strings.TrimSpace(merged.DepartmentFullName) != "" {
+			updated.DepartmentFullName = merged.DepartmentFullName
+		}
+		updated.UpdatedAt = time.Now().UnixMilli()
+		p.mem.Accounts[i] = updated
+		p.mem = NormalizeStore(p.mem)
+		p.gen++
+		snap := cloneStore(p.mem)
+		p.mu.Unlock()
+		if err := p.persist(false); err != nil {
+			p.kickFlush()
+			return Account{}, Store{}, err
+		}
+		for _, item := range snap.Accounts {
+			if item.ID == id {
+				return item, snap, nil
+			}
+		}
+		return Account{}, snap, nil
+	}
+	out := cloneStore(p.mem)
+	p.mu.Unlock()
+	return Account{}, out, fmt.Errorf("%w: %s", ErrAccountNotFound, id)
+}
+
 // UpdateAccount applies a local field update to the latest account under the pool lock.
 // The callback must not perform network or disk I/O.
 func (p *Pool) UpdateAccount(id string, update func(Account) Account) (Account, Store, error) {
@@ -1857,6 +1971,12 @@ type Summary struct {
 	HasCredentials      bool   `json:"hasCredentials"`
 	LoggedIn            bool   `json:"loggedIn"`
 	UserID              string `json:"userId,omitempty"`
+	ProfileFetchedAt    int64  `json:"profileFetchedAt,omitempty"`
+	AccountType         string `json:"accountType,omitempty"`
+	EnterpriseName      string `json:"enterpriseName,omitempty"`
+	AvatarURL           string `json:"avatarUrl,omitempty"`
+	Nickname            string `json:"nickname,omitempty"`
+	IsEnterprise        bool   `json:"isEnterprise,omitempty"`
 	UserName            string `json:"userName,omitempty"`
 	UserNickname        string `json:"userNickname,omitempty"`
 	AuthMode            string `json:"authMode,omitempty"`
@@ -1907,6 +2027,20 @@ func SummarizeAccount(account Account) Summary {
 	if account.AuthStatus.LoggedIn != nil {
 		loggedIn = *account.AuthStatus.LoggedIn && HasCredentials(account)
 	}
+	profileFetchedAt := int64(0)
+	accountType := ""
+	enterpriseName := ""
+	avatarURL := ""
+	nickname := ""
+	isEnterprise := false
+	if p := profile.Normalize(account.Profile); p != nil {
+		profileFetchedAt = p.FetchedAt
+		accountType = strutil.First(p.AccountType, p.Type)
+		enterpriseName = p.EnterpriseName
+		avatarURL = p.AvatarURL
+		nickname = p.Nickname
+		isEnterprise = p.IsEnterprise
+	}
 	return Summary{
 		ID:                  account.ID,
 		Provider:            "codebuddy",
@@ -1925,6 +2059,12 @@ func SummarizeAccount(account Account) Summary {
 		HasCredentials:      HasCredentials(account),
 		LoggedIn:            loggedIn,
 		UserID:              account.AuthStatus.UserID,
+		ProfileFetchedAt:    profileFetchedAt,
+		AccountType:         accountType,
+		EnterpriseName:      enterpriseName,
+		AvatarURL:           avatarURL,
+		Nickname:            nickname,
+		IsEnterprise:        isEnterprise,
 		UserName:            account.AuthStatus.UserName,
 		UserNickname:        account.AuthStatus.UserNickname,
 		AuthMode:            account.AuthStatus.AuthMode,

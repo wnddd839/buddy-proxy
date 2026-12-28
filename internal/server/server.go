@@ -1706,6 +1706,12 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 			"accounts": s.summarizeStore(store, s.Svc.Pool.Path()),
 		})
 		return
+	case r.Method == http.MethodGet && action == "profile" && len(parts) == 2:
+		s.handleAccountProfileGet(w, r, id)
+		return
+	case r.Method == http.MethodPost && action == "profile" && len(parts) == 3 && parts[2] == "refresh":
+		s.handleAccountProfileRefresh(w, r, id)
+		return
 	case r.Method == http.MethodPost && action == "test":
 		store, err := s.Svc.Pool.Read()
 		if err != nil {

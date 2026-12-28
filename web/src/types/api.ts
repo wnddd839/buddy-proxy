@@ -41,6 +41,14 @@ export interface AccountSummary {
   loggedIn?: boolean;
   tokenExpired?: boolean;
   userId?: string;
+  profileFetchedAt?: number;
+  accountType?: string;
+  /** 兼容旧字段/画像类型；企业判定见 isEnterpriseAccount。 */
+  type?: string;
+  enterpriseName?: string;
+  avatarUrl?: string;
+  nickname?: string;
+  isEnterprise?: boolean;
   userName?: string;
   userNickname?: string;
   authType?: string;
@@ -517,4 +525,64 @@ export interface ImportAccountsResult {
     status?: 'added' | 'updated' | 'failed' | string;
     error?: string;
   }>;
+}
+
+/** WorkBuddy 用户画像中的单条身份（仅安全字段，敏感值由后端脱敏）。 */
+export interface ProfileIdentity {
+  enterpriseId?: string;
+  enterpriseName?: string;
+  type?: string;
+  current?: boolean;
+  lastLogin?: number | string | null;
+  department?: string;
+  departmentFullName?: string;
+}
+
+/**
+ * GET /direct-admin/api/codebuddy/accounts/{id}/profile 与
+ * POST .../profile/refresh 返回的安全用户画像。
+ * 后端已完成脱敏；前端只展示 *Masked 字段，不展示原始手机、邮箱、UIN 或凭据。
+ */
+export interface AccountProfile {
+  uid?: string;
+  nickname?: string;
+  preferredName?: string;
+  avatarUrl?: string;
+  phoneMasked?: string;
+  emailMasked?: string;
+  type?: string;
+  accountType?: string;
+  /** 企业账号标记：无消费者签到/个人积分，资源摘要需明确说明不适用。 */
+  isEnterprise?: boolean;
+  enterpriseName?: string;
+  enterpriseId?: string;
+  departmentFullName?: string;
+  isCreator?: boolean;
+  isAdmin?: boolean;
+  pluginEnabled?: boolean;
+  deployStatus?: string;
+  areaInfoComplete?: boolean;
+  isCurrentOneIdEnterprise?: boolean;
+  isCurrentOneIdPersonal?: boolean;
+  loginMethod?: string;
+  wecomStatus?: string;
+  logOutEnable?: boolean;
+  isFirstLogin?: boolean;
+  hasWechat?: boolean;
+  hasMP?: boolean;
+  hasOneID?: boolean;
+  hasSSO?: boolean;
+  hasIDP?: boolean;
+  ssoDomain?: string;
+  idp?: string;
+  fetchedAt?: number | string | null;
+  identities?: ProfileIdentity[];
+}
+
+export interface AccountProfileResponse {
+  ok?: boolean;
+  profile?: AccountProfile | null;
+  cached?: boolean;
+  fetchedAt?: number | string | null;
+  error?: string;
 }

@@ -32,8 +32,6 @@ import type {
 import {
   accountConcurrencyDisplay,
   checkin48hProgress,
-  computeAccountStates,
-  computeCreditLevel,
   computeExpirySummary,
   parseQuotaFloorInput,
   type ConcurrencySummary,
@@ -49,6 +47,16 @@ import {
   siteLabel,
 } from '@/lib/format';
 import { apiRequest } from '@/lib/api';
+import {
+  accountConsumerCreditDisplay,
+  accountDisplayStates,
+  consumerCreditLevel,
+  ENTERPRISE_BALANCE_LABEL,
+  ENTERPRISE_BALANCE_TITLE,
+  isEnterpriseAccount,
+  sortAccountsByConsumerCredits,
+  summarizePoolAccountCounts,
+} from '@/lib/profile';
 import { useToast } from '@/hooks/useToast';
 import { useConfirm } from '@/hooks/useConfirm';
 import { Button } from '@/components/ui/Button';
@@ -58,6 +66,7 @@ import { Modal } from '@/components/ui/Modal';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { SlideDrawer } from '@/components/ui/SlideDrawer';
 import { StatusBadge } from '@/components/ui/StatusBadge';
+import { AccountProfileModal } from '@/components/profile/AccountProfileModal';
 import type { TabId } from '@/components/layout/AppShell';
 
 interface PoolPageProps {
@@ -166,6 +175,9 @@ export function PoolPage({
   const [egressCheckRaw, setEgressCheckRaw] = useState('');
   const [egressModalBusy, setEgressModalBusy] = useState(false);
 
+  // 单账号用户画像弹窗
+  const [profileModalAccount, setProfileModalAccount] = useState<AccountSummary | null>(null);
+
   // 跟随 activeSite 同步默认 OAuth 站点（用户手动选过之后不覆盖）
   useEffect(() => {
     if (!oauthSiteTouched) setOauthSite(activeSite);
@@ -238,57 +250,14 @@ export function PoolPage({
     return list;
   }, [models]);
 
-  const counts = useMemo(() => {
-    let ok = 0;
-    let issue = 0;
-    let disabled = 0;
-    let remaining = 0;
-    let total = 0;
-    let unlimited = false;
-    let withSnapshot = 0;
-    let expiring7d = 0;
-
-    for (const a of siteAccounts) {
-      if (!a.enabled) {
-        disabled++;
-        continue;
-      }
-      const states = computeAccountStates(a);
-      const logged = a.loggedIn && a.hasCredentials;
-      const usage = usageByAccount[a.id];
-      const creditLvl = usage?.credits ? computeCreditLevel(usage) : 'good';
-      if (!logged || a.tokenExpired || states.length > 0 || a.lastError || creditLvl !== 'good') {
-        issue++;
-      } else {
-        ok++;
-      }
-      if (usage?.credits) {
-        withSnapshot++;
-        if (usage.credits.unlimited) {
-          unlimited = true;
-        } else {
-          if (usage.credits.remaining != null) remaining += Number(usage.credits.remaining);
-          if (usage.credits.total != null) total += Number(usage.credits.total);
-        }
-        expiring7d += computeExpirySummary(usage).expiringAmount7d;
-      } else if (a.quotaRemaining != null) {
-        withSnapshot++;
-        remaining += Number(a.quotaRemaining);
-      }
-    }
-    return {
-      all: siteAccounts.length,
-      ok,
-      issue,
-      disabled,
-      enabled: ok + issue,
-      remaining,
-      total,
-      unlimited,
-      withSnapshot,
-      expiring7d,
-    };
-  }, [siteAccounts, usageByAccount]);
+  const counts = useMemo(
+    () => summarizePoolAccountCounts(siteAccounts, usageByAccount),
+    [siteAccounts, usageByAccount],
+  );
+  const consumerCheckinAccountCount = useMemo(
+    () => siteAccounts.filter((a) => !isEnterpriseAccount(a)).length,
+    [siteAccounts],
+  );
 
   const domesticTotal =
     status?.accounts?.domesticCount ??
@@ -305,10 +274,10 @@ export function PoolPage({
       if (statusFilter === 'disabled' && a.enabled) return false;
       if (statusFilter !== 'all' && statusFilter !== 'disabled') {
         if (!a.enabled) return false;
-        const states = computeAccountStates(a);
+        const states = accountDisplayStates(a);
         const logged = a.loggedIn && a.hasCredentials;
         const usage = usageByAccount[a.id];
-        const creditLvl = usage?.credits ? computeCreditLevel(usage) : 'good';
+        const creditLvl = consumerCreditLevel(a, usage);
         const hasIssue =
           !logged || a.tokenExpired || states.length > 0 || !!a.lastError || creditLvl !== 'good';
         if (statusFilter === 'ok' && hasIssue) return false;
@@ -322,18 +291,7 @@ export function PoolPage({
     });
 
     if (sortBy === 'default') return filtered;
-    const creditScore = (a: AccountSummary) => {
-      const u = usageByAccount[a.id];
-      if (u?.credits?.unlimited || a.quotaUnlimited) return Number.MAX_SAFE_INTEGER;
-      if (u?.credits?.remaining != null) return Number(u.credits.remaining);
-      if (a.quotaRemaining != null) return Number(a.quotaRemaining);
-      return -1;
-    };
-    return filtered.slice().sort((x, y) => {
-      const dx = creditScore(x);
-      const dy = creditScore(y);
-      return sortBy === 'credits-desc' ? dy - dx : dx - dy;
-    });
+    return sortAccountsByConsumerCredits(filtered, usageByAccount, sortBy);
   }, [siteAccounts, statusFilter, search, sortBy, usageByAccount]);
 
   // 批量签到
@@ -356,8 +314,16 @@ export function PoolPage({
         parts.length ? parts.join(' · ') : data.note || '当前号池没有可签到的账号',
         data.ok ? 'success' : 'error',
       );
+      const enterpriseIds = new Set(
+        siteAccounts.filter((a) => isEnterpriseAccount(a)).map((a) => a.id),
+      );
       for (const item of data.results || []) {
-        if (item.ok && item.accountId && !item.alreadyCheckedIn) {
+        if (
+          item.ok &&
+          item.accountId &&
+          !item.alreadyCheckedIn &&
+          !enterpriseIds.has(item.accountId)
+        ) {
           await onFetchAccountUsage(item.accountId, true);
         }
       }
@@ -434,6 +400,10 @@ export function PoolPage({
     setBusyAction(key);
     try {
       if (action === 'checkin') {
+        if (isEnterpriseAccount(account)) {
+          showToast('企业账号无消费者签到，不适用', 'default');
+          return;
+        }
         const res = await apiRequest<PoolCheckinResult>('/direct-admin/api/codebuddy/checkin', {
           method: 'POST',
           body: JSON.stringify({ accountId: account.id }),
@@ -452,13 +422,17 @@ export function PoolPage({
         } else if (res.note) {
           showToast(res.note, res.ok ? 'success' : 'error');
         }
-        if (item?.ok && !item.alreadyCheckedIn) {
+        if (item?.ok && !item.alreadyCheckedIn && !isEnterpriseAccount(account)) {
           await onFetchAccountUsage(account.id, true);
         }
         await onRefreshStatus();
         return;
       }
       if (action === 'usage') {
+        if (isEnterpriseAccount(account)) {
+          showToast('企业账号，个人积分/余额不适用', 'default');
+          return;
+        }
         await onFetchAccountUsage(account.id, false);
         return;
       }
@@ -779,6 +753,12 @@ export function PoolPage({
     else setEgressSelect('');
   };
 
+  // 打开单账号用户画像弹窗（卡片菜单与紧凑表共用入口）
+  const openAccountProfileModal = (account: AccountSummary) => {
+    setOpenMenuId(null);
+    setProfileModalAccount(account);
+  };
+
   const handleCheckAccountEgress = async () => {
     if (!egressModalAccount) return;
     setEgressCheckRaw('检测中…（走一次真实 HTTPS 请求）');
@@ -846,6 +826,13 @@ export function PoolPage({
   };
 
   const renderCheckinPill = (a: AccountSummary) => {
+    if (isEnterpriseAccount(a)) {
+      return (
+        <StatusBadge tone="neutral" title="企业账号无消费者签到，不适用">
+          企业账号 · 签到不适用
+        </StatusBadge>
+      );
+    }
     const state = a.checkinToday || 'none';
     const progress = checkin48hProgress(a.checkinCount48h);
     let tone: 'ok' | 'err' | 'neutral' = 'neutral';
@@ -978,7 +965,10 @@ export function PoolPage({
       <div className="border-y border-[var(--border)] grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border)]">
         <div className="py-3.5 sm:pr-5">
           <div className="flex items-center justify-between text-[11px] text-[var(--fg-3)]">
-            <span>号池总剩余 Credits（{siteLabel(activeSite)}站）</span>
+            <span>
+              号池总剩余 Credits（{siteLabel(activeSite)}站）
+              {counts.enterprise > 0 ? ' · 不含企业账号' : ''}
+            </span>
             {counts.expiring7d > 0 && (
               <span className="text-[var(--warn)]">7 日到期 {counts.expiring7d.toFixed(0)}</span>
             )}
@@ -989,7 +979,9 @@ export function PoolPage({
                 ? '不限量'
                 : counts.withSnapshot > 0
                   ? formatCompactNumber(Math.round(counts.remaining))
-                  : '—'}
+                  : counts.personalEnabled === 0 && counts.enterprise > 0
+                    ? '不适用'
+                    : '—'}
             </span>
             {!counts.unlimited && counts.total > 0 && (
               <span className="ds-mono text-xs text-[var(--fg-3)]">
@@ -1149,7 +1141,7 @@ export function PoolPage({
               variant="subtle"
               size="xs"
               loading={checkinBusy}
-              disabled={!siteAccounts.length}
+              disabled={!consumerCheckinAccountCount}
               onClick={handlePoolCheckin}
             >
               <CalendarCheck2 className="w-3.5 h-3.5" />
@@ -1258,24 +1250,14 @@ export function PoolPage({
                 <tbody className="divide-y divide-[var(--border)]">
                   {visibleAccounts.map((a) => {
                     const usage = usageByAccount[a.id];
-                    const states = computeAccountStates(a);
+                    const enterprise = isEnterpriseAccount(a);
+                    const states = accountDisplayStates(a);
                     const cc = accountConcurrencyDisplay(
                       concurrency.byAccount[a.id],
                       concurrency.accountsKnown,
                     );
                     const logged = a.loggedIn && a.hasCredentials;
-                    const rem = usage?.credits?.unlimited
-                      ? '不限量'
-                      : usage?.credits?.remaining != null
-                        ? String(usage.credits.remaining)
-                        : a.quotaRemaining != null
-                          ? String(a.quotaRemaining)
-                          : '—';
-                    const tot = usage?.credits?.unlimited
-                      ? ''
-                      : usage?.credits?.total != null
-                        ? ` / ${usage.credits.total}`
-                        : '';
+                    const creditDisplay = accountConsumerCreditDisplay(a, usage);
                     return (
                       <tr key={a.id} className="hover:bg-[var(--surface-2)]/60 transition-colors">
                         <td className="py-2.5 px-3.5">
@@ -1302,8 +1284,16 @@ export function PoolPage({
                           </div>
                         </td>
                         <td className="py-2.5 px-3 ds-mono text-[var(--fg)]">
-                          {rem}
-                          <span className="text-[var(--fg-3)]">{tot}</span>
+                          {enterprise ? (
+                            <StatusBadge tone="neutral" title={ENTERPRISE_BALANCE_TITLE}>
+                              {ENTERPRISE_BALANCE_LABEL}
+                            </StatusBadge>
+                          ) : (
+                            <>
+                              {creditDisplay.tableRemaining}
+                              <span className="text-[var(--fg-3)]">{creditDisplay.tableTotal}</span>
+                            </>
+                          )}
                         </td>
                         <td className="py-2.5 px-3 ds-mono text-[var(--fg-2)]">
                           {cc.known ? (
@@ -1318,16 +1308,29 @@ export function PoolPage({
                         </td>
                         <td className="py-2.5 px-3.5 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1">
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              loading={busyAction === `${a.id}:checkin`}
-                              disabled={!!busyAction}
-                              aria-label={`签到 ${a.label || a.id}`}
-                              onClick={() => handleAccountAction(a, 'checkin')}
-                            >
-                              签到
-                            </Button>
+                            {enterprise ? (
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                disabled
+                                title="企业账号无消费者签到，不适用"
+                                aria-label={`企业账号签到不适用 ${a.label || a.id}`}
+                                onClick={() => handleAccountAction(a, 'checkin')}
+                              >
+                                不适用
+                              </Button>
+                            ) : (
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                loading={busyAction === `${a.id}:checkin`}
+                                disabled={!!busyAction}
+                                aria-label={`签到 ${a.label || a.id}`}
+                                onClick={() => handleAccountAction(a, 'checkin')}
+                              >
+                                签到
+                              </Button>
+                            )}
                             <Button
                               variant="ghost"
                               size="xs"
@@ -1338,25 +1341,39 @@ export function PoolPage({
                             >
                               测试
                             </Button>
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              loading={busyAction === `${a.id}:usage`}
-                              disabled={!!busyAction}
-                              aria-label={`查询余额 ${a.label || a.id}`}
-                              onClick={() => handleAccountAction(a, 'usage')}
-                            >
-                              余额
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              disabled={!!busyAction}
-                              aria-label={`设置出口 ${a.label || a.id}`}
-                              onClick={() => openAccountEgressModal(a)}
-                            >
-                              出口
-                            </Button>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            loading={busyAction === `${a.id}:usage`}
+                            disabled={!!busyAction || enterprise}
+                            title={enterprise ? ENTERPRISE_BALANCE_TITLE : undefined}
+                            aria-label={
+                              enterprise
+                                ? `企业账号余额不适用 ${a.label || a.id}`
+                                : `查询余额 ${a.label || a.id}`
+                            }
+                            onClick={() => handleAccountAction(a, 'usage')}
+                          >
+                            {enterprise ? '不适用' : '余额'}
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            disabled={!!busyAction}
+                            aria-label={`用户画像 ${a.label || a.id}`}
+                            onClick={() => openAccountProfileModal(a)}
+                          >
+                            画像
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            disabled={!!busyAction}
+                            aria-label={`设置出口 ${a.label || a.id}`}
+                            onClick={() => openAccountEgressModal(a)}
+                          >
+                            出口
+                          </Button>
                             <Button
                               variant="ghost"
                               size="xs"
@@ -1402,16 +1419,22 @@ export function PoolPage({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {visibleAccounts.map((a) => {
               const logged = a.loggedIn && a.hasCredentials;
-              const states = computeAccountStates(a);
+              const enterprise = isEnterpriseAccount(a);
+              const states = accountDisplayStates(a);
               const usage = usageByAccount[a.id];
               const cc = accountConcurrencyDisplay(
                 concurrency.byAccount[a.id],
                 concurrency.accountsKnown,
               );
-              const expiry = usage?.credits ? computeExpirySummary(usage) : null;
-              const creditLvl = usage ? computeCreditLevel(usage) : 'good';
+              const creditDisplay = accountConsumerCreditDisplay(a, usage);
+              const expiry =
+                !enterprise && usage?.credits ? computeExpirySummary(usage) : null;
+              const creditLvl = consumerCreditLevel(a, usage);
               const ratio =
-                usage?.credits && !usage.credits.unlimited && Number(usage.credits.total) > 0
+                !enterprise &&
+                usage?.credits &&
+                !usage.credits.unlimited &&
+                Number(usage.credits.total) > 0
                   ? Math.min(
                       100,
                       Math.max(
@@ -1471,11 +1494,16 @@ export function PoolPage({
                         variant="ghost"
                         size="xs"
                         loading={busyAction === `${a.id}:usage`}
-                        disabled={!!busyAction}
-                        aria-label={`查询余额 ${a.label || a.id}`}
+                        disabled={!!busyAction || enterprise}
+                        title={enterprise ? ENTERPRISE_BALANCE_TITLE : undefined}
+                        aria-label={
+                          enterprise
+                            ? `企业账号余额不适用 ${a.label || a.id}`
+                            : `查询余额 ${a.label || a.id}`
+                        }
                         onClick={() => handleAccountAction(a, 'usage')}
                       >
-                        {usage?.credits ? '刷新余额' : '查余额'}
+                        {enterprise ? '余额不适用' : usage?.credits ? '刷新余额' : '查余额'}
                       </Button>
                       <button
                         type="button"
@@ -1497,11 +1525,11 @@ export function PoolPage({
                         >
                           <button
                             type="button"
-                            disabled={!!busyAction}
+                            disabled={!!busyAction || enterprise}
                             onClick={() => handleAccountAction(a, 'checkin')}
                             className="px-3 py-1.5 text-left text-[var(--fg-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                           >
-                            立即签到
+                            {enterprise ? '签到不适用' : '立即签到'}
                           </button>
                           <button
                             type="button"
@@ -1518,6 +1546,14 @@ export function PoolPage({
                             className="px-3 py-1.5 text-left text-[var(--fg-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                           >
                             设置出口
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!!busyAction}
+                            onClick={() => openAccountProfileModal(a)}
+                            className="px-3 py-1.5 text-left text-[var(--fg-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                          >
+                            用户画像
                           </button>
                           <button
                             type="button"
@@ -1545,7 +1581,11 @@ export function PoolPage({
                   <div className="ds-surface-2 p-3 space-y-2">
                     <div className="flex items-center justify-between gap-2 text-xs">
                       <span className="text-[var(--fg-2)]">Credits 余额</span>
-                      {usage?.error ? (
+                      {enterprise ? (
+                        <StatusBadge tone="neutral" title={ENTERPRISE_BALANCE_TITLE}>
+                          {ENTERPRISE_BALANCE_LABEL}
+                        </StatusBadge>
+                      ) : usage?.error ? (
                         <StatusBadge tone="err" title={usage.error}>
                           查询失败
                         </StatusBadge>
@@ -1571,12 +1611,12 @@ export function PoolPage({
                         </div>
                       ) : (
                         <span className="ds-mono text-[var(--fg-3)]">
-                          {a.quotaRemaining != null ? `${a.quotaRemaining}（缓存）` : '尚未查询'}
+                          {creditDisplay.cardValue}
                         </span>
                       )}
                     </div>
 
-                    {usage?.credits && (
+                    {!enterprise && usage?.credits && (
                       <div className="h-1.5 w-full rounded-full overflow-hidden bg-[var(--border)]">
                         <div
                           className="h-full rounded-full transition-all duration-300"
@@ -2171,6 +2211,21 @@ export function PoolPage({
           </div>
         </div>
       </Modal>
+
+      {/* ==================== 单账号用户画像弹窗 ==================== */}
+      <AccountProfileModal
+        account={profileModalAccount}
+        product={
+          status?.poolProduct ||
+          status?.product ||
+          status?.config?.poolProduct ||
+          status?.config?.product ||
+          'codebuddy'
+        }
+        usage={profileModalAccount ? usageByAccount[profileModalAccount.id] : undefined}
+        onFetchAccountUsage={onFetchAccountUsage}
+        onClose={() => setProfileModalAccount(null)}
+      />
     </div>
   );
 }
