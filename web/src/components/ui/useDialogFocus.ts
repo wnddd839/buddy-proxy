@@ -1,4 +1,5 @@
 import { useEffect, useRef, type RefObject } from 'react';
+import { collectFocusable, resolveTabTrapAction } from './dialogFocus';
 
 /**
  * 弹框/抽屉的键盘可访问性：打开时聚焦首个可操作元素，Tab 在内部循环，
@@ -13,40 +14,33 @@ export function useDialogFocus(open: boolean, onClose: () => void): RefObject<HT
     if (!open) return;
     const dialog = dialogRef.current;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const focusable = (): HTMLElement[] => {
-      if (!dialog) return [];
-      return Array.from(
-        dialog.querySelectorAll<HTMLElement>(
-          'a[href],button:not([disabled]),textarea:not([disabled]),input:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((el) => !el.hasAttribute('aria-hidden'));
-    };
-    const first = focusable()[0] ?? dialog;
+    const first = collectFocusable(dialog)[0] ?? dialog;
     first?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         onCloseRef.current();
         return;
       }
       if (e.key !== 'Tab') return;
-      const items = focusable();
-      if (!items.length) {
+      const items = collectFocusable(dialog);
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const activeIndex = active ? items.indexOf(active) : -1;
+      const action = resolveTabTrapAction({
+        itemCount: items.length,
+        activeIndex,
+        shiftKey: e.shiftKey,
+      });
+      if (action === 'focus-dialog') {
         e.preventDefault();
         dialog?.focus();
-        return;
-      }
-      const firstEl = items[0];
-      const lastEl = items[items.length - 1];
-      const active = document.activeElement;
-      if (e.shiftKey) {
-        if (active === firstEl || active === dialog || !dialog?.contains(active)) {
-          e.preventDefault();
-          lastEl.focus();
-        }
-      } else if (active === lastEl) {
+      } else if (action === 'focus-first') {
         e.preventDefault();
-        firstEl.focus();
+        items[0]?.focus();
+      } else if (action === 'focus-last') {
+        e.preventDefault();
+        items[items.length - 1]?.focus();
       }
     };
     document.addEventListener('keydown', onKey, true);

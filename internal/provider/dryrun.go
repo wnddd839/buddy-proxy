@@ -102,9 +102,12 @@ func DryRun(opts DryRunOptions) DryRunResult {
 		res.Warnings = append(res.Warnings,
 			"system 内容被剥离 —— 模型看到的与客户端发的不一致")
 	}
-	if !opts.KeepSystem && res.InMessages > 0 && res.OutMessages == res.InMessages {
+	// fold 把 system 位替换成内置人设、原 system 折进 user，条数通常不变
+	// （1 system + N user 仍是同样的条数），不能用「条数没变」判断折叠失败。
+	// 只有客户端本来就没有 system 内容时，fold 才确实没有东西可折。
+	if !opts.KeepSystem && res.InSystemLen == 0 {
 		res.Warnings = append(res.Warnings,
-			"fold 档但条数没变 —— 客户端可能本来就没有 system，折叠未生效")
+			"fold 档但客户端没有 system —— 没有内容可折叠")
 	}
 
 	return res

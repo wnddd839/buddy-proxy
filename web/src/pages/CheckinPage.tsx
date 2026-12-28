@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { Clock, FileText, RefreshCw, Sparkles } from 'lucide-react';
 import type {
   AccountSummary,
@@ -13,6 +13,7 @@ import {
   checkin48hProgress,
   groupCheckinTimelinePoints,
   inferCheckinMode,
+  nextTimelineIndex,
   validateCheckinRules,
 } from '@/lib/domain';
 import {
@@ -96,6 +97,7 @@ export function CheckinPage({
   const [logOpen, setLogOpen] = useState(false);
   const [logLoading, setLogLoading] = useState(false);
   const [logEntries, setLogEntries] = useState<CheckinLogEntry[]>([]);
+  const [logError, setLogError] = useState('');
 
   // 仅在首次加载或外部 config 变更且当前无未保存草稿时初始化草稿
   useEffect(() => {
@@ -163,12 +165,27 @@ export function CheckinPage({
   }, [domesticAccounts, draft]);
   const timelineGroups = useMemo(() => groupCheckinTimelinePoints(timelinePoints), [timelinePoints]);
   const [activeTimelineMinute, setActiveTimelineMinute] = useState<number | null>(null);
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const focusOpenedRef = useRef<number | null>(null);
   useEffect(() => {
     if (activeTimelineMinute == null) return;
     const close = () => setActiveTimelineMinute(null);
     window.addEventListener('click', close);
     return () => window.removeEventListener('click', close);
   }, [activeTimelineMinute]);
+
+  const handleTimelineKeyDown = (ev: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      setActiveTimelineMinute(null);
+      return;
+    }
+    const next = nextTimelineIndex(index, timelineGroups.length, ev.key);
+    if (next == null) return;
+    ev.preventDefault();
+    const buttons = timelineRef.current?.querySelectorAll<HTMLButtonElement>('[data-timeline-dot]');
+    buttons?.[next]?.focus();
+  };
 
   const updateRule = (accountId: string, patch: Partial<CheckinRule>) => {
     setJustSaved(false);
@@ -329,6 +346,7 @@ export function CheckinPage({
   const openLogDrawer = async () => {
     setLogOpen(true);
     setLogLoading(true);
+    setLogError('');
     try {
       const data = await apiRequest<{ entries?: CheckinLogEntry[] }>('/direct-admin/api/checkin-log');
       const sorted = (data.entries || [])
@@ -336,7 +354,9 @@ export function CheckinPage({
         .sort((x, y) => (y.ranAt || y.at || 0) - (x.ranAt || x.at || 0));
       setLogEntries(sorted);
     } catch (e: unknown) {
-      showToast(e instanceof Error ? e.message : String(e), 'error');
+      const msg = e instanceof Error ? e.message : String(e);
+      setLogError(msg);
+      showToast(msg, 'error');
     } finally {
       setLogLoading(false);
     }
@@ -468,7 +488,7 @@ export function CheckinPage({
           </span>
         </div>
 
-        <div className="relative pt-6 pb-2 px-1">
+        <div className="relative pt-6 pb-2 px-3" ref={timelineRef}>
           <div className="h-2.5 w-full rounded-full bg-[var(--surface-2)] relative border border-[var(--border)]">
             {/* 08:00 - 23:00 建议活跃区 */}
             <div
@@ -479,7 +499,7 @@ export function CheckinPage({
                 background: 'var(--info-bg)',
               }}
             />
-            {timelineGroups.map((group) => {
+            {timelineGroups.map((group, index) => {
               const pct = (group.minute / 1440) * 100;
               const dotBg =
                 group.status === 'done'
@@ -488,6 +508,8 @@ export function CheckinPage({
                     ? 'var(--err)'
                     : 'var(--info)';
               const open = activeTimelineMinute === group.minute;
+              const tipId = `timeline-tip-${group.minute}`;
+              const tipAlign = pct <= 40 ? 'left-0' : pct >= 60 ? 'right-0' : 'left-1/2 -translate-x-1/2';
               const summary = group.points
                 .map((pt) => `${pt.label} · ${pt.hhmm} (${pt.detail})`)
                 .join('；');
@@ -499,29 +521,49 @@ export function CheckinPage({
                 >
                   <button
                     type="button"
+                    data-timeline-dot={group.minute}
                     aria-label={`${group.hhmm}，${group.points.length} 个账号：${summary}`}
                     aria-expanded={open}
+                    aria-controls={tipId}
                     title={`${group.hhmm} · ${group.points.map((pt) => pt.label).join('、')}`}
                     onClick={(ev) => {
                       ev.stopPropagation();
-                      setActiveTimelineMinute(group.minute);
+                      // 桌面端点击顺序是 focus → click：用 ref 消费这次 focus 的开合，
+                      // 避免刚打开就被 toggle 关掉；触屏/再次点击同一圆点则正常切换。
+                      if (focusOpenedRef.current === group.minute) {
+                        focusOpenedRef.current = null;
+                        setActiveTimelineMinute(group.minute);
+                      } else {
+                        setActiveTimelineMinute((cur) =>
+                          cur === group.minute ? null : group.minute,
+                        );
+                      }
+                    }}
+                    onFocusCapture={() => {
+                      focusOpenedRef.current = group.minute;
                     }}
                     onFocus={() => setActiveTimelineMinute(group.minute)}
-                    onBlur={() => setActiveTimelineMinute((cur) => (cur === group.minute ? null : cur))}
-                    className="relative block w-4 h-4 p-0 rounded-full border-0 bg-transparent cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--info)]"
+                    onBlur={() => {
+                      if (focusOpenedRef.current === group.minute) focusOpenedRef.current = null;
+                      setActiveTimelineMinute((cur) => (cur === group.minute ? null : cur));
+                    }}
+                    onKeyDown={(ev) => handleTimelineKeyDown(ev, index)}
+                    className="relative block w-6 h-6 p-0 rounded-full border-0 bg-transparent cursor-pointer touch-manipulation focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--info)]"
                   >
                     <span
-                      className="block w-3.5 h-3.5 rounded-full border-2 border-[var(--surface)] transition-transform group-hover:scale-125"
+                      className="block w-3.5 h-3.5 mx-auto rounded-full border-2 border-[var(--surface)] transition-transform group-hover:scale-125"
                       style={{ background: dotBg }}
                     />
                     {group.points.length > 1 && (
-                      <span className="absolute -right-2 -top-2 min-w-4 h-4 px-0.5 rounded-full bg-[var(--info)] text-[var(--on-accent,white)] text-[9px] leading-4 text-center ds-mono pointer-events-none">
+                      <span className="absolute -right-1 -top-1 min-w-4 h-4 px-0.5 rounded-full bg-[var(--info)] text-[var(--on-accent,white)] text-[9px] leading-4 text-center ds-mono pointer-events-none">
                         {group.points.length}
                       </span>
                     )}
                   </button>
                   <div
-                    className={`${open ? 'block' : 'hidden group-hover:block group-focus-within:block'} absolute bottom-6 left-1/2 -translate-x-1/2 whitespace-nowrap px-2.5 py-1 text-[11px] ds-mono rounded-[var(--radius-sm)] bg-[var(--surface)] border border-[var(--border-strong)] shadow-[var(--shadow-lg)] text-[var(--fg)] z-20 pointer-events-none`}
+                    id={tipId}
+                    role="tooltip"
+                    className={`${open ? 'block' : 'hidden group-hover:block group-focus-within:block'} absolute bottom-7 ${tipAlign} max-w-[min(12rem,50vw)] whitespace-normal break-words px-2.5 py-1 text-[11px] ds-mono rounded-[var(--radius-sm)] bg-[var(--surface)] border border-[var(--border-strong)] shadow-[var(--shadow-lg)] text-[var(--fg)] z-20 pointer-events-none`}
                   >
                     {group.points.map((pt) => (
                       <div key={pt.id}>
@@ -533,6 +575,11 @@ export function CheckinPage({
               );
             })}
           </div>
+          {!timelineGroups.length && (
+            <div className="mt-3 text-xs text-[var(--fg-3)]">
+              当前没有可展示的签到时刻（需已启用账号且存在固定/窗口排程或下次签到时间）。
+            </div>
+          )}
           <div className="flex justify-between text-[10px] ds-mono text-[var(--fg-3)] mt-2">
             <span>00:00</span>
             <span>06:00</span>
@@ -937,6 +984,12 @@ export function CheckinPage({
                   <tr>
                     <td colSpan={6} className="py-8 text-center text-[var(--fg-3)]">
                       正在加载审计日志…
+                    </td>
+                  </tr>
+                ) : logError ? (
+                  <tr>
+                    <td colSpan={6} className="py-8 text-center text-[var(--err)]">
+                      审计日志加载失败：{logError}（可点击右上角「刷新日志」重试）
                     </td>
                   </tr>
                 ) : !logEntries.length ? (

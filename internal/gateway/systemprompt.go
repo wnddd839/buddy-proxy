@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -90,29 +91,62 @@ var (
 	// 用通用 5 位 1xxxx 正则，别再维护一份会漏的手工白名单：
 	// 线上出现过 11134，旧白名单漏它 → ErrorCode 为空 → 被误标成 Status=0（传输失败）。
 	//
-	// 约束要严，别把网络地址/端口里的数字当错误码：
-	//  - 前面不能是 ':'（127.0.0.1:14080 里的 14080 是 WARP 本地端口）、
-	//    也不能是 '.'（IP 片段）、数字或字母（避免拼在更长串里）；
-	//  - 用 \b 边界挡住 3 位 HTTP 状态、6 位数字、长度/耗时、十六进制 ID。
-	upstreamBareCodePattern = regexp.MustCompile(`(^|[^:\.\w])(1\d{4})\b`)
+	// 约束要严，别把网络地址/端口/路径/参数里的数字当错误码：
+	//  - 前后都不能紧贴 ASCII 词字符（字母/数字/下划线，避免拼在更长串里）、
+	//    ':'（127.0.0.1:14080）、'.'（IP 片段/小数）、'/'（URL 路径）、'-'（ID）、
+	//    '=' / '?' / '&'（key=value、查询参数）、'\\'、'+'、'#'、'@'、'%'；
+	//  - 前后都要求是空白/括号/标点/中文等分隔符或文本边界，
+	//    这样 3 位 HTTP 状态、6 位数字、长度/耗时、十六进制 ID 都不会命中。
+	upstreamBareCodePattern = regexp.MustCompile(`(^|[^0-9A-Za-z_:./\\+=?&#@%-])(1\d{4})([^0-9A-Za-z_:./\\+=?&#@%-]|$)`)
 )
 
 // systemPromptErrorStatus 把上游错误压成面板可读的 (status, code)。
-// 上游有响应但拒绝 → 该 HTTP 状态；根本没拿到响应（建连 / 首内容前断流）→ 0。
+// 上游有 HTTP 响应但拒绝 → 该 HTTP 状态；流已建立后（HTTP 200）在流级失败
+// （流中断/协议错误/上游流内报错/空回合/工具参数截断）→ 502，不能混成 0；
+// 根本没拿到响应（建连失败 / 首内容前断流）→ 0。
 func systemPromptErrorStatus(err error) (int, string) {
 	if err == nil {
 		return http.StatusOK, ""
 	}
 	msg := err.Error()
+	var chatErr *provider.ChatError
+	if errors.As(err, &chatErr) && chatErr.Status > 0 {
+		return chatErr.Status, upstreamErrorCode(msg)
+	}
 	if m := upstreamStatusPattern.FindStringSubmatch(msg); m != nil {
 		if n, convErr := strconv.Atoi(m[1]); convErr == nil {
 			return n, upstreamErrorCode(msg)
 		}
 	}
+	if isStreamLevelFailure(msg) {
+		return http.StatusBadGateway, upstreamErrorCode(msg)
+	}
 	if code := upstreamErrorCode(msg); code != "" {
 		return http.StatusBadGateway, code
 	}
 	return 0, ""
+}
+
+// isStreamLevelFailure 判断错误是否发生在上游已建立响应/流之后。
+// 这些错误不是「建连/首内容前断流」，不应被记成 Status=0（传输失败）。
+func isStreamLevelFailure(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, marker := range []string{
+		"chat completion stream after delivering content",
+		"chat completion stream truncated after delivering content",
+		"chat completion stream stalled after delivering content",
+		"chat completion stream:",
+		"upstream aborted with empty completed turn",
+		"upstream truncated tool call arguments",
+		"codebuddy upstream error",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	// 其它未显式列出的流错误：排除明确标注「首内容前」的传输类失败。
+	return strings.Contains(lower, "chat completion stream") &&
+		!strings.Contains(lower, "before first content")
 }
 
 func upstreamErrorCode(msg string) string {

@@ -30,10 +30,12 @@ import type {
   StatusPayload,
 } from '@/types/api';
 import {
+  accountConcurrencyDisplay,
   checkin48hProgress,
   computeAccountStates,
   computeCreditLevel,
   computeExpirySummary,
+  parseQuotaFloorInput,
   type ConcurrencySummary,
 } from '@/lib/domain';
 import {
@@ -63,8 +65,13 @@ interface PoolPageProps {
   activeSite: Site;
   usageByAccount: Record<string, AccountUsageItem>;
   concurrency: ConcurrencySummary;
+  concurrencyError: string;
   models: ModelItem[];
   quotaFloorSaved: number | null;
+  quotaFloorLoading: boolean;
+  quotaFloorLoadError: string;
+  onRetryQuotaFloor: () => Promise<void> | void;
+  onRetryConcurrency: () => Promise<void> | void;
   onQuotaFloorSavedChange: (v: number) => void;
   egressState: ProxiesPayload;
   onRefreshEgress: () => Promise<void>;
@@ -87,8 +94,13 @@ export function PoolPage({
   activeSite,
   usageByAccount,
   concurrency,
+  concurrencyError,
   models,
   quotaFloorSaved,
+  quotaFloorLoading,
+  quotaFloorLoadError,
+  onRetryQuotaFloor,
+  onRetryConcurrency,
   onQuotaFloorSavedChange,
   egressState,
   onRefreshEgress,
@@ -112,6 +124,7 @@ export function PoolPage({
   const [expandedExpiry, setExpandedExpiry] = useState<Record<string, boolean>>({});
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState('');
+  const busyActionRef = useRef('');
 
   // 批量操作结果
   const [checkinBusy, setCheckinBusy] = useState(false);
@@ -138,7 +151,7 @@ export function PoolPage({
   // 选号门槛 + 出口代理池右侧抽屉
   const [strategyDrawerOpen, setStrategyDrawerOpen] = useState(false);
   const [quotaFloorInput, setQuotaFloorInput] = useState(
-    quotaFloorSaved != null ? String(quotaFloorSaved) : '0',
+    quotaFloorSaved != null ? String(quotaFloorSaved) : '',
   );
   const [quotaFloorSaving, setQuotaFloorSaving] = useState(false);
   const [quotaFloorError, setQuotaFloorError] = useState('');
@@ -413,8 +426,11 @@ export function PoolPage({
     account: AccountSummary,
     action: 'test' | 'usage' | 'checkin' | 'toggle' | 'refresh' | 'delete',
   ) => {
-    setOpenMenuId(null);
     const key = `${account.id}:${action}`;
+    // 同步 ref 守卫：同一轮渲染内连续点击两个操作不会互相覆盖 busyAction。
+    if (busyActionRef.current) return;
+    busyActionRef.current = key;
+    setOpenMenuId(null);
     setBusyAction(key);
     try {
       if (action === 'checkin') {
@@ -501,6 +517,7 @@ export function PoolPage({
     } catch (e: unknown) {
       showToast(e instanceof Error ? e.message : String(e), 'error');
     } finally {
+      busyActionRef.current = '';
       setBusyAction('');
     }
   };
@@ -617,11 +634,12 @@ export function PoolPage({
 
   // 选号门槛保存
   const quotaFloorDirty =
-    quotaFloorSaved != null && Number(quotaFloorInput) !== quotaFloorSaved;
+    quotaFloorSaved != null &&
+    (quotaFloorInput.trim() === '' || parseQuotaFloorInput(quotaFloorInput) !== quotaFloorSaved);
 
   const handleSaveQuotaFloor = async () => {
-    const v = Number(quotaFloorInput);
-    if (!Number.isFinite(v) || v < 0) {
+    const v = parseQuotaFloorInput(quotaFloorInput);
+    if (v == null) {
       showToast('请填 0 或正数（0 = 不启用）', 'error');
       return;
     }
@@ -854,6 +872,11 @@ export function PoolPage({
     );
   };
 
+  // 并发快照未知/失败时的统一说明：绝不把缺失数据渲染成 0 在途。
+  const concurrencyUnknownTitle = concurrencyError
+    ? `并发数据加载失败：${concurrencyError}`
+    : '并发数据尚未加载';
+
   return (
     <div id="tab-pool" className="ds-page-enter space-y-5">
       <PageHeader
@@ -868,7 +891,18 @@ export function PoolPage({
             <strong className="ds-mono text-[var(--fg)]">
               {status?.accounts?.activeAvailableCount ?? counts.ok}
             </strong>
-            {quotaFloorSaved && quotaFloorSaved > 0 ? (
+            {quotaFloorLoadError ? (
+              <>
+                {' '}
+                · 积分下限{' '}
+                <strong className="text-[var(--warn)]">未知（读取失败）</strong>
+              </>
+            ) : quotaFloorSaved === null ? (
+              <>
+                {' '}
+                · 积分下限 <strong className="text-[var(--fg-3)]">加载中…</strong>
+              </>
+            ) : quotaFloorSaved > 0 ? (
               <>
                 {' '}
                 · 积分下限 <strong className="ds-mono text-[var(--fg)]">{quotaFloorSaved}</strong>
@@ -917,6 +951,28 @@ export function PoolPage({
         （与 01 概览的进程内累计相反）；「已登录」只表示有凭据，不代表 token 没过期；
         选号门槛依赖快照 6 小时内有效，过期即放行。
             </ScopeNote>
+
+      {concurrencyError && (
+        <div
+          role="status"
+          className="ds-surface-2 px-3 py-2 text-[11px] leading-relaxed text-[var(--warn)] border-l-2 border-[var(--warn)] flex flex-wrap items-center justify-between gap-2"
+        >
+          <span>
+            {concurrency.accountsKnown
+              ? `并发数据刷新失败，以下为上次成功快照：${concurrencyError}`
+              : `并发数据加载失败，在途/RPM 显示为未知：${concurrencyError}`}
+          </span>
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={() => {
+              void onRetryConcurrency();
+            }}
+          >
+            重试读取并发
+          </Button>
+        </div>
+      )}
 
       {/* 整合后的号池扁平总览带（总剩余额度 / 健康分布 / 双区号池计数） */}
       <div className="border-y border-[var(--border)] grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border)]">
@@ -1019,9 +1075,15 @@ export function PoolPage({
               </button>
             </div>
           </div>
-          {quotaFloorSaved != null && quotaFloorSaved > 0 && (
+          {quotaFloorLoadError ? (
+            <StatusBadge tone="warn" title={quotaFloorLoadError}>
+              门槛 未知
+            </StatusBadge>
+          ) : quotaFloorSaved === null ? (
+            <StatusBadge tone="neutral">门槛 加载中</StatusBadge>
+          ) : quotaFloorSaved > 0 ? (
             <StatusBadge tone="neutral">门槛 {quotaFloorSaved}</StatusBadge>
-          )}
+          ) : null}
         </div>
       </div>
 
@@ -1181,7 +1243,7 @@ export function PoolPage({
           /* 紧凑表格视图 */
           <Card className="overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs min-w-[960px]">
+              <table aria-label="账号池紧凑表" className="w-full text-left border-collapse text-xs min-w-[960px]">
                 <thead>
                   <tr className="border-b border-[var(--border)] bg-[var(--surface-2)] text-[11px] uppercase tracking-wider text-[var(--fg-3)]">
                     <th className="py-2.5 px-3.5 font-medium">账号</th>
@@ -1197,7 +1259,10 @@ export function PoolPage({
                   {visibleAccounts.map((a) => {
                     const usage = usageByAccount[a.id];
                     const states = computeAccountStates(a);
-                    const cc = concurrency.byAccount[a.id];
+                    const cc = accountConcurrencyDisplay(
+                      concurrency.byAccount[a.id],
+                      concurrency.accountsKnown,
+                    );
                     const logged = a.loggedIn && a.hasCredentials;
                     const rem = usage?.credits?.unlimited
                       ? '不限量'
@@ -1241,7 +1306,11 @@ export function PoolPage({
                           <span className="text-[var(--fg-3)]">{tot}</span>
                         </td>
                         <td className="py-2.5 px-3 ds-mono text-[var(--fg-2)]">
-                          {cc ? `${cc.inFlight} 在途 · ${cc.rpm1.toFixed(1)} RPM` : '0 在途'}
+                          {cc.known ? (
+                            `${cc.inFlight} 在途 · ${(cc.rpm1 ?? 0).toFixed(1)} RPM`
+                          ) : (
+                            <span title={concurrencyUnknownTitle}>并发未知</span>
+                          )}
                         </td>
                         <td className="py-2.5 px-3">{renderCheckinPill(a)}</td>
                         <td className="py-2.5 px-3 ds-mono text-[var(--fg-2)]">
@@ -1253,6 +1322,8 @@ export function PoolPage({
                               variant="ghost"
                               size="xs"
                               loading={busyAction === `${a.id}:checkin`}
+                              disabled={!!busyAction}
+                              aria-label={`签到 ${a.label || a.id}`}
                               onClick={() => handleAccountAction(a, 'checkin')}
                             >
                               签到
@@ -1261,6 +1332,8 @@ export function PoolPage({
                               variant="ghost"
                               size="xs"
                               loading={busyAction === `${a.id}:test`}
+                              disabled={!!busyAction}
+                              aria-label={`测试 ${a.label || a.id}`}
                               onClick={() => handleAccountAction(a, 'test')}
                             >
                               测试
@@ -1269,6 +1342,8 @@ export function PoolPage({
                               variant="ghost"
                               size="xs"
                               loading={busyAction === `${a.id}:usage`}
+                              disabled={!!busyAction}
+                              aria-label={`查询余额 ${a.label || a.id}`}
                               onClick={() => handleAccountAction(a, 'usage')}
                             >
                               余额
@@ -1276,6 +1351,8 @@ export function PoolPage({
                             <Button
                               variant="ghost"
                               size="xs"
+                              disabled={!!busyAction}
+                              aria-label={`设置出口 ${a.label || a.id}`}
                               onClick={() => openAccountEgressModal(a)}
                             >
                               出口
@@ -1284,6 +1361,8 @@ export function PoolPage({
                               variant="ghost"
                               size="xs"
                               loading={busyAction === `${a.id}:toggle`}
+                              disabled={!!busyAction}
+                              aria-label={`${a.enabled ? '禁用' : '启用'}账号 ${a.label || a.id}`}
                               onClick={() => handleAccountAction(a, 'toggle')}
                             >
                               {a.enabled ? '禁用' : '启用'}
@@ -1292,19 +1371,23 @@ export function PoolPage({
                               variant="ghost"
                               size="xs"
                               loading={busyAction === `${a.id}:refresh`}
+                              disabled={!!busyAction}
+                              aria-label={`刷新 Token ${a.label || a.id}`}
                               onClick={() => handleAccountAction(a, 'refresh')}
                             >
                               刷新
                             </Button>
-                            <button
-                              type="button"
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              loading={busyAction === `${a.id}:delete`}
+                              disabled={!!busyAction}
                               aria-label={`删除账号 ${a.label || a.id}`}
-                              disabled={busyAction === `${a.id}:delete`}
                               onClick={() => handleAccountAction(a, 'delete')}
-                              className="px-1.5 py-1 rounded-[var(--radius-sm)] text-xs text-[var(--err)] hover:bg-[var(--err-bg)] disabled:opacity-50 cursor-pointer"
+                              className="!text-[var(--err)] hover:!bg-[var(--err-bg)]"
                             >
                               删除
-                            </button>
+                            </Button>
                           </div>
                         </td>
                       </tr>
@@ -1321,7 +1404,10 @@ export function PoolPage({
               const logged = a.loggedIn && a.hasCredentials;
               const states = computeAccountStates(a);
               const usage = usageByAccount[a.id];
-              const cc = concurrency.byAccount[a.id];
+              const cc = accountConcurrencyDisplay(
+                concurrency.byAccount[a.id],
+                concurrency.accountsKnown,
+              );
               const expiry = usage?.credits ? computeExpirySummary(usage) : null;
               const creditLvl = usage ? computeCreditLevel(usage) : 'good';
               const ratio =
@@ -1375,6 +1461,8 @@ export function PoolPage({
                         variant="ghost"
                         size="xs"
                         loading={busyAction === `${a.id}:test`}
+                        disabled={!!busyAction}
+                        aria-label={`测试 ${a.label || a.id}`}
                         onClick={() => handleAccountAction(a, 'test')}
                       >
                         测试
@@ -1383,6 +1471,8 @@ export function PoolPage({
                         variant="ghost"
                         size="xs"
                         loading={busyAction === `${a.id}:usage`}
+                        disabled={!!busyAction}
+                        aria-label={`查询余额 ${a.label || a.id}`}
                         onClick={() => handleAccountAction(a, 'usage')}
                       >
                         {usage?.credits ? '刷新余额' : '查余额'}
@@ -1390,11 +1480,12 @@ export function PoolPage({
                       <button
                         type="button"
                         aria-label="更多操作"
+                        disabled={!!busyAction}
                         onClick={(e) => {
                           e.stopPropagation();
                           setOpenMenuId((cur) => (cur === a.id ? null : a.id));
                         }}
-                        className="p-1.5 rounded-[var(--radius-sm)] border border-[var(--border-strong)] text-[var(--fg-2)] hover:text-[var(--fg)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                        className="p-1.5 rounded-[var(--radius-sm)] border border-[var(--border-strong)] text-[var(--fg-2)] hover:text-[var(--fg)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                       >
                         <MoreHorizontal className="w-3.5 h-3.5" />
                       </button>
@@ -1406,37 +1497,42 @@ export function PoolPage({
                         >
                           <button
                             type="button"
+                            disabled={!!busyAction}
                             onClick={() => handleAccountAction(a, 'checkin')}
-                            className="px-3 py-1.5 text-left text-[var(--fg-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer"
+                            className="px-3 py-1.5 text-left text-[var(--fg-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                           >
                             立即签到
                           </button>
                           <button
                             type="button"
+                            disabled={!!busyAction}
                             onClick={() => handleAccountAction(a, 'toggle')}
-                            className="px-3 py-1.5 text-left text-[var(--fg-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer"
+                            className="px-3 py-1.5 text-left text-[var(--fg-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                           >
                             {a.enabled ? '禁用账号' : '启用账号'}
                           </button>
                           <button
                             type="button"
+                            disabled={!!busyAction}
                             onClick={() => openAccountEgressModal(a)}
-                            className="px-3 py-1.5 text-left text-[var(--fg-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer"
+                            className="px-3 py-1.5 text-left text-[var(--fg-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                           >
                             设置出口
                           </button>
                           <button
                             type="button"
+                            disabled={!!busyAction}
                             onClick={() => handleAccountAction(a, 'refresh')}
-                            className="px-3 py-1.5 text-left text-[var(--fg-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer"
+                            className="px-3 py-1.5 text-left text-[var(--fg-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--fg)] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                           >
                             刷新 Token
                           </button>
                           <div className="my-1 border-t border-[var(--border)]" />
                           <button
                             type="button"
+                            disabled={!!busyAction}
                             onClick={() => handleAccountAction(a, 'delete')}
-                            className="px-3 py-1.5 text-left text-[var(--err)] hover:bg-[var(--err-bg)] cursor-pointer"
+                            className="px-3 py-1.5 text-left text-[var(--err)] hover:bg-[var(--err-bg)] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                           >
                             删除账号
                           </button>
@@ -1591,11 +1687,18 @@ export function PoolPage({
 
                   {/* 底部实时并发与请求统计 */}
                   <div className="pt-2 border-t border-[var(--border)] flex items-center justify-between gap-2 text-[11px] ds-mono text-[var(--fg-3)]">
-                    <span>
-                      在途 <strong className="text-[var(--fg)]">{cc?.inFlight ?? 0}</strong> · 1m RPM{' '}
-                      <strong className="text-[var(--fg)]">{(cc?.rpm1 ?? 0).toFixed(1)}</strong> · 峰值{' '}
-                      <strong className="text-[var(--fg)]">{cc?.peakInFlight ?? 0}</strong>
-                    </span>
+                    {cc.known ? (
+                      <span>
+                        在途 <strong className="text-[var(--fg)]">{cc.inFlight}</strong> · 1m RPM{' '}
+                        <strong className="text-[var(--fg)]">{(cc.rpm1 ?? 0).toFixed(1)}</strong> · 峰值{' '}
+                        <strong className="text-[var(--fg)]">{cc.peakInFlight}</strong>
+                      </span>
+                    ) : (
+                      <span title={concurrencyUnknownTitle}>
+                        并发未知 · 在途 <strong>—</strong> · 1m RPM <strong>—</strong> · 峰值{' '}
+                        <strong>—</strong>
+                      </span>
+                    )}
                     <span>
                       OK <strong className="text-[var(--fg)]">{a.successRequests || 0}</strong> / FAIL{' '}
                       <strong className={a.failedRequests ? 'text-[var(--err)]' : 'text-[var(--fg)]'}>
@@ -1793,11 +1896,20 @@ export function PoolPage({
                 min={0}
                 step={1}
                 value={quotaFloorInput}
+                aria-label="积分下限"
+                aria-describedby="quotaFloorState"
+                placeholder={
+                  quotaFloorSaved === null
+                    ? quotaFloorLoadError
+                      ? '读取失败'
+                      : '加载中…'
+                    : undefined
+                }
                 onChange={(e) => {
                   setQuotaFloorInput(e.target.value);
                   setQuotaFloorError('');
                 }}
-                disabled={quotaFloorSaving}
+                disabled={quotaFloorSaving || quotaFloorSaved === null}
                 className="ds-input ds-mono w-32 px-3 py-1.5 text-sm"
               />
               <Button
@@ -1810,6 +1922,20 @@ export function PoolPage({
               >
                 保存门槛
               </Button>
+              {quotaFloorLoadError && !quotaFloorLoading && (
+                <Button
+                  id="btnQuotaFloorRetry"
+                  variant="ghost"
+                  size="sm"
+                  loading={quotaFloorLoading}
+                  disabled={quotaFloorSaving}
+                  onClick={() => {
+                    void onRetryQuotaFloor();
+                  }}
+                >
+                  重试读取积分下限
+                </Button>
+              )}
             </div>
             <p
               id="quotaFloorState"
@@ -1818,12 +1944,16 @@ export function PoolPage({
               data-state={
                 quotaFloorError
                   ? 'error'
-                  : quotaFloorDirty
-                    ? 'dirty'
-                    : 'saved'
+                  : quotaFloorLoadError
+                    ? 'error'
+                    : quotaFloorDirty
+                      ? 'dirty'
+                      : quotaFloorSaved === null
+                        ? 'loading'
+                        : 'saved'
               }
               className={`ds-mono text-[11px] m-0 ${
-                quotaFloorError
+                quotaFloorError || quotaFloorLoadError
                   ? 'text-[var(--err)]'
                   : quotaFloorDirty
                     ? 'text-[var(--warn)]'
@@ -1832,11 +1962,17 @@ export function PoolPage({
             >
               {quotaFloorError
                 ? quotaFloorError
-                : quotaFloorDirty
-                  ? `积分下限尚未保存；当前生效值：${quotaFloorSaved}`
-                  : quotaFloorSaved && quotaFloorSaved > 0
-                    ? `当前：已启用 —— 缓存余额低于 ${quotaFloorSaved} 的账号会被跳过，不参与付费模型选号（免费模型不受此限制）`
-                    : '当前：未启用 · 所有账号都参与选号'}
+                : quotaFloorLoadError
+                  ? quotaFloorSaved != null
+                    ? `积分下限读取失败（显示上次成功值 ${quotaFloorSaved}）：${quotaFloorLoadError}`
+                    : `积分下限状态未知：读取失败（${quotaFloorLoadError}），请重试读取`
+                  : quotaFloorSaved === null
+                    ? '正在读取当前积分下限…（未知前不会按 0 处理）'
+                    : quotaFloorDirty
+                      ? `积分下限尚未保存；当前生效值：${quotaFloorSaved}`
+                      : quotaFloorSaved > 0
+                        ? `当前：已启用 —— 缓存余额低于 ${quotaFloorSaved} 的账号会被跳过，不参与付费模型选号（免费模型不受此限制）`
+                        : '当前：未启用 · 所有账号都参与选号'}
             </p>
           </section>
 

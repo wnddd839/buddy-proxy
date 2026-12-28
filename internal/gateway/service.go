@@ -1925,6 +1925,11 @@ func (s *Service) persistPoolRouting(site, product, note string) (map[string]any
 		internet = "internal"
 	}
 
+	prior := s.Config()
+	changed := config.NormalizeSite(prior.Site) != site ||
+		config.NormalizeProduct(prior.Product) != product ||
+		strings.TrimSpace(prior.BaseURL) != strings.TrimSpace(baseURL) ||
+		strings.TrimSpace(prior.InternetEnvironment) != strings.TrimSpace(internet)
 	envPath := config.ResolveEnvFilePath()
 	values := map[string]string{
 		"CODEBUDDY_SITE":                 site,
@@ -1942,8 +1947,11 @@ func (s *Service) persistPoolRouting(site, product, note string) (map[string]any
 		c.BaseURL = baseURL
 		c.InternetEnvironment = internet
 	})
-	s.invalidateModelsCache()
-	s.invalidateProbeCache()
+	// 同值保存（幂等 POST）不应丢编目/别名/探测缓存；只有实际切换站点或产品才失效。
+	if changed {
+		s.invalidateModelsCache()
+		s.invalidateProbeCache()
+	}
 	_ = os.Setenv("CODEBUDDY_SITE", site)
 	_ = os.Setenv("CODEBUDDY_PRODUCT", product)
 	_ = os.Setenv("CODEBUDDY_BASE_URL", baseURL)

@@ -34,6 +34,11 @@ export interface ConcurrencySummary {
    * 「没有请求」—— 调用方必须显示 '—'，不能把 0 当成事实。
    */
   known: boolean;
+  /**
+   * false = 只有 /status 的数字汇总（没有逐账号数组），或从未加载成功。
+   * 逐账号卡片/表格必须据此显示「并发未知」，不能把缺失的账号渲染成 0 在途。
+   */
+  accountsKnown: boolean;
 }
 
 /**
@@ -43,9 +48,17 @@ export interface ConcurrencySummary {
  */
 export function summarizeConcurrency(c?: ConcurrencyPayload | null): ConcurrencySummary {
   if (!c) {
-    return { globalInFlight: 0, peakInFlight: 0, rateLimits: 0, byAccount: {}, known: false };
+    return {
+      globalInFlight: 0,
+      peakInFlight: 0,
+      rateLimits: 0,
+      byAccount: {},
+      known: false,
+      accountsKnown: false,
+    };
   }
-  const views = Array.isArray(c.accounts) ? c.accounts : [];
+  const accountsKnown = Array.isArray(c.accounts);
+  const views = accountsKnown ? (c.accounts as ConcurrencyAccountView[]) : [];
   const globalInFlight = c.globalInFlight || 0;
   let peakInFlight = 0;
   let rateLimits = 0;
@@ -61,7 +74,89 @@ export function summarizeConcurrency(c?: ConcurrencyPayload | null): Concurrency
     rateLimits = typeof c.rateLimits === 'number' ? c.rateLimits : 0;
   }
 
-  return { globalInFlight, peakInFlight, rateLimits, byAccount, known: true };
+  return { globalInFlight, peakInFlight, rateLimits, byAccount, known: true, accountsKnown };
+}
+
+/** 解析 /concurrency 响应；缺失并发字段时必须返回 null，不能当成全 0 快照。 */
+export function extractConcurrencyPayload(raw: unknown): ConcurrencyPayload | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const candidate = 'concurrency' in obj ? obj.concurrency : obj;
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return null;
+  const c = candidate as Record<string, unknown>;
+  const hasAccountsArray = Array.isArray(c.accounts);
+  const hasAccountsNumber = typeof c.accounts === 'number';
+  const hasGlobal = typeof c.globalInFlight === 'number';
+  if (!hasAccountsArray && !hasAccountsNumber && !hasGlobal) return null;
+  return c as unknown as ConcurrencyPayload;
+}
+
+export interface AccountConcurrencyDisplay {
+  known: boolean;
+  inFlight: number | null;
+  rpm1: number | null;
+  peakInFlight: number | null;
+}
+
+/**
+ * 单账号并发展示值：逐账号快照不可用（缺失/加载失败）时返回 null，
+ * 调用方渲染「未知/—」；只有确认加载过快照，缺失账号才视为真实的 0。
+ */
+export function accountConcurrencyDisplay(
+  cc: ConcurrencyAccountView | undefined,
+  accountsKnown: boolean,
+): AccountConcurrencyDisplay {
+  if (!accountsKnown) {
+    return { known: false, inFlight: null, rpm1: null, peakInFlight: null };
+  }
+  return {
+    known: true,
+    inFlight: cc ? cc.inFlight || 0 : 0,
+    rpm1: cc ? cc.rpm1 || 0 : 0,
+    peakInFlight: cc ? cc.peakInFlight || 0 : 0,
+  };
+}
+
+export type ModelCatalogState = 'loading' | 'error' | 'empty' | 'ready';
+
+/** 区分模型编目的加载中 / 失败 / 成功但为空 / 有数据（含旧数据+刷新失败）。 */
+export function resolveModelCatalogState(input: {
+  modelsCount: number;
+  modelsError: string;
+  modelsLoading: boolean;
+  hasLoadedOnce: boolean;
+}): ModelCatalogState {
+  const count = Math.max(0, Number(input.modelsCount) || 0);
+  if (input.modelsLoading && count === 0) return 'loading';
+  if (input.modelsError) return count > 0 ? 'ready' : 'error';
+  if (!input.hasLoadedOnce) return 'loading';
+  if (count === 0) return 'empty';
+  return 'ready';
+}
+
+/** 解析 quota-floor 响应：缺失/非法值抛错，绝不默认成 0（0 表示「未启用」）。 */
+export function parseQuotaFloorResponse(data: unknown): number {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('积分下限接口返回格式异常');
+  }
+  const raw = (data as { quotaFloor?: unknown }).quotaFloor;
+  if (raw == null || raw === '') {
+    throw new Error('积分下限接口响应缺少 quotaFloor 字段');
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error(`积分下限值非法：${String(raw)}`);
+  }
+  return n;
+}
+
+/** 解析输入框里的积分下限；空串/非数字/负数返回 null（不能把空串 Number('')=0 当成关闭）。 */
+export function parseQuotaFloorInput(raw: string): number | null {
+  const text = String(raw ?? '').trim();
+  if (text === '') return null;
+  const n = Number(text);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return n;
 }
 
 export interface ExpiryPackageRow {
@@ -657,6 +752,17 @@ export interface CheckinTimelineGroup {
   hhmm: string;
   status: CheckinTimelinePoint['status'];
   points: CheckinTimelinePoint[];
+}
+
+/** 时间轴圆点的键盘导航：左右循环、Home/End，其余按键交回浏览器；空列表返回 null。 */
+export function nextTimelineIndex(currentIndex: number, total: number, key: string): number | null {
+  if (total <= 0) return null;
+  if (key === 'Home') return 0;
+  if (key === 'End') return total - 1;
+  if (key !== 'ArrowLeft' && key !== 'ArrowRight') return null;
+  const start = Number.isFinite(currentIndex) ? Math.trunc(currentIndex) : 0;
+  const clamped = ((start % total) + total) % total;
+  return key === 'ArrowRight' ? (clamped + 1) % total : (clamped - 1 + total) % total;
 }
 
 /** 同一分钟的时刻点聚合成一个标记，避免重叠圆点互相遮挡/只能 hover 到顶层。 */

@@ -23,7 +23,18 @@ const (
 	// 持久模式的异步写队列上限：队列满时 Append 立即返回错误（调用方只 WARN），
 	// 绝不阻塞请求路径，也不无限堆积待写事件。
 	storeWriteQueueLimit = 4096
+	// 解析缓存上限：按日期存最近解析结果，按 (size, mtime) 失效；
+	// 日期数/事件总数都有界，避免长期运行或大文件把内存撑爆。
+	parsedCacheMaxEntries = 32
+	parsedCacheMaxEvents  = 20000
 )
+
+type parsedFileCacheEntry struct {
+	size      int64
+	modTimeNs int64
+	events    []Event
+	lastUsed  uint64
+}
 
 var (
 	errStoreClosed    = errors.New("systemprompt: store is closed")
@@ -58,6 +69,12 @@ type Store struct {
 	closeOnce sync.Once
 	// writeFn 仅供测试注入；nil 表示真实写盘。
 	writeFn func(date string, line []byte) error
+
+	// cacheMu 保护持久模式按日期解析缓存。fileMu 保护文件一致性；
+	// 锁顺序固定为 fileMu -> cacheMu（Prune 持 fileMu 时清缓存）。
+	cacheMu     sync.Mutex
+	parsedCache map[string]parsedFileCacheEntry
+	cacheSeq    uint64
 }
 
 // IsPersistent 报告当前 Store 是否处于健康的磁盘落盘模式。
@@ -257,28 +274,9 @@ func (s *Store) Read(date string, offset, limit int) ([]Event, int, error) {
 	if _, err := time.ParseInLocation(storeDateLayout, date, time.Local); err != nil {
 		return nil, 0, fmt.Errorf("systemprompt: 非法日期 %q", date)
 	}
-
-	var all []Event
-	if s.dir == "" {
-		s.mu.Lock()
-		snapshot := s.memSnapshotLocked()
-		s.mu.Unlock()
-		for _, e := range snapshot {
-			if eventDate(e) == date {
-				all = append(all, e)
-			}
-		}
-	} else {
-		// 先 flush：已接受入队的写入在 Read 返回前必须可见。
-		s.flush()
-		s.fileMu.RLock()
-		raw, readErr := os.ReadFile(s.pathFor(date))
-		s.fileMu.RUnlock()
-		events, err := parseFileEvents(raw, readErr)
-		if err != nil {
-			return nil, 0, err
-		}
-		all = events
+	all, err := s.eventsForDate(date)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	total := len(all)
@@ -296,6 +294,114 @@ func (s *Store) Read(date string, offset, limit int) ([]Event, int, error) {
 	return out, total, nil
 }
 
+// eventsForDate 返回某天的全部事件（时间升序）。持久模式下先 flush 异步队列，
+// 再以 (size, mtime) 为键复用解析缓存；文件变化或旧日期清理都会使其失效。
+func (s *Store) eventsForDate(date string) ([]Event, error) {
+	if s.dir == "" {
+		s.mu.Lock()
+		snapshot := s.memSnapshotLocked()
+		s.mu.Unlock()
+		var all []Event
+		for _, e := range snapshot {
+			if eventDate(e) == date {
+				all = append(all, e)
+			}
+		}
+		return all, nil
+	}
+	// 先 flush：已接受入队的写入在 Read 返回前必须可见。
+	s.flush()
+	path := s.pathFor(date)
+	s.fileMu.RLock()
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		s.fileMu.RUnlock()
+		if errors.Is(statErr, os.ErrNotExist) {
+			s.invalidateParsedFile(date)
+			return nil, nil
+		}
+		return nil, fmt.Errorf("systemprompt: 读取事件文件失败: %w", statErr)
+	}
+	size, modTimeNs := info.Size(), info.ModTime().UnixNano()
+	if events, ok := s.cachedParsedFile(date, size, modTimeNs); ok {
+		s.fileMu.RUnlock()
+		return events, nil
+	}
+	raw, readErr := os.ReadFile(path)
+	s.fileMu.RUnlock()
+	events, err := parseFileEvents(raw, readErr)
+	if err != nil {
+		return nil, err
+	}
+	s.storeParsedFile(date, size, modTimeNs, events)
+	return events, nil
+}
+
+func (s *Store) cachedParsedFile(date string, size, modTimeNs int64) ([]Event, bool) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	entry, ok := s.parsedCache[date]
+	if !ok || entry.size != size || entry.modTimeNs != modTimeNs {
+		return nil, false
+	}
+	s.cacheSeq++
+	entry.lastUsed = s.cacheSeq
+	s.parsedCache[date] = entry
+	return entry.events, true
+}
+
+func (s *Store) storeParsedFile(date string, size, modTimeNs int64, events []Event) {
+	if len(events) > parsedCacheMaxEvents {
+		s.invalidateParsedFile(date)
+		return
+	}
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if s.parsedCache == nil {
+		s.parsedCache = make(map[string]parsedFileCacheEntry)
+	}
+	delete(s.parsedCache, date)
+	total := 0
+	for _, entry := range s.parsedCache {
+		total += len(entry.events)
+	}
+	for len(s.parsedCache) >= parsedCacheMaxEntries || total+len(events) > parsedCacheMaxEvents {
+		victim := ""
+		var oldest uint64
+		for key, entry := range s.parsedCache {
+			if victim == "" || entry.lastUsed < oldest {
+				victim, oldest = key, entry.lastUsed
+			}
+		}
+		if victim == "" {
+			break
+		}
+		total -= len(s.parsedCache[victim].events)
+		delete(s.parsedCache, victim)
+	}
+	if len(events) > parsedCacheMaxEvents || total+len(events) > parsedCacheMaxEvents {
+		return
+	}
+	s.cacheSeq++
+	s.parsedCache[date] = parsedFileCacheEntry{size: size, modTimeNs: modTimeNs, events: events, lastUsed: s.cacheSeq}
+}
+
+func (s *Store) invalidateParsedFile(date string) {
+	s.cacheMu.Lock()
+	delete(s.parsedCache, date)
+	s.cacheMu.Unlock()
+}
+
+func (s *Store) dropParsedCacheBefore(cutoffDate string) {
+	s.cacheMu.Lock()
+	for date := range s.parsedCache {
+		if date < cutoffDate {
+			delete(s.parsedCache, date)
+		}
+	}
+	s.cacheMu.Unlock()
+}
+
 // StatsForDate 从某一天的 jsonl 全量统计（不受进程重启影响）。
 // date 为 20060102；文件不存在返回零值 Stats。
 func (s *Store) StatsForDate(date string) (Stats, error) {
@@ -307,26 +413,9 @@ func (s *Store) StatsForDate(date string) (Stats, error) {
 		return Stats{}, fmt.Errorf("systemprompt: 非法日期 %q", date)
 	}
 
-	var all []Event
-	if s.dir == "" {
-		s.mu.Lock()
-		snapshot := s.memSnapshotLocked()
-		s.mu.Unlock()
-		for _, e := range snapshot {
-			if eventDate(e) == date {
-				all = append(all, e)
-			}
-		}
-	} else {
-		s.flush()
-		s.fileMu.RLock()
-		raw, readErr := os.ReadFile(s.pathFor(date))
-		s.fileMu.RUnlock()
-		events, err := parseFileEvents(raw, readErr)
-		if err != nil {
-			return Stats{}, err
-		}
-		all = events
+	all, err := s.eventsForDate(date)
+	if err != nil {
+		return Stats{}, err
 	}
 	return statsFrom(all, 0), nil
 }
@@ -379,6 +468,9 @@ func (s *Store) Prune(now time.Time) error {
 	s.flush()
 	s.fileMu.Lock()
 	_, err := dailyjsonl.Prune(s.dir, storeFilePrefix, s.retention, now)
+	if err == nil {
+		s.dropParsedCacheBefore(now.Add(-s.retention).Format(storeDateLayout))
+	}
 	s.fileMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("systemprompt: 清理过期事件文件失败: %w", err)

@@ -142,7 +142,9 @@ func (s *Service) modelIsFreeWithRefresh(ctx context.Context, site, product, mod
 		}
 		forceFresh = true
 	}
-	refreshCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	// 清单拉取冷调用可能 6s+（console/CLI/桌面/IDE 多身份）；超时过短会取消
+	// singleflight，导致公开名未映射就发给上游报 11102。
+	refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if _, err := s.ListModelsForSite(refreshCtx, site, forceFresh); err != nil {
 		return false

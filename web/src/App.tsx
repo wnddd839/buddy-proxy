@@ -21,7 +21,9 @@ import {
   annotateModelList,
   computeAccountStates,
   computeCreditLevel,
+  extractConcurrencyPayload,
   mergeModelLists,
+  parseQuotaFloorResponse,
   summarizeConcurrency,
 } from '@/lib/domain';
 import { normalizeProduct, normalizeSite } from '@/lib/format';
@@ -98,6 +100,8 @@ function ConsoleApp() {
 
   const [usageByAccount, setUsageByAccount] = useState<Record<string, AccountUsageItem>>({});
   const [concurrencyRaw, setConcurrencyRaw] = useState<ConcurrencyPayload | null>(null);
+  const [concurrencyError, setConcurrencyError] = useState('');
+  const concurrencySeqRef = useRef(0);
   const [egressState, setEgressState] = useState<ProxiesPayload>({
     candidates: [],
     used: [],
@@ -115,11 +119,17 @@ function ConsoleApp() {
   const [modelsList, setModelsList] = useState<ModelItem[]>([]);
   const [modelsRaw, setModelsRaw] = useState('[]');
   const [modelsError, setModelsError] = useState('');
+  const [modelsLoading, setModelsLoading] = useState(true);
+  const [modelsRequestedScope, setModelsRequestedScope] = useState<
+    'domestic' | 'global' | 'both' | null
+  >(null);
 
   const [routesPayload, setRoutesPayload] = useState<ModelRoutesPayload | null>(null);
   const [routesError, setRoutesError] = useState('');
 
   const [quotaFloorSaved, setQuotaFloorSaved] = useState<number | null>(null);
+  const [quotaFloorLoading, setQuotaFloorLoading] = useState(true);
+  const [quotaFloorLoadError, setQuotaFloorLoadError] = useState('');
   // null = 未知（配置接口尚未返回或失败）。绝不能默认 auto：
   // 那会在接口挂掉时把顶栏/模式卡伪装成「auto 当前生效」，而线上可能是 strip。
   const [spMode, setSpMode] = useState<SystemPromptMode | null>(null);
@@ -140,6 +150,7 @@ function ConsoleApp() {
   const switchingBusyRef = useRef(false);
   const modelsSeqRef = useRef(0);
   const invariantSeqRef = useRef(0);
+  const quotaFloorSeqRef = useRef(0);
 
   const uiRevision = useMemo(() => {
     const meta = document.querySelector('meta[name="cbp-ui-revision"]');
@@ -210,13 +221,39 @@ function ConsoleApp() {
   }, []);
 
   const refreshConcurrency = useCallback(async () => {
+    const seq = ++concurrencySeqRef.current;
     try {
       const data = await apiRequest<{ concurrency?: ConcurrencyPayload } & ConcurrencyPayload>(
         '/direct-admin/api/concurrency',
       );
-      setConcurrencyRaw(data.concurrency || data);
-    } catch {
-      // 并发快照失败不影响主状态页
+      if (seq !== concurrencySeqRef.current) return;
+      const payload = extractConcurrencyPayload(data);
+      if (!payload) throw new Error('并发接口响应缺少 concurrency 数据');
+      setConcurrencyRaw(payload);
+      setConcurrencyError('');
+    } catch (e: unknown) {
+      // 并发快照失败不影响主状态页，但必须留痕：界面要显示「未知/上次快照」，
+      // 不能把缺失数据伪装成 0 在途。
+      if (seq !== concurrencySeqRef.current) return;
+      setConcurrencyError(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  const refreshQuotaFloor = useCallback(async () => {
+    const seq = ++quotaFloorSeqRef.current;
+    setQuotaFloorLoading(true);
+    setQuotaFloorLoadError('');
+    try {
+      const data = await apiRequest<{ quotaFloor?: number }>('/direct-admin/api/quota-floor');
+      if (seq !== quotaFloorSeqRef.current) return;
+      const parsed = parseQuotaFloorResponse(data);
+      setQuotaFloorSaved(parsed);
+    } catch (e: unknown) {
+      if (seq !== quotaFloorSeqRef.current) return;
+      // 失败时保留 null（未知）；绝不默认成 0，0 的前端语义是「已加载且未启用」。
+      setQuotaFloorLoadError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === quotaFloorSeqRef.current) setQuotaFloorLoading(false);
     }
   }, []);
 
@@ -318,6 +355,10 @@ function ConsoleApp() {
   const refreshModels = useCallback(async (scope?: 'domestic' | 'global' | 'both') => {
     const target = scope || activeSiteRef.current || 'global';
     const seq = ++modelsSeqRef.current;
+    setModelsLoading(true);
+    setModelsRequestedScope(target);
+    // 重试期间先清掉旧的失败提示，让界面进入「加载中」而不是一直挂着上次错误。
+    setModelsError('');
     try {
       if (target === 'both') {
         const [dom, glob] = await Promise.all([
@@ -356,6 +397,8 @@ function ConsoleApp() {
       if (seq !== modelsSeqRef.current) return;
       setModelsError(e instanceof Error ? e.message : String(e));
       throw e;
+    } finally {
+      if (seq === modelsSeqRef.current) setModelsLoading(false);
     }
   }, []);
 
@@ -395,9 +438,8 @@ function ConsoleApp() {
         setRoutesError('');
       })
       .catch((e: unknown) => setRoutesError(e instanceof Error ? e.message : String(e)));
-    apiRequest<{ quotaFloor?: number }>('/direct-admin/api/quota-floor')
-      .then((d) => setQuotaFloorSaved(d.quotaFloor != null ? Number(d.quotaFloor) : 0))
-      .catch(() => {});
+    refreshConcurrency();
+    refreshQuotaFloor();
     apiRequest<SystemPromptOverview>('/direct-admin/api/system-prompt')
       .then((d) => {
         if (d.mode) setSpMode(d.mode);
@@ -589,9 +631,17 @@ function ConsoleApp() {
             activeSite={poolSite}
             usageByAccount={usageByAccount}
             concurrency={concurrency}
+            concurrencyError={concurrencyError}
+            onRetryConcurrency={refreshConcurrency}
             models={modelsList}
             quotaFloorSaved={quotaFloorSaved}
-            onQuotaFloorSavedChange={(v) => setQuotaFloorSaved(v)}
+            quotaFloorLoading={quotaFloorLoading}
+            quotaFloorLoadError={quotaFloorLoadError}
+            onRetryQuotaFloor={refreshQuotaFloor}
+            onQuotaFloorSavedChange={(v) => {
+              setQuotaFloorSaved(v);
+              setQuotaFloorLoadError('');
+            }}
             egressState={egressState}
             onRefreshEgress={refreshEgress}
             onRefreshStatus={async (fresh) => {
@@ -639,6 +689,8 @@ function ConsoleApp() {
             modelsRaw={modelsRaw}
             modelsError={modelsError}
             modelsScope={modelsScope}
+            modelsLoading={modelsLoading}
+            modelsRequestedScope={modelsRequestedScope}
             onRefreshModels={refreshModels}
             routesPayload={routesPayload}
             routesError={routesError}

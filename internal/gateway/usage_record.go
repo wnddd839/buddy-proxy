@@ -461,7 +461,12 @@ func (s *Service) recordWatchSample(input ChatRecordInput, durationMs int64) {
 		Ok:              input.Ok,
 		ReasoningAsked:  input.ReasoningRequested,
 		ReasoningTokens: reasoning,
-		DurationMs:      durationMs,
+		// 标题改写 / 网关主动清掉 reasoning_effort 时，上游本来就不被要求推理，
+		// 这类请求不能算「推理字段缺失」。客户端明确给了档位，但最终出站
+		// reasoning_effort 为空，正是「网关没向模型要求思考」的可观测证据。
+		ReasoningOptional: input.TitleRewrite ||
+			(input.ReasoningRequested && input.ReasoningEffort != "" && input.ReasoningTier == ""),
+		DurationMs: durationMs,
 	})
 }
 

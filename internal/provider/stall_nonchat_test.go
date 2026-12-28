@@ -98,9 +98,9 @@ func TestAgenticSearchStallGuardFiresOnStalledStream(t *testing.T) {
 func TestImageStallGuardFiresOnStalledBody(t *testing.T) {
 	client := &Client{
 		HTTP: &http.Client{Transport: slowResponseTransport("application/json", func() io.ReadCloser {
-			return newSlowEOFBody(400 * time.Millisecond)
+			return newSlowEOFBody(2 * time.Second)
 		})},
-		StallTimeout: 40 * time.Millisecond,
+		StallTimeout: 80 * time.Millisecond,
 	}
 	start := time.Now()
 	_, err := client.Image(t.Context(), ChatOptions{Site: "domestic", Model: "img"}, ImageRequest{Prompt: "cat"})
@@ -108,7 +108,8 @@ func TestImageStallGuardFiresOnStalledBody(t *testing.T) {
 	if err == nil {
 		t.Fatal("want error from stalled image response")
 	}
-	if elapsed > 200*time.Millisecond {
+	// 阈值留足 CI/并发负载余量：只需明显早于 2s 的慢 body 结束即可。
+	if elapsed > time.Second {
 		t.Fatalf("image read did not abort quickly: %s (err=%v)", elapsed, err)
 	}
 	if !strings.Contains(err.Error(), "stalled") {

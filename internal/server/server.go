@@ -756,17 +756,34 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			httputil.WriteJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "cross-origin admin mutation blocked"})
 			return
 		}
-		_ = s.Svc.ProbeUpstream(r.Context(), fresh)
-		payload := s.Svc.Status()
+		var payload map[string]any
+		var usages []gateway.PoolUsageItem
 		if fresh {
-			usages := s.Svc.RefreshPoolUsage(r.Context(), "")
+			// fresh=1 必须真实刷新上游探活与账号额度；两者互不依赖，并行执行后
+			// 再统一取一次 Status，响应字段与串行版本保持一致但不再串行等待。
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_ = s.Svc.ProbeUpstream(r.Context(), true)
+			}()
+			go func() {
+				defer wg.Done()
+				usages = s.Svc.RefreshPoolUsage(r.Context(), "")
+			}()
+			wg.Wait()
 			payload = s.Svc.Status()
-			payload["accountUsages"] = usages
-			payload["creditsRefreshed"] = true
+		} else {
+			_ = s.Svc.ProbeUpstream(r.Context(), false)
+			payload = s.Svc.Status()
 		}
 		if summary, ok := payload["accounts"].(accounts.StoreSummary); ok {
 			s.injectCheckinSummary(&summary)
 			payload["accounts"] = summary
+		}
+		if fresh {
+			payload["accountUsages"] = usages
+			payload["creditsRefreshed"] = true
 		}
 		httputil.WriteJSON(w, http.StatusOK, payload)
 		return
@@ -1472,54 +1489,56 @@ func (s *Server) handleAccountsImport(w http.ResponseWriter, r *http.Request) {
 	}
 	results := make([]importResult, 0, len(parsed))
 	added, updated, failed := 0, 0, 0
-	var latest accounts.Store
-	for _, candidate := range parsed {
-		if candidate.Err != nil {
-			failed++
-			results = append(results, importResult{Index: candidate.Index, Status: "failed", Error: candidate.Err.Error()})
-			continue
+	// 整批导入放进一个批量事务：逐条校验/去重/合并语义不变，但内存只提交一次、
+	// 磁盘只落盘一次，避免 N 条账号触发 N 次整库序列化与原子写。
+	latest, err := s.Svc.Pool.EditAccounts(func(batch *accounts.AccountBatch) error {
+		for _, candidate := range parsed {
+			if candidate.Err != nil {
+				failed++
+				results = append(results, importResult{Index: candidate.Index, Status: "failed", Error: candidate.Err.Error()})
+				continue
+			}
+			existing := known[candidate.ID]
+			if existing.ID == "" && candidate.CredentialHash != "" {
+				existing = known["h:"+candidate.CredentialHash]
+			}
+			if existing.ID == "" && candidate.AuthStatus.UserID != "" {
+				existing = known["u:"+candidate.AuthStatus.UserID+"|"+config.NormalizeSite(candidate.Site)]
+			}
+			existed := existing.ID != ""
+			var saved accounts.Account
+			var upsertErr error
+			if existed {
+				saved, upsertErr = batch.UpdateAccount(existing.ID, candidate.Merge)
+			} else {
+				saved, upsertErr = batch.Upsert(candidate.Account)
+			}
+			if upsertErr != nil {
+				failed++
+				results = append(results, importResult{Index: candidate.Index, Status: "failed", Error: upsertErr.Error()})
+				continue
+			}
+			status := "added"
+			if existed {
+				status = "updated"
+				updated++
+			} else {
+				added++
+			}
+			remember(saved)
+			results = append(results, importResult{
+				Index:  candidate.Index,
+				ID:     saved.ID,
+				Label:  saved.Label,
+				Site:   config.NormalizeSite(saved.Site),
+				Status: status,
+			})
 		}
-		existing := known[candidate.ID]
-		if existing.ID == "" && candidate.CredentialHash != "" {
-			existing = known["h:"+candidate.CredentialHash]
-		}
-		if existing.ID == "" && candidate.AuthStatus.UserID != "" {
-			existing = known["u:"+candidate.AuthStatus.UserID+"|"+config.NormalizeSite(candidate.Site)]
-		}
-		existed := existing.ID != ""
-		var saved accounts.Account
-		var snapshot accounts.Store
-		var upsertErr error
-		if existed {
-			saved, snapshot, upsertErr = s.Svc.Pool.UpdateAccount(existing.ID, candidate.Merge)
-		} else {
-			saved, snapshot, upsertErr = s.Svc.Pool.Upsert(candidate.Account)
-		}
-		if upsertErr != nil {
-			failed++
-			results = append(results, importResult{Index: candidate.Index, Status: "failed", Error: upsertErr.Error()})
-			continue
-		}
-		latest = snapshot
-		status := "added"
-		if existed {
-			status = "updated"
-			updated++
-		} else {
-			added++
-		}
-		remember(saved)
-		results = append(results, importResult{
-			Index:  candidate.Index,
-			ID:     saved.ID,
-			Label:  saved.Label,
-			Site:   config.NormalizeSite(saved.Site),
-			Status: status,
-		})
-	}
-
-	if latest.Accounts == nil {
-		latest, _ = s.Svc.Pool.Read()
+		return nil
+	})
+	if err != nil {
+		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":       failed == 0,
@@ -1940,13 +1959,15 @@ func (s *Server) injectCheckinSummary(payload *accounts.StoreSummary) {
 	}
 	now := time.Now()
 	day := now.In(checkinTimezone()).Format("2006-01-02")
+	entries, _ := logStore.Read()
+	summary := buildCheckinLogSummary(entries, now, day)
 	for i := range payload.Accounts {
 		item := &payload.Accounts[i]
-		item.CheckinCount48h = logStore.Count48h(item.ID, now)
+		item.CheckinCount48h = summary.count48[item.ID]
 		if next, ok := s.Checkin.NextRun(item.ID, now); ok {
 			item.CheckinNextAt = next.UnixMilli()
 		}
-		entry, found := logStore.Today(item.ID, day)
+		entry, found := summary.today[item.ID]
 		if !found {
 			item.CheckinToday = "none"
 			continue

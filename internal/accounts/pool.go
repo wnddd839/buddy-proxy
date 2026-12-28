@@ -399,6 +399,61 @@ func (p *Pool) Read() (Store, error) {
 	return cloneStore(p.mem), nil
 }
 
+// CloneAccount returns a deep copy of account (pointer/map fields detached),
+// for callers that need to retain an account read through View/ForEachAccount.
+func CloneAccount(account Account) Account { return cloneAccount(account) }
+
+// View invokes fn with a read-only view of the current in-memory store while
+// the pool read lock is held. Unlike Read it does not deep-copy the store,
+// which makes it suitable for read-only scans (summaries, filters, existence
+// checks) on hot paths.
+//
+// Contract: fn must not mutate the store/accounts, retain the slices/maps/
+// pointers it observes after returning (use CloneAccount), perform blocking
+// I/O, or call any Pool method (that would deadlock on the held lock).
+func (p *Pool) View(fn func(Store)) error {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	if p.loaded {
+		defer p.mu.RUnlock()
+		if fn != nil {
+			fn(p.mem)
+		}
+		return nil
+	}
+	p.mu.RUnlock()
+	// First use lazily loads from disk; ensureLoadedLocked requires the write lock.
+	p.mu.Lock()
+	if err := p.ensureLoadedLocked(); err != nil {
+		p.mu.Unlock()
+		return err
+	}
+	p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if fn != nil {
+		fn(p.mem)
+	}
+	return nil
+}
+
+// ForEachAccount walks accounts with the same read-only/no-retain contract as
+// View, without copying the whole store. Return false from fn to stop early.
+func (p *Pool) ForEachAccount(fn func(Account) bool) error {
+	if fn == nil {
+		return nil
+	}
+	return p.View(func(store Store) {
+		for _, account := range store.Accounts {
+			if !fn(account) {
+				return
+			}
+		}
+	})
+}
+
 func (p *Pool) Write(store Store) (Store, error) {
 	normalized := NormalizeStore(store)
 	p.mu.Lock()
@@ -1476,7 +1531,24 @@ func (p *Pool) Upsert(account Account) (Account, Store, error) {
 		p.mu.Unlock()
 		return Account{}, Store{}, err
 	}
-	store := p.mem
+	saved := upsertAccountInStore(&p.mem, normalized)
+	p.gen++
+	snap := cloneStore(p.mem)
+	p.mu.Unlock()
+	if err := p.persist(false); err != nil {
+		p.kickFlush()
+		return Account{}, Store{}, err
+	}
+	for _, item := range snap.Accounts {
+		if item.ID == saved.ID {
+			return item, cloneStore(snap), nil
+		}
+	}
+	return saved, cloneStore(snap), nil
+}
+
+// upsertAccountInStore applies Upsert's matching/merge rules to store.
+func upsertAccountInStore(store *Store, normalized Account) Account {
 	replaced := false
 	for i, existing := range store.Accounts {
 		if existing.ID == normalized.ID ||
@@ -1511,21 +1583,96 @@ func (p *Pool) Upsert(account Account) (Account, Store, error) {
 	if !replaced {
 		store.Accounts = append(store.Accounts, normalized)
 	}
-	store = NormalizeStore(store)
-	p.mem = store
+	*store = NormalizeStore(*store)
+	for _, item := range store.Accounts {
+		if item.ID == normalized.ID {
+			return item
+		}
+	}
+	return normalized
+}
+
+// AccountBatch is a transactional workspace for applying several account
+// writes under a single pool lock. Successful operations accumulate in memory
+// and EditAccounts persists them with one disk write. Callbacks passed to
+// EditAccounts must not call Pool methods (the pool lock is already held).
+type AccountBatch struct {
+	store   *Store
+	changed bool
+}
+
+// Upsert applies the same validation, normalization and matching rules as
+// Pool.Upsert against the batch's working store.
+func (b *AccountBatch) Upsert(account Account) (Account, error) {
+	if !HasCredentials(account) {
+		return Account{}, ErrNoCredentials
+	}
+	if _, err := egress.Parse(account.Proxy); err != nil {
+		return Account{}, err
+	}
+	normalized := CreateAccount(account)
+	saved := upsertAccountInStore(b.store, normalized)
+	b.changed = true
+	return cloneAccount(saved), nil
+}
+
+// UpdateAccount applies a local field update with the same semantics as
+// Pool.UpdateAccount (latest account under lock, credentials required).
+func (b *AccountBatch) UpdateAccount(id string, update func(Account) Account) (Account, error) {
+	for i := range b.store.Accounts {
+		if b.store.Accounts[i].ID != id {
+			continue
+		}
+		prevTotal := b.store.Accounts[i].quotaSpentTotal
+		account := update(cloneAccount(b.store.Accounts[i]))
+		if !HasCredentials(account) {
+			return Account{}, ErrNoCredentials
+		}
+		account.ID = id
+		account.UpdatedAt = time.Now().UnixMilli()
+		if account.quotaSpentTotal == 0 {
+			account.quotaSpentTotal = prevTotal
+		}
+		b.store.Accounts[i] = account
+		*b.store = NormalizeStore(*b.store)
+		b.changed = true
+		return cloneAccount(account), nil
+	}
+	return Account{}, fmt.Errorf("%w: %s", ErrAccountNotFound, id)
+}
+
+// EditAccounts runs fn while holding the pool lock and persists all successful
+// writes as a single atomic transaction. Per-operation validation errors are
+// returned by AccountBatch methods and do not abort the batch; an error from fn
+// rolls the whole batch back (nothing is committed or written).
+func (p *Pool) EditAccounts(fn func(*AccountBatch) error) (Store, error) {
+	p.mu.Lock()
+	if err := p.ensureLoadedLocked(); err != nil {
+		p.mu.Unlock()
+		return Store{}, err
+	}
+	working := cloneStore(p.mem)
+	batch := &AccountBatch{store: &working}
+	if fn != nil {
+		if err := fn(batch); err != nil {
+			p.mu.Unlock()
+			return Store{}, err
+		}
+	}
+	if !batch.changed {
+		out := cloneStore(p.mem)
+		p.mu.Unlock()
+		return out, nil
+	}
+	p.mem = working
 	p.gen++
-	snap := cloneStore(store)
+	snap := cloneStore(p.mem)
 	p.mu.Unlock()
 	if err := p.persist(false); err != nil {
 		p.kickFlush()
-		return Account{}, Store{}, err
+		return Store{}, err
 	}
-	for _, item := range snap.Accounts {
-		if item.ID == normalized.ID {
-			return item, cloneStore(snap), nil
-		}
-	}
-	return normalized, cloneStore(snap), nil
+	return snap, nil
 }
 
 func (p *Pool) Delete(id string) (Store, error) {

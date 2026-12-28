@@ -25,6 +25,7 @@ export function Modal({
 }: ModalProps) {
   const autoTitleId = useId();
   const resolvedTitleId = titleId || `modal-title-${autoTitleId}`;
+  const resolvedDescId = subtitle ? `modal-subtitle-${autoTitleId}` : undefined;
   const dialogRef = useDialogFocus(open, onClose);
 
   if (!open) return null;
@@ -43,6 +44,7 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-labelledby={resolvedTitleId}
+        aria-describedby={resolvedDescId}
         className={`w-full ${maxWidth} max-h-[calc(88vh/var(--ui-zoom,1))] flex flex-col bg-[var(--surface)] border border-[var(--border-strong)] rounded-[var(--radius)] shadow-[var(--shadow-lg)] overflow-hidden ds-page-enter focus:outline-none`}
       >
         <div className="px-5 py-4 border-b border-[var(--border)] flex items-start justify-between gap-4">
@@ -51,7 +53,7 @@ export function Modal({
               {title}
             </h3>
             {subtitle && (
-              <p className="text-xs text-[var(--fg-3)] mt-1 leading-relaxed">{subtitle}</p>
+              <p id={resolvedDescId} className="text-xs text-[var(--fg-3)] mt-1 leading-relaxed">{subtitle}</p>
             )}
           </div>
           <button

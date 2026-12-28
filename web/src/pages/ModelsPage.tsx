@@ -26,6 +26,7 @@ import {
   modelFreeSites,
   modelPriceBadges,
   normalizeModelName,
+  resolveModelCatalogState,
   routeRuleKey,
   validateModelRoutes,
 } from '@/lib/domain';
@@ -83,6 +84,10 @@ interface ModelsPageProps {
   modelsError: string;
   /** null = 尚未成功加载过编目（首屏等 status 确定站点后再拉）。 */
   modelsScope: 'domestic' | 'global' | 'both' | null;
+  /** 是否有拉取请求在途（首屏/切范围/重试）。 */
+  modelsLoading: boolean;
+  /** 最近一次发起拉取的目标范围，失败后用于「重试拉取」。 */
+  modelsRequestedScope: 'domestic' | 'global' | 'both' | null;
   onRefreshModels: (scope?: 'domestic' | 'global' | 'both') => Promise<void>;
   routesPayload: ModelRoutesPayload | null;
   routesError: string;
@@ -96,6 +101,8 @@ export function ModelsPage({
   modelsRaw,
   modelsError,
   modelsScope,
+  modelsLoading,
+  modelsRequestedScope,
   onRefreshModels,
   routesPayload,
   routesError,
@@ -399,6 +406,14 @@ export function ModelsPage({
     });
   }, [normalizedModels, search, onlyFree]);
 
+  const modelCatalogState = resolveModelCatalogState({
+    modelsCount: models.length,
+    modelsError,
+    modelsLoading,
+    hasLoadedOnce: modelsScope !== null,
+  });
+  const retryScope = modelsRequestedScope || modelsScope || 'global';
+
   // 路由序号计算（同一源区 + 源模型第 2 条起标备用 N）
   const routeMeta = useMemo(() => {
     const seen: Record<string, number> = {};
@@ -603,6 +618,7 @@ export function ModelsPage({
               variant="ghost"
               size="xs"
               loading={loadingScope === 'domestic'}
+              disabled={loadingScope !== null}
               onClick={() => handleFetchScope('domestic')}
             >
               <RefreshCw className="w-3 h-3" />
@@ -613,6 +629,7 @@ export function ModelsPage({
               variant="ghost"
               size="xs"
               loading={loadingScope === 'global'}
+              disabled={loadingScope !== null}
               onClick={() => handleFetchScope('global')}
             >
               <RefreshCw className="w-3 h-3" />
@@ -623,6 +640,7 @@ export function ModelsPage({
               variant="ghost"
               size="xs"
               loading={loadingScope === 'both'}
+              disabled={loadingScope !== null}
               onClick={() => handleFetchScope('both')}
             >
               两站都拉
@@ -659,7 +677,13 @@ export function ModelsPage({
                 modelsScope ? (
                   <>最近一次拉取失败 · 上次成功：{modelsScope === 'both' ? '两站合并' : `${siteLabel(modelsScope)}站`}模型（{visibleModels.length}）</>
                 ) : (
-                  <>最近一次拉取失败 · 尚未加载模型编目（{visibleModels.length}）</>
+                  <>最近一次拉取失败 · 尚未成功加载模型编目</>
+                )
+              ) : modelsLoading ? (
+                modelsScope ? (
+                  <>正在拉取模型编目… · 当前显示：{modelsScope === 'both' ? '两站合并' : `${siteLabel(modelsScope)}站`}模型（{visibleModels.length}）</>
+                ) : (
+                  <>正在拉取模型编目…</>
                 )
               ) : modelsScope ? (
                 <>
@@ -668,7 +692,7 @@ export function ModelsPage({
                   {visibleModels.length}）
                 </>
               ) : (
-                <>尚未加载模型编目（{visibleModels.length}）</>
+                <>尚未加载模型编目</>
               )}
             </span>
           </div>
@@ -699,21 +723,47 @@ export function ModelsPage({
         {modelsError && (
           <div
             role="alert"
-            className="ds-surface-2 px-3 py-2 text-xs leading-relaxed text-[var(--err)] bg-[var(--err-bg)] border-l-2 border-[var(--err)]"
+            className="ds-surface-2 px-3 py-2 text-xs leading-relaxed text-[var(--err)] bg-[var(--err-bg)] border-l-2 border-[var(--err)] flex flex-wrap items-center justify-between gap-2"
           >
-            模型编目拉取失败：{modelsError}
-            {models.length
-              ? '（下面显示的是上一次成功拉取的结果，不代表上游当前编目）'
-              : '（拉取失败不等于没有模型）'}
+            <span>
+              模型编目拉取失败：{modelsError}
+              {models.length
+                ? '（下面显示的是上一次成功拉取的结果，不代表上游当前编目）'
+                : '（拉取失败不等于没有模型）'}
+            </span>
+            <Button
+              variant="ghost"
+              size="xs"
+              loading={loadingScope !== null}
+              onClick={() => handleFetchScope(retryScope)}
+            >
+              重试拉取
+            </Button>
           </div>
         )}
 
-        <div id="modelChips">
+        <div id="modelChips" aria-busy={modelsLoading || undefined}>
           {!visibleModels.length ? (
-            modelsError && !models.length ? (
+            modelCatalogState === 'loading' ? (
+              <EmptyState
+                title="模型编目加载中…"
+                description="正在从上游拉取模型列表，请稍候。"
+                className="py-7"
+              />
+            ) : modelCatalogState === 'error' ? (
               <EmptyState
                 title="模型编目加载失败"
-                description={`${modelsError}。拉取失败不等于上游没有模型，请点右上角重试。`}
+                description={`${modelsError}。拉取失败不等于没有模型，请点击重试重新拉取。`}
+                action={
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    loading={loadingScope !== null}
+                    onClick={() => handleFetchScope(retryScope)}
+                  >
+                    重试拉取
+                  </Button>
+                }
                 className="py-7"
               />
             ) : models.length ? (
@@ -724,8 +774,18 @@ export function ModelsPage({
               />
             ) : (
               <EmptyState
-                title="暂无模型数据"
-                description="请确认当前站点有已授权账号，或点击右上角重新拉取上游编目。"
+                title="模型编目为空"
+                description="已成功拉取上游模型列表，但返回 0 个模型。请确认当前站点有已授权账号，或稍后重试。"
+                action={
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    loading={loadingScope !== null}
+                    onClick={() => handleFetchScope(retryScope)}
+                  >
+                    重试拉取
+                  </Button>
+                }
                 className="py-7"
               />
             )
