@@ -558,3 +558,38 @@
 - magpie：`/tmp/magpie-plugins/packages/workbuddy/index.mjs`、`private-data.test.mjs`
 - dsh-connect-workbuddy 5.40.2：`/home/dsh/.dsh/profiles/web/node_modules/dsh-connect-workbuddy/lib/index.js`（`collectAccount`、`toWebAccount`、`describeAccount`、HTTP 头）、`lib/host-heartbeat-8vqpsbRv.js`（`preferredAccountName`、`catalogIdentityHeaders`、`chatHeaders`、`refreshHeaders`）、`CHANGELOG.md`（5.24.11–5.24.13 #267–#269、#124）、`docs/PRIVACY.md`
 - 官方 OpenAPI：`https://open.workbuddy.cn/docs/openapi`（认证授权/个人资料/手机号校验）。
+
+## 9. 实现现状（2026-12-29，用户画像 Round 1 后）
+
+> 第 1–7 节是调研与目标契约，实际 HTTP/JSON 以本节为准，避免文档与实现继续漂移。
+
+### 9.1 端点与响应
+
+- `GET /direct-admin/api/codebuddy/accounts/{id}/profile`：只读安全缓存，不请求上游；无缓存返回 `profile:null`；响应 `{ok:true, accountId, profile}`。
+- `POST /direct-admin/api/codebuddy/accounts/{id}/profile/refresh`：抓取并合并；成功返回 `{ok:true, accountId, profile, account, accounts}`；抓取失败保留旧缓存并用 `warning` 标注。上游较旧快照不会覆盖本地（`stale:true, updated:false`）。
+- 身份冲突返回 409：`{ok:false, code:"identity_mismatch", error, accountId, fields:[...], account, profile}`；`fields` 只含技术字段名，不含原值；账号同时记录 `identityGuard` 漂移且暂停自动选号，不覆盖本地画像。
+- `POST .../profile/backfill-profiles` 返回 `{ok, scanned, updated, failed, skipped}`；`POST .../sanitize-identities` 默认 dry-run，`{confirm:true}` 才落盘，返回 `{ok, dryRun, scanned, updated, skipped, changes}`。
+- 超时：默认 9s（可被调用方 context 缩短）；429/5xx/超时只读 GET 最多重试 1 次；CN 主端点 `/v2/plugin/accounts`，404/405/501/空 accounts 回退 `/v2/plugin/account`；不跟随 HTTP 重定向；非 loopback 拒绝明文 http；账号有绑定代理时优先账号代理。
+
+### 9.2 Profile JSON（扁平契约）
+
+- 顶层：`fetchedAt`（毫秒）+ `Identity` 字段 + `identities[]`；`accounts` 不输出（兼容镜像仅在内存）。
+- `Identity`：`uid, nickname, type, accountType, enterpriseId, enterpriseName, departmentFullName, idp, ssoDomain, deployStatus, loginMethod, wecomStatus, lastLogin, phoneMasked, emailMasked, isCreator, isAdmin, pluginEnabled, areaInfoComplete, isCurrentOneIdEnterprise, isCurrentOneIdPersonal, isFirstLogin, logOutEnable, hasAvatar, hasWechat, hasMP, hasOneID, hasSSO, hasIDP, isEnterprise, current`。
+- 脱敏/丢弃：`phoneNumber/email` 只存掩码；`uin/uniqueUserId/oneidAccountId/wechatOpenId/mpOpenId/avatarUrl/token` 不落盘不返回；`hasAvatar` 仅布尔；PII 形状的 `nickname` 被丢弃；`identities` 按身份键去重，最多 64 行。
+- 归一化：`type/accountType` 小写；`loginMethod ∈ phone|wechat|qq|email|unknown`；`wecomStatus ∈ linked|unlinked|unknown`（`non_wecom → unlinked`）；`lastLogin` 保留上游原值字符串（前端将布尔/短数字标记显示为是/否，时间戳按时间展示）；未知枚举值前端原样显示。
+- 合并：显式空串清除 `idp/ssoDomain/hasAvatar/hasWechat/hasMP/hasOneID/hasSSO/hasIDP`；键缺失/null 视为未知保留旧值；非空 `uid/type/enterpriseId/departmentFullName/idp` 冲突按身份漂移处理。
+- 同 UID 多行无法唯一匹配时不猜测 `current`，保留本地身份；不自动切换绑定。
+
+### 9.3 隐私与出站头
+
+- `Summary`：`label/userName/userNickname/userId/nickname` 均做 PII 掩码；`isEnterprise` 始终显式输出布尔值；摘要只来自缓存/安全解析结果。
+- 出站 `X-User-Id`：Profile 抓取、chat/models（gateway）、账单个人 notify、企业用量、签到、成长统一使用 `accounts.AccountHeaderUserID`（Profile.UID 优先；legacy 仅非 PII 值可回退；绝不发送 email/phone/nickname/account.ID）。`AccountEffectiveUserID` 仅用于摘要脱敏与 legacy 兼容展示。
+- 错误/日志：只输出稳定错误码/HTTP 状态/业务数字码；不拼上游原 body/error_description/token/PII；签到日志落盘前额外脱敏 email/手机；签到结果 label 掩码；导入的显式 PII label 即掩码。
+
+### 9.4 已知未实现/后续项
+
+- 第 4.3 节建议的嵌套 `schemaVersion/site/contact/links/avatar/status/stale/identityVerified/identityDrift[]` 结构尚未采用；当前为扁平兼容结构（前端已按扁平契约白名单）。
+- `profile_empty` 独立错误码尚未与 `invalid_response` 区分；`/console/account` 备2 降级链未启用。
+- 前端 DOM/真实浏览器自动化测试（jsdom/RTL）仍缺，现有测试以外层纯函数 + SSR/源码契约断言为主。
+- backfill 并发/进度、Profile 独立持久化、Flush 读盘合并、429 退避与登录/刷新身份核对异步化属后续性能轮次。
+

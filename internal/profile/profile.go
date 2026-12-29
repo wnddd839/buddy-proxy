@@ -1254,9 +1254,9 @@ func normalizeLoginMethod(raw string) string {
 
 func normalizeWecomStatus(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "linked", "bound", "1", "true", "yes", "on":
+	case "linked", "bound", "1", "true", "yes", "on", "wecom":
 		return "linked"
-	case "unlinked", "not_bound", "0", "false", "no", "off":
+	case "unlinked", "not_bound", "0", "false", "no", "off", "non_wecom":
 		return "unlinked"
 	default:
 		return "unknown"

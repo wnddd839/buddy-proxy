@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   Building2,
@@ -402,9 +402,9 @@ export function AccountProfileModal({
     activeAccount?.userNickname || activeAccount?.userName || activeAccount?.userId,
   );
   const typeKey = profileAccountTypeKey(profile) || profileAccountTypeKey(activeAccount);
-  const identities = buildProfileIdentities(profile);
-  const drift = hasIdentityDrift(activeAccount);
-  const driftFieldsText = identityDriftFieldText(activeAccount);
+  const identities = useMemo(() => buildProfileIdentities(profile), [profile]);
+  const drift = useMemo(() => hasIdentityDrift(activeAccount), [activeAccount]);
+  const driftFieldsText = useMemo(() => identityDriftFieldText(activeAccount), [activeAccount]);
   const usageState = enterprise ? enterpriseUsageStatus(usage) : profileUsageStatus(usage);
   const enterpriseCredits = enterprise && isEnterpriseUsage(usage) ? usage?.credits : null;
   const enterpriseCreditView = enterpriseCredits ? resolveCreditAmounts(enterpriseCredits) : null;

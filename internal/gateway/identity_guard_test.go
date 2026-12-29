@@ -343,8 +343,12 @@ func TestChatOptionsFromAccountUsesEffectiveUserID(t *testing.T) {
 		t.Fatalf("chat UserID = %q want Profile.UID %q", opts.UserID, uid)
 	}
 	acc.Profile = nil
-	if opts = svc.chatOptionsFromAccount(acc, CompleteOptions{Model: "auto"}); opts.UserID != "email@example.com" {
-		t.Fatalf("fallback UserID = %q", opts.UserID)
+	if opts = svc.chatOptionsFromAccount(acc, CompleteOptions{Model: "auto"}); opts.UserID != "" {
+		t.Fatalf("PII legacy UserID must not be sent outbound: got %q", opts.UserID)
+	}
+	acc.AuthStatus.UserID = "legacy-non-pii-sub"
+	if opts = svc.chatOptionsFromAccount(acc, CompleteOptions{Model: "auto"}); opts.UserID != "legacy-non-pii-sub" {
+		t.Fatalf("non-PII legacy fallback UserID = %q", opts.UserID)
 	}
 }
 

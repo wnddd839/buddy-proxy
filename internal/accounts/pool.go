@@ -2214,7 +2214,7 @@ type Summary struct {
 	EnterpriseName      string   `json:"enterpriseName,omitempty"`
 	HasAvatar           bool     `json:"hasAvatar"`
 	Nickname            string   `json:"nickname,omitempty"`
-	IsEnterprise        bool     `json:"isEnterprise,omitempty"`
+	IsEnterprise        bool     `json:"isEnterprise"`
 	UserName            string   `json:"userName,omitempty"`
 	UserNickname        string   `json:"userNickname,omitempty"`
 	IdentityDrift       bool     `json:"identityDrift"`
