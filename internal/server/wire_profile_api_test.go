@@ -12,63 +12,99 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/provider"
 )
 
+func wireProfileDiagnosticGet(t *testing.T, cfg config.Config) (int, map[string]any, string) {
+	t.Helper()
+	srv := testServerCfg(t, cfg)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:32126/direct-admin/api/wire-profile", nil)
+	rec := httptest.NewRecorder()
+	srv.HTTP.Handler.ServeHTTP(rec, req)
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode body: %v body=%s", err, rec.Body.String())
+	}
+	return rec.Code, payload, rec.Body.String()
+}
+
 func TestWireProfileDiagnosticEndpoint(t *testing.T) {
-	cfg := config.Config{
+	code, payload, raw := wireProfileDiagnosticGet(t, config.Config{
 		Host: "127.0.0.1", Port: 32126,
 		AccountsPath: t.TempDir() + "/accounts.json",
 		Site:         "domestic",
 		Transport:    config.DefaultTransport,
 		APIKey:       "secret-api-key",
+		Product:      "workbuddy",
 		WireProfile:  config.WireProfileWorkBuddyCLI,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", code, raw)
 	}
-	srv := testServerCfg(t, cfg)
-	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:32126/direct-admin/api/wire-profile", nil)
-	rec := httptest.NewRecorder()
-	srv.HTTP.Handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	if payload["ok"] != true {
+		t.Fatalf("payload=%v", payload)
 	}
-	var payload struct {
-		OK          bool     `json:"ok"`
-		WireProfile string   `json:"wireProfile"`
-		HeaderNames []string `json:"headerNames"`
+	if payload["effectiveProfile"] != config.WireProfileWorkBuddyCLI || payload["wireProfile"] != config.WireProfileWorkBuddyCLI {
+		t.Fatalf("effective profile mismatch: %v", payload)
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
-		t.Fatal(err)
+	if payload["configuredProfile"] != config.WireProfileWorkBuddyCLI {
+		t.Fatalf("configured profile mismatch: %v", payload)
 	}
-	if !payload.OK || payload.WireProfile != config.WireProfileWorkBuddyCLI {
-		t.Fatalf("payload=%+v", payload)
+	var headerNames []string
+	if rawNames, ok := payload["headerNames"].([]any); ok {
+		for _, v := range rawNames {
+			headerNames = append(headerNames, v.(string))
+		}
 	}
-	if !reflect.DeepEqual(payload.HeaderNames, provider.WireHeaderNames(config.WireProfileWorkBuddyCLI)) {
-		t.Fatalf("headerNames=%v", payload.HeaderNames)
+	if !reflect.DeepEqual(headerNames, provider.WireHeaderNames(config.WireProfileWorkBuddyCLI)) {
+		t.Fatalf("headerNames=%v", payload["headerNames"])
 	}
 	// 只读诊断绝不泄漏配置值/凭据。
 	for _, secret := range []string{"secret-api-key", "Bearer", "REDACTED"} {
-		if strings.Contains(rec.Body.String(), secret) {
-			t.Fatalf("diagnostic endpoint leaked sensitive value %q: %s", secret, rec.Body.String())
+		if strings.Contains(raw, secret) {
+			t.Fatalf("diagnostic endpoint leaked sensitive value %q: %s", secret, raw)
 		}
 	}
 }
 
-func TestWireProfileDiagnosticEndpointDefaultsLegacy(t *testing.T) {
-	cfg := config.Config{
+func TestWireProfileDiagnosticCodebuddyProductEffectiveLegacy(t *testing.T) {
+	// P3-2：product!=workbuddy 时即使配置 workbuddy-cli，effective 也必须是 legacy。
+	code, payload, raw := wireProfileDiagnosticGet(t, config.Config{
 		Host: "127.0.0.1", Port: 32126,
 		AccountsPath: t.TempDir() + "/accounts.json",
 		Site:         "domestic",
 		Transport:    config.DefaultTransport,
+		Product:      "codebuddy",
+		WireProfile:  config.WireProfileWorkBuddyCLI,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", code, raw)
 	}
-	srv := testServerCfg(t, cfg)
-	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:32126/direct-admin/api/wire-profile", nil)
-	rec := httptest.NewRecorder()
-	srv.HTTP.Handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	if payload["effectiveProfile"] != config.WireProfileLegacy || payload["wireProfile"] != config.WireProfileLegacy {
+		t.Fatalf("codebuddy must be effective legacy: %v", payload)
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
-		t.Fatal(err)
+	if payload["configuredProfile"] != config.WireProfileWorkBuddyCLI {
+		t.Fatalf("configured profile must stay workbuddy-cli: %v", payload)
 	}
-	if payload["wireProfile"] != config.WireProfileLegacy {
-		t.Fatalf("wireProfile=%v", payload["wireProfile"])
+	var headerNames []string
+	if rawNames, ok := payload["headerNames"].([]any); ok {
+		for _, v := range rawNames {
+			headerNames = append(headerNames, v.(string))
+		}
+	}
+	if !reflect.DeepEqual(headerNames, provider.WireHeaderNames(config.WireProfileLegacy)) {
+		t.Fatalf("headerNames must follow effective legacy: %v", headerNames)
+	}
+}
+
+func TestWireProfileDiagnosticEndpointDefaultsLegacy(t *testing.T) {
+	code, payload, raw := wireProfileDiagnosticGet(t, config.Config{
+		Host: "127.0.0.1", Port: 32126,
+		AccountsPath: t.TempDir() + "/accounts.json",
+		Site:         "domestic",
+		Transport:    config.DefaultTransport,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", code, raw)
+	}
+	if payload["effectiveProfile"] != config.WireProfileLegacy || payload["configuredProfile"] != config.WireProfileLegacy || payload["wireProfile"] != config.WireProfileLegacy {
+		t.Fatalf("default payload=%v", payload)
 	}
 }

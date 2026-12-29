@@ -125,3 +125,66 @@ func TestAdminSanitizeIdentitiesEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminSanitizeIdentitiesPersistFailureRollsBackAndRetry(t *testing.T) {
+	srv := testServer(t, false, "admin-pass", "")
+	uid := "11111111-2222-3333-4444-555555555555"
+	acc, _, err := srv.Svc.Pool.Upsert(accounts.CreateAccount(accounts.Account{
+		Label: "alice@example.com", Site: "global", BearerToken: "tok-a",
+		AuthStatus: accounts.AuthStatus{UserID: "alice@example.com"},
+		Profile:    &profile.Profile{FetchedAt: 1, Identity: profile.Identity{UID: uid, Nickname: "干净昵称"}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/direct-admin/api/codebuddy/accounts/sanitize-identities"
+	// Replace accounts.json with a directory so atomic rename fails.
+	accountsPath := srv.Svc.Pool.Path()
+	if err := os.Remove(accountsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(accountsPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rec := doProfileReq(t, srv, http.MethodPost, path, `{"confirm":true}`, true, "")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("persist failure status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	store, err := srv.Svc.Pool.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got accounts.Account
+	for _, a := range store.Accounts {
+		if a.ID == acc.ID {
+			got = a
+		}
+	}
+	if got.AuthStatus.UserID != "alice@example.com" || got.Label != "alice@example.com" {
+		t.Fatalf("memory not rolled back after HTTP 500: %+v label=%q", got.AuthStatus, got.Label)
+	}
+	// Remove the blocking directory and retry: succeeds and persists.
+	if err := os.Remove(accountsPath); err != nil {
+		t.Fatal(err)
+	}
+	rec = doProfileReq(t, srv, http.MethodPost, path, `{"confirm":true}`, true, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("retry status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	store, _ = srv.Svc.Pool.Read()
+	for _, a := range store.Accounts {
+		if a.ID == acc.ID {
+			got = a
+		}
+	}
+	if got.AuthStatus.UserID != uid || got.Label != "a***@example.com" {
+		t.Fatalf("retry not sanitized: %+v label=%q", got.AuthStatus, got.Label)
+	}
+	raw, err := os.ReadFile(accountsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "alice@example.com") || !strings.Contains(string(raw), uid) {
+		t.Fatalf("retried accounts.json = %s", raw)
+	}
+}

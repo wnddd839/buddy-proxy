@@ -3,6 +3,7 @@ package provider
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -118,14 +119,17 @@ func (c *Client) effectiveWireProfile(opts ChatOptions) string {
 	if c == nil {
 		return config.WireProfileLegacy
 	}
-	if config.NormalizeWireProfile(c.wire.profile) != config.WireProfileWorkBuddyCLI {
-		return config.WireProfileLegacy
+	return EffectiveWireProfile(c.wire.profile, opts.Product)
+}
+
+// EffectiveWireProfile 返回给定配置画像与外发 product 下实际生效的画像。
+// 文档 §8.3：只有配置为 workbuddy-cli 且 product=workbuddy 时才生效，否则 legacy。
+func EffectiveWireProfile(configuredProfile, product string) string {
+	if config.NormalizeWireProfile(configuredProfile) == config.WireProfileWorkBuddyCLI &&
+		config.NormalizeProduct(product) == "workbuddy" {
+		return config.WireProfileWorkBuddyCLI
 	}
-	// 文档 §8.3：product=workbuddy 才启用 workbuddy-cli；codebuddy 保持 legacy。
-	if config.NormalizeProduct(opts.Product) != "workbuddy" {
-		return config.WireProfileLegacy
-	}
-	return config.WireProfileWorkBuddyCLI
+	return config.WireProfileLegacy
 }
 
 // wireSeed = SHA-256("wbproxy:" + kind + "\x00" + uid + "\x00" + scope)。
@@ -173,22 +177,56 @@ func isUUID36(s string) bool {
 	return true
 }
 
-// sessionFingerprint 用于在没有显式 X-Conversation-ID 时，为同账号同会话派生稳定 id。
-// 取首条 user 消息内容 + 其序号；多轮对话共享同一首条 user 消息，因而保持不变。
-func sessionFingerprint(messages []map[string]any) string {
-	for i, msg := range messages {
-		if strings.EqualFold(strings.TrimSpace(fmt.Sprint(msg["role"])), "user") {
-			raw, _ := json.Marshal(msg["content"])
-			sum := sha256.Sum256(raw)
-			return "user:" + strconv.Itoa(i) + ":" + hex.EncodeToString(sum[:16])
-		}
+// SessionKey 与显式 ConversationID 的隔离派生使用固定合成时间戳，
+// 保证同一 (uid, clientValue) 在进程重启/多实例后仍得到相同 UUIDv7（不依赖内存归属表）。
+const (
+	wbDeterministicEpochMs int64 = 1761140833592
+	wireStepTTLMs          int64 = 2 * 60 * 60 * 1000
+	wireStepMaxEntries           = 4096
+	wireStepMaxAttempts          = 16
+	wireStepMaxCommitted         = 64
+)
+
+type wireCommittedStep struct {
+	MessageID   string
+	Fingerprint string
+}
+
+type wireStepAttempt struct {
+	Fingerprint       string
+	MessageID         string
+	StepIndex         int
+	PreviousMessageID string
+}
+
+type wireStepEntry struct {
+	Committed []wireCommittedStep
+	Attempts  []wireStepAttempt
+	UpdatedAt int64
+}
+
+func randomUUIDv7(nowMs int64) string {
+	var seed [32]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		seed = wireSeed("rand", "fallback", strconv.FormatInt(nowMs, 10)+":"+strconv.FormatInt(time.Now().UnixNano(), 10))
 	}
-	if len(messages) > 0 {
-		raw, _ := json.Marshal(messages[0])
-		sum := sha256.Sum256(raw)
-		return "first:" + hex.EncodeToString(sum[:16])
+	return wireUUIDv7(seed, nowMs)
+}
+
+// deriveConversationID 按 (uid, scope) 确定性派生账号隔离的 X-Conversation-ID。
+func deriveConversationID(uid, scope string) string {
+	return wireUUIDv7(wireSeed("conv", uid, scope), wbDeterministicEpochMs)
+}
+
+// wireMessagesFingerprint 标识一次具体请求的消息形态：
+// 重试（消息完全相同）命中同一待提交步；工具续步（追加 assistant/tool）产生新指纹。
+func wireMessagesFingerprint(messages []map[string]any) string {
+	raw, err := json.Marshal(messages)
+	if err != nil {
+		raw = []byte(fmt.Sprint(messages))
 	}
-	return "empty"
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:16])
 }
 
 // lastUserTurn 返回最后一条 user 消息的下标与轮次指纹；无 user 时在最后一条消息上收口。
@@ -212,77 +250,185 @@ func lastUserTurn(messages []map[string]any) (lastUserIdx int, turnScope string)
 	return -1, "no-user:empty"
 }
 
-// stepIndexAfterUser 统计最后一个 user 消息之后已有多少个 assistant 回合。
-func stepIndexAfterUser(messages []map[string]any, lastUserIdx int) int {
-	start := lastUserIdx + 1
-	if lastUserIdx < 0 {
-		start = 0
+func (c *Client) pruneWireStepsLocked(nowMs int64) {
+	if c.wireState.steps == nil {
+		c.wireState.steps = map[string]*wireStepEntry{}
+		return
 	}
-	steps := 0
-	for i := start; i < len(messages); i++ {
-		if strings.EqualFold(strings.TrimSpace(fmt.Sprint(messages[i]["role"])), "assistant") {
-			steps++
+	if len(c.wireState.steps) == 0 {
+		return
+	}
+	cutoff := nowMs - wireStepTTLMs
+	for key, entry := range c.wireState.steps {
+		if entry == nil || entry.UpdatedAt < cutoff {
+			delete(c.wireState.steps, key)
 		}
 	}
-	if steps < 0 {
-		steps = 0
+	for len(c.wireState.steps) >= wireStepMaxEntries {
+		var oldestKey string
+		var oldest int64
+		first := true
+		for k, e := range c.wireState.steps {
+			if first || e.UpdatedAt < oldest {
+				oldestKey, oldest, first = k, e.UpdatedAt, false
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(c.wireState.steps, oldestKey)
 	}
-	return steps
+}
+
+// peekWireStep 在发送前取该 (uid, conversationID, turnID) 的下一/当前步：
+//   - 已提交步或待提交尝试命中同一消息指纹 => 重试复用同一 messageID/stepIndex/previous；
+//   - 新指纹（工具续步）=> stepIndex = 已提交+在途尝试数，previous = 上一实际发出 messageID；
+//   - 换 uid/会话/新轮 => 新状态条目，从 stepIndex=0、无 previous 开始。
+func (c *Client) peekWireStep(uid, convID, turnID, fingerprint string, baseMs, nowMs int64) (stepIndex int, messageID, previousMessageID string) {
+	derive := func(idx int) string {
+		return wireUUIDv7Hex(wireSeed("msg", uid, convID+"\x1e"+turnID+"\x1e"+strconv.Itoa(idx)), baseMs)
+	}
+	if c == nil {
+		return 0, derive(0), ""
+	}
+	key := uid + "\x00" + convID + "\x00" + turnID
+	c.wireState.mu.Lock()
+	defer c.wireState.mu.Unlock()
+	c.pruneWireStepsLocked(nowMs)
+	entry := c.wireState.steps[key]
+	if entry == nil {
+		entry = &wireStepEntry{}
+		c.wireState.steps[key] = entry
+	}
+	for i := len(entry.Committed) - 1; i >= 0; i-- {
+		if entry.Committed[i].Fingerprint == fingerprint {
+			prev := ""
+			if i > 0 {
+				prev = entry.Committed[i-1].MessageID
+			}
+			entry.UpdatedAt = nowMs
+			return i, entry.Committed[i].MessageID, prev
+		}
+	}
+	for _, attempt := range entry.Attempts {
+		if attempt.Fingerprint == fingerprint {
+			entry.UpdatedAt = nowMs
+			return attempt.StepIndex, attempt.MessageID, attempt.PreviousMessageID
+		}
+	}
+	stepIndex = len(entry.Committed) + len(entry.Attempts)
+	if stepIndex > 0 {
+		if len(entry.Attempts) > 0 {
+			previousMessageID = entry.Attempts[len(entry.Attempts)-1].MessageID
+		} else if len(entry.Committed) > 0 {
+			previousMessageID = entry.Committed[len(entry.Committed)-1].MessageID
+		}
+	}
+	messageID = derive(stepIndex)
+	entry.Attempts = append(entry.Attempts, wireStepAttempt{
+		Fingerprint:       fingerprint,
+		MessageID:         messageID,
+		StepIndex:         stepIndex,
+		PreviousMessageID: previousMessageID,
+	})
+	if len(entry.Attempts) > wireStepMaxAttempts {
+		entry.Attempts = entry.Attempts[len(entry.Attempts)-wireStepMaxAttempts:]
+	}
+	entry.UpdatedAt = nowMs
+	return stepIndex, messageID, previousMessageID
+}
+
+// commitWireStep 在上游成功完成一次模型调用后推进步状态；同一 messageID 重复提交幂等。
+func (c *Client) commitWireStep(uid, convID, turnID, fingerprint, messageID string, nowMs int64) {
+	if c == nil || messageID == "" {
+		return
+	}
+	key := uid + "\x00" + convID + "\x00" + turnID
+	c.wireState.mu.Lock()
+	defer c.wireState.mu.Unlock()
+	c.pruneWireStepsLocked(nowMs)
+	entry := c.wireState.steps[key]
+	if entry == nil {
+		entry = &wireStepEntry{}
+		c.wireState.steps[key] = entry
+	}
+	kept := entry.Attempts[:0]
+	for _, attempt := range entry.Attempts {
+		if attempt.MessageID == messageID || attempt.Fingerprint == fingerprint {
+			continue
+		}
+		kept = append(kept, attempt)
+	}
+	entry.Attempts = kept
+	for _, committed := range entry.Committed {
+		if committed.MessageID == messageID {
+			entry.UpdatedAt = nowMs
+			return
+		}
+	}
+	entry.Committed = append(entry.Committed, wireCommittedStep{MessageID: messageID, Fingerprint: fingerprint})
+	if len(entry.Committed) > wireStepMaxCommitted {
+		entry.Committed = entry.Committed[len(entry.Committed)-wireStepMaxCommitted:]
+	}
+	entry.UpdatedAt = nowMs
 }
 
 func (c *Client) resolveWireIDs(opts ChatOptions, now time.Time) WireIDs {
 	uid := strings.TrimSpace(opts.UserID)
 	nowMs := now.UnixMilli()
 	baseMs := nowMs
-	startedMs := int64(0)
-	if c != nil {
-		startedMs = c.wire.startedMs
-	}
-	if startedMs > 0 {
-		baseMs = startedMs
+	if c != nil && c.wire.startedMs > 0 {
+		baseMs = c.wire.startedMs
 	}
 	override := opts.WireIDs
 
-	// ConversationID：优先注入值 / 入站合法 UUID；否则按 (uid, 会话指纹) 派生稳定 UUIDv7。
-	convID := ""
+	// ConversationID 优先级：
+	//   1. WireIDs 覆盖（网关/测试注入的最终 ID）
+	//   2. SessionKey（默认：按 (uid, SessionKey) 稳定派生，避免同首句碰撞）
+	//   3. 外部显式 ConversationID（按 (uid, clientValue) 确定性隔离派生）
+	//   4. 请求级随机 UUIDv7（无会话信号，避免同首句碰撞）
+	var convID string
 	if override != nil {
-		convID = strings.TrimSpace(override.ConversationID)
+		if raw := strings.TrimSpace(override.ConversationID); raw != "" {
+			if isUUID36(raw) {
+				convID = strings.ToLower(raw)
+			} else {
+				convID = deriveConversationID(uid, "override:"+raw)
+			}
+		}
 	}
 	if convID == "" {
-		raw := strings.TrimSpace(opts.ConversationID)
-		if isUUID36(raw) {
-			convID = strings.ToLower(raw)
-		} else if raw != "" {
-			convID = wireUUIDv7(wireSeed("conv", uid, raw), baseMs)
-		} else {
-			convID = wireUUIDv7(wireSeed("conv", uid, sessionFingerprint(opts.Messages)), baseMs)
+		switch {
+		case strings.TrimSpace(opts.SessionKey) != "":
+			convID = deriveConversationID(uid, "session:"+strings.TrimSpace(opts.SessionKey))
+		case strings.TrimSpace(opts.ConversationID) != "":
+			convID = deriveConversationID(uid, "conv:"+strings.TrimSpace(opts.ConversationID))
+		default:
+			convID = randomUUIDv7(nowMs)
 		}
-	} else if !isUUID36(convID) {
-		convID = wireUUIDv7(wireSeed("conv", uid, convID), baseMs)
-	} else {
-		convID = strings.ToLower(convID)
-	}
-	if override == nil && convID != "" {
-		convID = c.scopeConversationID(uid, convID, baseMs)
 	}
 
-	lastUserIdx, turnScope := lastUserTurn(opts.Messages)
-	stepIndex := stepIndexAfterUser(opts.Messages, lastUserIdx)
+	_, turnScope := lastUserTurn(opts.Messages)
 	turnSeed := wireSeed("turn", uid, convID+"\x1e"+turnScope)
 	turnID := wireUUIDv7Hex(turnSeed, baseMs)
-	msgSeed := wireSeed("msg", uid, convID+"\x1e"+turnID+"\x1e"+strconv.Itoa(stepIndex))
-	messageID := wireUUIDv7Hex(msgSeed, baseMs)
-	prevMessageID := ""
-	if stepIndex > 0 {
-		prevSeed := wireSeed("msg", uid, convID+"\x1e"+turnID+"\x1e"+strconv.Itoa(stepIndex-1))
-		prevMessageID = wireUUIDv7Hex(prevSeed, baseMs)
-	}
 	ctxSeed := wireSeed("ctxwin", uid, convID)
-	ctxWindowID := wireUUIDv7(ctxSeed, baseMs)
+	ctxWindowID := wireUUIDv7(ctxSeed, wbDeterministicEpochMs)
 	traceSeed := wireSeed("trace", uid, convID)
 	traceID := hex.EncodeToString(traceSeed[:16])
 	parentSeed := wireSeed("pspan", uid, convID)
 	parentSpanID := hex.EncodeToString(parentSeed[:8])
+
+	stepIndex := 0
+	messageID := ""
+	prevMessageID := ""
+	if override != nil {
+		stepIndex = override.StepIndex
+		prevMessageID = strings.ToLower(strings.TrimSpace(override.PreviousMessageID))
+		messageID = wireUUIDv7Hex(wireSeed("msg", uid, convID+"\x1e"+turnID+"\x1e"+strconv.Itoa(stepIndex)), baseMs)
+	} else {
+		fingerprint := wireMessagesFingerprint(opts.Messages)
+		stepIndex, messageID, prevMessageID = c.peekWireStep(uid, convID, turnID, fingerprint, baseMs, nowMs)
+	}
 	spanSeed := wireSeed("span", uid, messageID)
 	spanID := hex.EncodeToString(spanSeed[:8])
 	sendMs := c.clientSendTimeMs(uid, convID, turnID, nowMs)
@@ -325,7 +471,6 @@ func (c *Client) resolveWireIDs(opts ChatOptions, now time.Time) WireIDs {
 		if override.ClientSendTimeMs > 0 {
 			ids.ClientSendTimeMs = override.ClientSendTimeMs
 		}
-		// StepIndex 零值在“显式覆盖”里也是合法值；仅当覆盖明确携带步序字段时采用。
 		if override.StepIndex > 0 {
 			ids.StepIndex = override.StepIndex
 		}
@@ -337,27 +482,6 @@ func (c *Client) resolveWireIDs(opts ChatOptions, now time.Time) WireIDs {
 		ids.RootRequestID = ids.ConversationRequestID
 	}
 	return ids
-}
-
-// scopeConversationID 保证同一显式 X-Conversation-ID 不被不同账号复用：
-// 首个使用该值的账号保持不变，后续账号按 (uid, convID) 派生独享 UUIDv7。
-func (c *Client) scopeConversationID(uid, convID string, baseMs int64) string {
-	if c == nil {
-		return convID
-	}
-	c.wireState.mu.Lock()
-	defer c.wireState.mu.Unlock()
-	if c.wireState.convOwner == nil {
-		c.wireState.convOwner = map[string]string{}
-	}
-	if owner, ok := c.wireState.convOwner[convID]; ok {
-		if owner == uid {
-			return convID
-		}
-		return wireUUIDv7(wireSeed("conv", uid, convID), baseMs)
-	}
-	c.wireState.convOwner[convID] = uid
-	return convID
 }
 
 // clientSendTimeMs 同号同轮重试复用首次发送毫秒；换号/新轮重新计。
@@ -395,8 +519,8 @@ func derivePromptCacheKey(uid, clientKey string, nowMs int64) string {
 	return wireUUIDv7(wireSeed("pck", uid, clientKey), nowMs)
 }
 
-// outboundPromptCacheKey 实现文档 §3.4 可选的账号隔离透传：
-// 首个使用该键的账号原样透传；后续其他账号按 (uid, clientKey) 派生独享 UUIDv7。
+// outboundPromptCacheKey 实现文档 §3.4 的账号隔离透传：
+// 无论是否首次出现，都按 (uid, clientKey) 确定性派生，重启/多实例后仍隔离。
 // 仅在 WirePromptCacheKeyPassthrough 开启时调用。
 func (c *Client) outboundPromptCacheKey(uid, clientKey string) string {
 	uid = strings.TrimSpace(uid)
@@ -404,27 +528,7 @@ func (c *Client) outboundPromptCacheKey(uid, clientKey string) string {
 	if uid == "" || clientKey == "" {
 		return ""
 	}
-	key := clientKey
-	if c == nil {
-		return derivePromptCacheKey(uid, clientKey, time.Now().UnixMilli())
-	}
-	c.wireState.mu.Lock()
-	defer c.wireState.mu.Unlock()
-	if c.wireState.pckOwner == nil {
-		c.wireState.pckOwner = map[string]string{}
-	}
-	if owner, ok := c.wireState.pckOwner[key]; ok {
-		if owner == uid {
-			return key
-		}
-		baseMs := c.wire.startedMs
-		if baseMs == 0 {
-			baseMs = time.Now().UnixMilli()
-		}
-		return derivePromptCacheKey(uid, clientKey, baseMs)
-	}
-	c.wireState.pckOwner[key] = uid
-	return key
+	return derivePromptCacheKey(uid, clientKey, wbDeterministicEpochMs)
 }
 
 func wirePrivateDataValue(mode, region string, enterprise bool) string {
@@ -483,6 +587,10 @@ var wireProtectedHeaders = map[string]bool{
 	"x-enterprise-id": true, "x-tenant-id": true, "x-department-info": true, "x-product": true,
 	"traceparent": true, "b3": true, "baggage": true, "x-b3-traceid": true, "x-b3-parentspanid": true,
 	"x-b3-spanid": true, "x-b3-sampled": true, "x-trace-id": true,
+	"x-stainless-arch": true, "x-stainless-lang": true, "x-stainless-os": true,
+	"x-stainless-package-version": true, "x-stainless-retry-count": true,
+	"x-stainless-runtime": true, "x-stainless-runtime-version": true,
+	"x-stainless-timeout": true, "x-device-token": true,
 }
 
 // wireNoSendHeaders 是 §2.1 明确不发送的头（workbuddy-cli 聊天请求）。
@@ -591,6 +699,9 @@ func (c *Client) buildWorkBuddyCLIHeaders(opts ChatOptions, ids WireIDs) (http.H
 		if wireProtectedHeaders[lower] || wireNoSendHeaders[lower] {
 			continue
 		}
+		if strings.HasPrefix(lower, "x-stainless-") {
+			continue
+		}
 		if strings.HasPrefix(lower, "x-no-") || strings.HasPrefix(lower, "x-wb-") || strings.HasPrefix(lower, "x-expert-") {
 			continue
 		}
@@ -674,14 +785,24 @@ func gzipCompress(payload []byte) ([]byte, error) {
 
 // isGzipParseFailure 判断响应是否表示上游无法解析 gzip 请求体（§3.5 回退条件）。
 func isGzipParseFailure(status int, raw []byte) bool {
+	text := string(raw)
+	lower := strings.ToLower(text)
 	if status == http.StatusUnsupportedMediaType {
-		return true
+		// 415 仅在响应体确实指向 gzip/Content-Encoding 解析失败时才回退；
+		// 泛化的 415（空体/其它媒体类型）不得触发永久禁用 gzip。
+		if strings.Contains(lower, "gzip") || strings.Contains(lower, "content-encoding") ||
+			strings.Contains(lower, "content encoding") || strings.Contains(lower, "compressed") {
+			return true
+		}
+		if strings.Contains(lower, "encoding") && (strings.Contains(lower, "parse") || strings.Contains(lower, "invalid") ||
+			strings.Contains(lower, "unsupported") || strings.Contains(lower, "decode") || strings.Contains(lower, "failed")) {
+			return true
+		}
+		return false
 	}
 	if status != http.StatusBadRequest {
 		return false
 	}
-	text := string(raw)
-	lower := strings.ToLower(text)
 	if !strings.Contains(text, "11101") {
 		return false
 	}

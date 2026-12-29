@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,16 +33,23 @@ func TestWorkBuddyCLIIDsDeterministicAndShape(t *testing.T) {
 		ConversationID: "019a0c2c-7d38-7a10-8f2a-000000000001",
 	}
 	ids := client.resolveWireIDs(opts, time.UnixMilli(fixtureNowMs))
-	if ids.ConversationID != "019a0c2c-7d38-7a10-8f2a-000000000001" {
+	// 外部显式 ConversationID 按 (uid, clientValue) 确定性派生，不原样透传。
+	if ids.ConversationID == opts.ConversationID {
+		t.Fatal("explicit ConversationID must be account-scoped derived, not raw passthrough")
+	}
+	if ids.ConversationID != "019a0c2c-7d38-7a45-8220-74ee483d85a9" {
 		t.Fatalf("ConversationID=%s", ids.ConversationID)
 	}
-	if ids.ContextWindowID != "019a0c2c-7d38-709f-8808-f68b5f38f7c0" {
+	if !isUUID36(ids.ConversationID) || ids.ConversationID[14] != '7' {
+		t.Fatalf("ConversationID not UUIDv7 shape: %s", ids.ConversationID)
+	}
+	if ids.ContextWindowID != "019a0c2c-7d38-7aae-92e2-abd273713bcb" {
 		t.Fatalf("ContextWindowID=%s", ids.ContextWindowID)
 	}
-	if ids.TraceID != "de350a733128540ea05ce6c2c4a9b0ee" {
+	if ids.TraceID != "739b93747f572ffe8df301dad1e6f588" {
 		t.Fatalf("TraceID=%s", ids.TraceID)
 	}
-	if ids.ParentSpanID != "7c1ba40eaf6141c2" {
+	if ids.ParentSpanID != "62c87483252444ef" {
 		t.Fatalf("ParentSpanID=%s", ids.ParentSpanID)
 	}
 	if !hex32Lower.MatchString(ids.ConversationRequestID) || !hex32Lower.MatchString(ids.MessageID) {
@@ -59,6 +67,97 @@ func TestWorkBuddyCLIIDsDeterministicAndShape(t *testing.T) {
 	if len(ids.SpanID) != 16 {
 		t.Fatalf("span length=%d", len(ids.SpanID))
 	}
+	// 文档 §3.6 fixture 使用的 WireIDs 注入通道保持原值（网关/测试最终 ID 覆盖）。
+	overrideClient := newWireTestClient(config.Config{WireProfile: config.WireProfileWorkBuddyCLI}, &wireCapture{})
+	overrideOpts := opts
+	overrideOpts.WireIDs = &WireIDs{
+		ConversationID:        "019a0c2c-7d38-7a10-8f2a-000000000001",
+		ConversationRequestID: "019a0c2c7d387a108f2a0000000002",
+		MessageID:             "019a0c2c7d387a108f2a0000000003",
+		TraceID:               "de350a733128540ea05ce6c2c4a9b0ee",
+		ParentSpanID:          "7c1ba40eaf6141c2",
+		SpanID:                "2222222222222222",
+		ContextWindowID:       "019a0c2c-7d38-709f-8808-f68b5f38f7c0",
+		ClientSendTimeMs:      fixtureNowMs,
+	}
+	overrideIDs := overrideClient.resolveWireIDs(overrideOpts, time.UnixMilli(fixtureNowMs))
+	if overrideIDs.ConversationID != "019a0c2c-7d38-7a10-8f2a-000000000001" || overrideIDs.ContextWindowID != "019a0c2c-7d38-709f-8808-f68b5f38f7c0" {
+		t.Fatalf("WireIDs override changed: %+v", overrideIDs)
+	}
+}
+
+func TestWorkBuddyCLISessionKeyConversationIsolation(t *testing.T) {
+	client := newWireTestClient(config.Config{WireProfile: config.WireProfileWorkBuddyCLI}, &wireCapture{})
+	uidA := "00000000-0000-4000-8000-000000000001"
+	uidB := "00000000-0000-4000-8000-000000000002"
+	base := ChatOptions{
+		Model:    "m",
+		Product:  "workbuddy",
+		Site:     "domestic",
+		UserID:   uidA,
+		Messages: []map[string]any{{"role": "user", "content": "same first sentence"}},
+	}
+	// 同 uid、同首句、不同 SessionKey => 不同 ConversationID。
+	s1 := base
+	s1.SessionKey = "sess-1"
+	s2 := base
+	s2.SessionKey = "sess-2"
+	ids1 := client.resolveWireIDs(s1, time.UnixMilli(fixtureNowMs))
+	ids2 := client.resolveWireIDs(s2, time.UnixMilli(fixtureNowMs))
+	if ids1.ConversationID == ids2.ConversationID {
+		t.Fatal("different SessionKey must yield different ConversationID")
+	}
+	if ids1.ConversationID != "019a0c2c-7d38-7521-88c7-b177ba648092" || ids2.ConversationID != "019a0c2c-7d38-70c3-8f70-fbac2add7793" {
+		t.Fatalf("SessionKey derived conv ids=%s / %s", ids1.ConversationID, ids2.ConversationID)
+	}
+	// 同 SessionKey 稳定（重复调用 + 进程重启模拟）。
+	if again := client.resolveWireIDs(s1, time.UnixMilli(fixtureNowMs+5000)); again.ConversationID != ids1.ConversationID {
+		t.Fatalf("same SessionKey not stable: %s vs %s", again.ConversationID, ids1.ConversationID)
+	}
+	restarted := newWireTestClient(config.Config{WireProfile: config.WireProfileWorkBuddyCLI}, &wireCapture{})
+	restarted.wire.startedMs = fixtureNowMs + 987654
+	if got := restarted.resolveWireIDs(s1, time.UnixMilli(fixtureNowMs+987654)); got.ConversationID != ids1.ConversationID {
+		t.Fatalf("SessionKey conv id changed after restart: %s vs %s", got.ConversationID, ids1.ConversationID)
+	}
+	// 同 SessionKey 换账号 => 不同 ConversationID。
+	b1 := s1
+	b1.UserID = uidB
+	idsB := client.resolveWireIDs(b1, time.UnixMilli(fixtureNowMs))
+	if idsB.ConversationID == ids1.ConversationID {
+		t.Fatal("same SessionKey across accounts must be isolated")
+	}
+	if idsB.ConversationID != "019a0c2c-7d38-72ca-bd0e-da5bf352ef63" {
+		t.Fatalf("uidB SessionKey derived conv=%s", idsB.ConversationID)
+	}
+
+	// SessionKey 空：显式 ConversationID 仍按 (uid, value) 稳定派生且跨账号隔离/重启稳定。
+	exp := base
+	exp.ConversationID = "019a0c2c-7d38-7a10-8f2a-0000000000aa"
+	expA := client.resolveWireIDs(exp, time.UnixMilli(fixtureNowMs))
+	expB := exp
+	expB.UserID = uidB
+	expBIDs := client.resolveWireIDs(expB, time.UnixMilli(fixtureNowMs))
+	if expA.ConversationID == exp.ConversationID || expA.ConversationID != "019a0c2c-7d38-7401-907c-49e18396df18" {
+		t.Fatalf("explicit ConversationID uidA=%s", expA.ConversationID)
+	}
+	if expBIDs.ConversationID != "019a0c2c-7d38-76f5-b7e5-fbce90c4f9d6" || expBIDs.ConversationID == expA.ConversationID {
+		t.Fatalf("explicit ConversationID uidB=%s", expBIDs.ConversationID)
+	}
+	if got := restarted.resolveWireIDs(exp, time.UnixMilli(fixtureNowMs+987654)); got.ConversationID != expA.ConversationID {
+		t.Fatalf("explicit ConversationID changed after restart: %s vs %s", got.ConversationID, expA.ConversationID)
+	}
+
+	// SessionKey 与 ConversationID 都空：请求级随机，同首句两次也不碰撞。
+	noKey := base
+	noKey.Messages = []map[string]any{{"role": "user", "content": "same first sentence"}}
+	r1 := client.resolveWireIDs(noKey, time.UnixMilli(fixtureNowMs))
+	r2 := client.resolveWireIDs(noKey, time.UnixMilli(fixtureNowMs))
+	if r1.ConversationID == r2.ConversationID {
+		t.Fatal("empty SessionKey/ConversationID must use request-level random ids")
+	}
+	if !isUUID36(r1.ConversationID) || !isUUID36(r2.ConversationID) {
+		t.Fatalf("random conversation ids malformed: %s / %s", r1.ConversationID, r2.ConversationID)
+	}
 }
 
 func TestWorkBuddyCLIStabilityRetryAndToolStep(t *testing.T) {
@@ -71,6 +170,7 @@ func TestWorkBuddyCLIStabilityRetryAndToolStep(t *testing.T) {
 		UserID:      "00000000-0000-4000-8000-000000000001",
 		BearerToken: "tok",
 		KeepSystem:  true,
+		SessionKey:  "sess-stability",
 		Messages: []map[string]any{
 			{"role": "system", "content": "sys"},
 			{"role": "user", "content": "hello"},
@@ -198,8 +298,11 @@ func TestWorkBuddyCLIAccountIsolation(t *testing.T) {
 	optsB.UserID = "00000000-0000-4000-8000-000000000002"
 	idsA := client.resolveWireIDs(optsA, time.UnixMilli(fixtureNowMs))
 	idsB := client.resolveWireIDs(optsB, time.UnixMilli(fixtureNowMs))
-	if idsA.ConversationID != conv {
-		t.Fatalf("first owner must keep conversation id: %s", idsA.ConversationID)
+	if idsA.ConversationID != "019a0c2c-7d38-7401-907c-49e18396df18" {
+		t.Fatalf("uidA derived conversation id=%s", idsA.ConversationID)
+	}
+	if idsA.ConversationID == conv || idsA.ConversationID == idsB.ConversationID {
+		t.Fatalf("explicit conversation id must be isolated: A=%s B=%s raw=%s", idsA.ConversationID, idsB.ConversationID, conv)
 	}
 	for label, pair := range map[string][2]string{
 		"conversation": {idsA.ConversationID, idsB.ConversationID},
@@ -220,14 +323,249 @@ func TestWorkBuddyCLIAccountIsolation(t *testing.T) {
 	if idsB2 != idsB {
 		t.Fatalf("second account not stable:\n%+v\n%+v", idsB, idsB2)
 	}
+	// 进程重启/多实例：新 Client 无任何内存归属仍得到相同隔离结果。
+	restarted := newWireTestClient(config.Config{WireProfile: config.WireProfileWorkBuddyCLI}, &wireCapture{})
+	restarted.wire.startedMs = fixtureNowMs + 123456
+	idsARestart := restarted.resolveWireIDs(optsA, time.UnixMilli(fixtureNowMs+123456))
+	idsBRestart := restarted.resolveWireIDs(optsB, time.UnixMilli(fixtureNowMs+123456))
+	if idsARestart.ConversationID != idsA.ConversationID || idsBRestart.ConversationID != idsB.ConversationID {
+		t.Fatalf("restart changed isolation: A=%s/%s B=%s/%s", idsARestart.ConversationID, idsA.ConversationID, idsBRestart.ConversationID, idsB.ConversationID)
+	}
+	if idsBRestart.ConversationID != "019a0c2c-7d38-76f5-b7e5-fbce90c4f9d6" {
+		t.Fatalf("uidB derived conversation id=%s", idsBRestart.ConversationID)
+	}
 
-	// 无显式会话 ID 时按 (uid, 会话指纹) 派生，换号也必须不同。
+	// 无 SessionKey/显式会话 ID 时请求级随机，换号/重复请求都不会碰撞。
 	noConv := optsA
 	noConv.ConversationID = ""
 	noConvB := optsB
 	noConvB.ConversationID = ""
 	if a, b := client.resolveWireIDs(noConv, time.UnixMilli(fixtureNowMs)), client.resolveWireIDs(noConvB, time.UnixMilli(fixtureNowMs)); a.ConversationID == b.ConversationID {
 		t.Fatal("derived conversation id must differ across accounts")
+	}
+}
+
+func TestWorkBuddyCLIStepResetOnAccountSwitchAndFailureRetry(t *testing.T) {
+	t.Run("account switch resets step state", func(t *testing.T) {
+		cap := &wireCapture{}
+		client := newWireTestClient(config.Config{WireProfile: config.WireProfileWorkBuddyCLI}, cap)
+		uidA := "00000000-0000-4000-8000-000000000001"
+		uidB := "00000000-0000-4000-8000-000000000002"
+		optsA := ChatOptions{
+			Model:       "m",
+			Product:     "workbuddy",
+			Site:        "domestic",
+			UserID:      uidA,
+			BearerToken: "tok",
+			KeepSystem:  true,
+			SessionKey:  "sess-switch",
+			Messages: []map[string]any{
+				{"role": "system", "content": "sys"},
+				{"role": "user", "content": "hello"},
+			},
+		}
+		run := func(o ChatOptions) (http.Header, map[string]any) {
+			t.Helper()
+			if _, err := client.Complete(context.Background(), o); err != nil {
+				t.Fatalf("Complete: %v", err)
+			}
+			req := cap.snapshot()[len(cap.snapshot())-1]
+			body, _ := decodeRequestPayload(t, req)
+			return req.header, body
+		}
+		h0, _ := run(optsA)
+		step2 := optsA
+		step2.Messages = append(append([]map[string]any{}, optsA.Messages...),
+			map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{"id": "call_1", "type": "function", "function": map[string]any{"name": "read", "arguments": "{}"}}}},
+			map[string]any{"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+		)
+		h1, _ := run(step2)
+		meta1 := decodeHarnessMetadata(t, cap)
+		if meta1.StepIndex != 1 || meta1.Previous == nil || meta1.Previous.ConversationMessageID != h0["X-Conversation-Message-ID"][0] {
+			t.Fatalf("uidA step1 metadata=%+v h0msg=%s", meta1, h0["X-Conversation-Message-ID"][0])
+		}
+		if h1["X-Conversation-Message-ID"][0] == h0["X-Conversation-Message-ID"][0] {
+			t.Fatal("uidA step1 must allocate new message id")
+		}
+		// 同一会话/同一消息历史，切到 uidB：必须从 stepIndex=0、无 previous 开始。
+		optsB := step2
+		optsB.UserID = uidB
+		hB, _ := run(optsB)
+		metaB := decodeHarnessMetadata(t, cap)
+		if metaB.StepIndex != 0 || metaB.Previous != nil {
+			t.Fatalf("account switch must reset step state: %+v", metaB)
+		}
+		if hB["X-Conversation-ID"][0] == h1["X-Conversation-ID"][0] || hB["X-Conversation-Message-ID"][0] == h1["X-Conversation-Message-ID"][0] {
+			t.Fatal("account switch must allocate new conversation/message ids")
+		}
+	})
+
+	t.Run("failure retry reuses pending step then commits", func(t *testing.T) {
+		cap := &wireCapture{}
+		var calls int
+		cap.respond = func(req *http.Request, body []byte) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				return &http.Response{
+					StatusCode: http.StatusInternalServerError,
+					Status:     "500 Internal Server Error",
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader("{\"error\":\"temporary\"}")),
+					Request:    req,
+				}, nil
+			}
+			return sseOK(req), nil
+		}
+		client := newWireTestClient(config.Config{WireProfile: config.WireProfileWorkBuddyCLI}, cap)
+		opts := ChatOptions{
+			Model:       "m",
+			Product:     "workbuddy",
+			Site:        "domestic",
+			UserID:      "00000000-0000-4000-8000-000000000001",
+			BearerToken: "tok",
+			KeepSystem:  true,
+			SessionKey:  "sess-retry",
+			Messages: []map[string]any{
+				{"role": "system", "content": "sys"},
+				{"role": "user", "content": "hello"},
+			},
+		}
+		if _, err := client.Complete(context.Background(), opts); err == nil {
+			t.Fatal("first attempt should fail")
+		}
+		if _, err := client.Complete(context.Background(), opts); err != nil {
+			t.Fatalf("retry should succeed: %v", err)
+		}
+		reqs := cap.snapshot()
+		if len(reqs) != 2 {
+			t.Fatalf("requests=%d", len(reqs))
+		}
+		for _, k := range []string{"X-Conversation-ID", "X-Conversation-Request-ID", "X-Conversation-Message-ID", "X-Request-ID", "X-Trace-ID", "baggage"} {
+			if reqs[0].header[k][0] != reqs[1].header[k][0] {
+				t.Fatalf("failure retry changed %s: %q vs %q", k, reqs[0].header[k][0], reqs[1].header[k][0])
+			}
+		}
+		bodyRetry, _ := decodeRequestPayload(t, reqs[1])
+		var metaRetry struct {
+			StepIndex int `json:"stepIndex"`
+			Previous  *struct {
+				ConversationMessageID string `json:"conversationMessageId"`
+			} `json:"previous"`
+		}
+		if err := json.Unmarshal([]byte(bodyRetry["extra_vars"].(map[string]any)["harnessMetadata"].(string)), &metaRetry); err != nil {
+			t.Fatal(err)
+		}
+		if metaRetry.StepIndex != 0 || metaRetry.Previous != nil {
+			t.Fatalf("retry metadata changed: %+v", metaRetry)
+		}
+		// 成功后提交：续步进入 step1 且 previous 指向重试实际发出的 messageId。
+		step2 := opts
+		step2.Messages = append(append([]map[string]any{}, opts.Messages...),
+			map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{"id": "call_1", "type": "function", "function": map[string]any{"name": "read", "arguments": "{}"}}}},
+			map[string]any{"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+		)
+		if _, err := client.Complete(context.Background(), step2); err != nil {
+			t.Fatalf("tool step: %v", err)
+		}
+		meta2 := decodeHarnessMetadata(t, cap)
+		if meta2.StepIndex != 1 || meta2.Previous == nil || meta2.Previous.ConversationMessageID != reqs[1].header["X-Conversation-Message-ID"][0] {
+			t.Fatalf("committed step1 metadata=%+v want prev=%s", meta2, reqs[1].header["X-Conversation-Message-ID"][0])
+		}
+	})
+}
+
+type decodedHarnessMeta struct {
+	StepIndex int `json:"stepIndex"`
+	Previous  *struct {
+		ConversationMessageID string `json:"conversationMessageId"`
+	} `json:"previous"`
+}
+
+func decodeHarnessMetadata(t *testing.T, cap *wireCapture) decodedHarnessMeta {
+	t.Helper()
+	reqs := cap.snapshot()
+	body, _ := decodeRequestPayload(t, reqs[len(reqs)-1])
+	var meta decodedHarnessMeta
+	if err := json.Unmarshal([]byte(body["extra_vars"].(map[string]any)["harnessMetadata"].(string)), &meta); err != nil {
+		t.Fatalf("parse harnessMetadata: %v", err)
+	}
+	return meta
+}
+
+func TestWorkBuddyCLIConcurrentStepState(t *testing.T) {
+	client := newWireTestClient(config.Config{WireProfile: config.WireProfileWorkBuddyCLI}, &wireCapture{})
+	opts := ChatOptions{
+		Model:      "m",
+		Product:    "workbuddy",
+		Site:       "domestic",
+		UserID:     "00000000-0000-4000-8000-000000000001",
+		SessionKey: "sess-concurrent",
+		Messages:   []map[string]any{{"role": "user", "content": "same"}},
+	}
+	// 同一消息并发重试：共享同一待提交 messageID/stepIndex，且无数据竞争。
+	const workers = 16
+	results := make([]WireIDs, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = client.resolveWireIDs(opts, time.UnixMilli(fixtureNowMs))
+		}(i)
+	}
+	wg.Wait()
+	for i, ids := range results {
+		if ids.ConversationID != results[0].ConversationID || ids.ConversationRequestID != results[0].ConversationRequestID || ids.MessageID != results[0].MessageID || ids.StepIndex != 0 || ids.PreviousMessageID != "" {
+			t.Fatalf("concurrent retry result[%d]=%+v base=%+v", i, ids, results[0])
+		}
+	}
+	// fork 提交幂等：并发提交同一 messageID 不应产生重复已提交步。
+	var cwg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		cwg.Add(1)
+		go func() {
+			defer cwg.Done()
+			client.commitWireStep(strings.TrimSpace(opts.UserID), results[0].ConversationID, results[0].ConversationRequestID,
+				wireMessagesFingerprint(opts.Messages), results[0].MessageID, fixtureNowMs)
+		}()
+	}
+	cwg.Wait()
+	// 同轮不同续步并发：指纹不同 => 分配不同 stepIndex/messageID。
+	next := make([]WireIDs, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			o := opts
+			o.Messages = append(append([]map[string]any{}, opts.Messages...),
+				map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{"id": "c", "type": "function", "function": map[string]any{"name": "read", "arguments": "{}"}}}},
+				map[string]any{"role": "tool", "tool_call_id": "c", "content": "ok-" + string(rune('a'+idx))},
+			)
+			next[idx] = client.resolveWireIDs(o, time.UnixMilli(fixtureNowMs))
+		}(i)
+	}
+	wg.Wait()
+	seenStep := map[int]bool{}
+	seenMsg := map[string]bool{}
+	for i, ids := range next {
+		if ids.StepIndex == 0 || seenStep[ids.StepIndex] || seenMsg[ids.MessageID] {
+			t.Fatalf("concurrent distinct steps collided at %d: %+v", i, ids)
+		}
+		seenStep[ids.StepIndex] = true
+		seenMsg[ids.MessageID] = true
+	}
+	// 并发跨账号：互不共享 ID。
+	other := opts
+	other.UserID = "00000000-0000-4000-8000-000000000002"
+	wg.Add(1)
+	var otherIDs WireIDs
+	go func() {
+		defer wg.Done()
+		otherIDs = client.resolveWireIDs(other, time.UnixMilli(fixtureNowMs))
+	}()
+	wg.Wait()
+	if otherIDs.ConversationID == results[0].ConversationID || otherIDs.MessageID == results[0].MessageID {
+		t.Fatalf("concurrent account isolation failed: %+v vs %+v", otherIDs, results[0])
 	}
 }
 
@@ -450,8 +788,22 @@ func TestWorkBuddyCLINoHTMLEscape(t *testing.T) {
 }
 
 func TestWorkBuddyCLIGzipFallbackAndDisable(t *testing.T) {
-	if !isGzipParseFailure(415, nil) {
-		t.Fatal("415 must trigger fallback")
+	// P3-3：415 只有带 gzip/encoding 解析失败特征才回退，泛化 415 不得禁用 gzip。
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"415 empty", "", false},
+		{"415 generic media type", "unsupported media type", false},
+		{"415 json generic", "{\"error\":\"unsupported media type\"}", false},
+		{"415 gzip parse failed", "{\"code\":11101,\"message\":\"gzip parse failed\"}", true},
+		{"415 content-encoding unsupported", "unsupported content-encoding", true},
+		{"415 invalid encoding header", "invalid encoding header", true},
+	} {
+		if got := isGzipParseFailure(415, []byte(tc.body)); got != tc.want {
+			t.Fatalf("%s: got=%v want=%v", tc.name, got, tc.want)
+		}
 	}
 	if !isGzipParseFailure(400, []byte("{\"code\":11101,\"message\":\"gzip parse failed\"}")) {
 		t.Fatal("400+11101+gzip must trigger fallback")
@@ -515,6 +867,51 @@ func TestWorkBuddyCLIGzipFallbackAndDisable(t *testing.T) {
 	}
 	if _, ok := reqs[2].header["Content-Encoding"]; ok {
 		t.Fatal("subsequent requests must skip gzip after fallback")
+	}
+
+	// 415 明确指向 gzip/encoding 解析失败：回退并禁用。
+	g415cap := &wireCapture{}
+	g415calls := 0
+	g415cap.respond = func(req *http.Request, body []byte) (*http.Response, error) {
+		g415calls++
+		if req.Header.Get("Content-Encoding") == "gzip" {
+			return &http.Response{
+				StatusCode: http.StatusUnsupportedMediaType,
+				Status:     "415 Unsupported Media Type",
+				Header:     http.Header{"Content-Type": []string{"text/plain"}},
+				Body:       io.NopCloser(strings.NewReader("content-encoding gzip not supported")),
+				Request:    req,
+			}, nil
+		}
+		return sseOK(req), nil
+	}
+	g415client := newWireTestClient(config.Config{WireProfile: config.WireProfileWorkBuddyCLI}, g415cap)
+	if _, err := g415client.Complete(context.Background(), opts); err != nil {
+		t.Fatalf("415 gzip fallback failed: %v", err)
+	}
+	if g415calls != 2 || !g415client.gzipDisabled.Load() {
+		t.Fatalf("415 gzip fallback calls=%d disabled=%v", g415calls, g415client.gzipDisabled.Load())
+	}
+
+	// 泛化 415（无 gzip/encoding 特征）：不重试、不禁用 gzip。
+	cap415 := &wireCapture{}
+	calls415 := 0
+	cap415.respond = func(req *http.Request, body []byte) (*http.Response, error) {
+		calls415++
+		return &http.Response{
+			StatusCode: http.StatusUnsupportedMediaType,
+			Status:     "415 Unsupported Media Type",
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader("{\"error\":\"unsupported media type\"}")),
+			Request:    req,
+		}, nil
+	}
+	client415 := newWireTestClient(config.Config{WireProfile: config.WireProfileWorkBuddyCLI}, cap415)
+	if _, err := client415.Complete(context.Background(), opts); err == nil {
+		t.Fatal("generic 415 should fail")
+	}
+	if calls415 != 1 || len(cap415.snapshot()) != 1 || client415.gzipDisabled.Load() {
+		t.Fatalf("generic 415 must not retry/disable gzip: calls=%d disabled=%v", calls415, client415.gzipDisabled.Load())
 	}
 
 	// 配置显式关闭 gzip。

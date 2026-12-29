@@ -458,6 +458,23 @@ func TestWorkBuddyCLINoGrowthEventOnCN(t *testing.T) {
 	}
 }
 
+func TestWorkBuddyCLIGrowthEventDefaultOffOnGL(t *testing.T) {
+	cap := &wireCapture{}
+	// 默认 config（WireGrowthEvent 零值=false）：GL 用户发言也不得补 growthEvent（P2-5）。
+	client := newWireTestClient(config.Config{WireProfile: config.WireProfileWorkBuddyCLI}, cap)
+	opts := optionsA()
+	opts.Site = "global"
+	opts.UserID = "00000000-0000-4000-8000-000000000001"
+	if _, err := client.Complete(context.Background(), opts); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	body, _ := decodeRequestPayload(t, cap.snapshot()[0])
+	extra := body["extra_vars"].(map[string]any)
+	if _, ok := extra["growthEvent"]; ok {
+		t.Fatalf("default (off) must not emit growthEvent: %v", extra["growthEvent"])
+	}
+}
+
 func TestWorkBuddyCLIPromptCacheKeyPolicy(t *testing.T) {
 	cap := &wireCapture{}
 	client := newWireTestClient(config.Config{WireProfile: config.WireProfileWorkBuddyCLI}, cap)
@@ -483,17 +500,44 @@ func TestWorkBuddyCLIPromptCacheKeyPolicy(t *testing.T) {
 		t.Fatalf("derivePromptCacheKey=%s", got)
 	}
 
-	// 可选透传：首个账号原样，其他账号按账号隔离派生。
+	// 可选透传：对任意外部显式键都按 (uid, clientKey) 确定性派生，不依赖 first-owner 内存归属。
 	pcap := &wireCapture{}
 	pclient := newWireTestClient(config.Config{WireProfile: config.WireProfileWorkBuddyCLI, WirePromptCacheKeyPassthrough: true}, pcap)
-	if got := pclient.outboundPromptCacheKey("uidA", "client-sess-1"); got != "client-sess-1" {
-		t.Fatalf("first owner passthrough=%s", got)
+	uidA := "00000000-0000-4000-8000-000000000001"
+	if got := pclient.outboundPromptCacheKey(uidA, "client-sess-1"); got != "019a0c2c-7d38-7b9a-bf2e-3af390a475bf" {
+		t.Fatalf("uidA derived key=%s", got)
 	}
 	if got := pclient.outboundPromptCacheKey("00000000-0000-4000-8000-000000000002", "client-sess-1"); got != "019a0c2c-7d38-7cfc-9d82-9205b935cd19" {
 		t.Fatalf("isolated key=%s", got)
 	}
-	if got := pclient.outboundPromptCacheKey("uidA", "client-sess-1"); got != "client-sess-1" {
-		t.Fatalf("first owner changed=%s", got)
+	if got := pclient.outboundPromptCacheKey(uidA, "client-sess-1"); got != "019a0c2c-7d38-7b9a-bf2e-3af390a475bf" {
+		t.Fatalf("same uid+key not stable=%s", got)
+	}
+	// 未知/空输入不生成键。
+	if got := pclient.outboundPromptCacheKey("", "client-sess-1"); got != "" {
+		t.Fatalf("empty uid key=%q", got)
+	}
+	if got := pclient.outboundPromptCacheKey(uidA, ""); got != "" {
+		t.Fatalf("empty client key=%q", got)
+	}
+	// 模拟进程重启/多实例：全新 Client（不同 startedMs、空内存）仍得到相同派生值且保持跨账号隔离。
+	restarted := NewClient(config.Config{WireProfile: config.WireProfileWorkBuddyCLI, WirePromptCacheKeyPassthrough: true})
+	restarted.wire.startedMs = fixtureNowMs + 999999
+	if got := restarted.outboundPromptCacheKey(uidA, "client-sess-1"); got != "019a0c2c-7d38-7b9a-bf2e-3af390a475bf" {
+		t.Fatalf("restart changed uidA key=%s", got)
+	}
+	if got := restarted.outboundPromptCacheKey("00000000-0000-4000-8000-000000000002", "client-sess-1"); got == "019a0c2c-7d38-7b9a-bf2e-3af390a475bf" || got != "019a0c2c-7d38-7cfc-9d82-9205b935cd19" {
+		t.Fatalf("restart isolation failed=%s", got)
+	}
+	// uidA 在真实 Complete 中同样输出派生键而不是原值。
+	optsAForPck := optionsA()
+	optsAForPck.PromptCacheKey = "client-sess-1"
+	if _, err := pclient.Complete(context.Background(), optsAForPck); err != nil {
+		t.Fatalf("uidA passthrough Complete: %v", err)
+	}
+	bodyA, _ := decodeRequestPayload(t, pcap.snapshot()[0])
+	if bodyA["prompt_cache_key"] != "019a0c2c-7d38-7b9a-bf2e-3af390a475bf" {
+		t.Fatalf("uidA prompt_cache_key=%v", bodyA["prompt_cache_key"])
 	}
 	optsB := optionsA()
 	optsB.UserID = "00000000-0000-4000-8000-000000000002"
@@ -501,7 +545,7 @@ func TestWorkBuddyCLIPromptCacheKeyPolicy(t *testing.T) {
 	if _, err := pclient.Complete(context.Background(), optsB); err != nil {
 		t.Fatalf("passthrough Complete: %v", err)
 	}
-	bodyB, _ := decodeRequestPayload(t, pcap.snapshot()[0])
+	bodyB, _ := decodeRequestPayload(t, pcap.snapshot()[1])
 	if bodyB["prompt_cache_key"] != "019a0c2c-7d38-7cfc-9d82-9205b935cd19" {
 		t.Fatalf("isolated prompt_cache_key=%v", bodyB["prompt_cache_key"])
 	}
@@ -650,6 +694,11 @@ func TestWorkBuddyCLIHeaderMatrix(t *testing.T) {
 		opts.DeviceToken = "v3:real-token"
 		opts.ExtraHeaders = map[string]string{
 			"X-Device-Token-Error": "fake-error",
+			"X-Device-Token":       "spoofed-token",
+			"x-stainless-arch":     "spoofed-arch",
+			"x-stainless-os":       "Linux",
+			"x-stainless-foo":      "injected",
+			"X-Stainless-Timeout":  "999",
 			"Origin":               "https://evil.example",
 			"Referer":              "https://evil.example",
 			"Accept-Language":      "zh-CN",
@@ -675,7 +724,27 @@ func TestWorkBuddyCLIHeaderMatrix(t *testing.T) {
 		if h["X-Request-ID"][0] == "spoofed" || h["User-Agent"][0] == "spoofed" {
 			t.Fatal("wire-critical headers must not be overridden by ExtraHeaders")
 		}
+		if h["x-stainless-arch"][0] != "arm64" || h["x-stainless-os"][0] != "MacOS" {
+			t.Fatalf("x-stainless-* must not be overridden by ExtraHeaders: %v", h)
+		}
+		if _, ok := headerValueExact(h, "x-stainless-foo"); ok {
+			t.Fatal("ExtraHeaders must not inject x-stainless-* headers")
+		}
+		if _, ok := headerValueExact(h, "X-Stainless-Timeout"); ok {
+			t.Fatal("ExtraHeaders must not inject X-Stainless-Timeout")
+		}
 		assertNoForbiddenHeaders(t, h)
+	})
+
+	t.Run("device token cannot be injected via ExtraHeaders", func(t *testing.T) {
+		opts := baseOpts()
+		opts.ExtraHeaders = map[string]string{
+			"X-Device-Token": "injected-token",
+		}
+		h := build(config.Config{WireProfile: config.WireProfileWorkBuddyCLI}, opts)
+		if _, ok := headerValueExact(h, "X-Device-Token"); ok {
+			t.Fatalf("X-Device-Token must only come from opts.DeviceToken: %v", h["X-Device-Token"])
+		}
 	})
 
 	t.Run("codebuddy product keeps legacy", func(t *testing.T) {
@@ -689,6 +758,73 @@ func TestWorkBuddyCLIHeaderMatrix(t *testing.T) {
 			t.Fatal("codebuddy must not get workbuddy-cli headers")
 		}
 	})
+}
+
+func TestWorkBuddyCLILegacyGoldenRichByteForByte(t *testing.T) {
+	// P3-4：覆盖 < > &、数字、tools/tool_choice、extra_vars/extra_fields、top_p/temperature 等，
+	// 证明 legacy 字节级输出未受 WireProfile 改动影响（HTML 仍按 json.Marshal 转义）。
+	cap := &wireCapture{}
+	client := NewClient(config.Config{})
+	client.HTTP = &http.Client{Transport: cap}
+	temp := 0.25
+	topP := 0.9
+	opts := ChatOptions{
+		Model:               "legacy-rich-model",
+		Product:             "workbuddy",
+		Site:                "domestic",
+		UserID:              "u1",
+		BearerToken:         "tok",
+		KeepSystem:          true,
+		Stream:              true,
+		Temperature:         &temp,
+		TopP:                &topP,
+		ReasoningEffort:     "high",
+		MaxCompletionTokens: 128,
+		ToolChoice:          "auto",
+		Tools: []any{
+			map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        "calc",
+					"description": "calc <b> & more",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"n": map[string]any{"type": "number", "description": "1 < n & n > 0"},
+						},
+						"required": []any{"n"},
+					},
+				},
+			},
+		},
+		ExtraVars:   map[string]any{"callerKey": "<keep>&123", "numeric": 42},
+		ExtraFields: map[string]any{"custom_number": 42, "extra_vars": map[string]any{"custom": "<x>&y"}},
+		Messages: []map[string]any{
+			{"role": "system", "content": "You are <helpful> & concise; version 2."},
+			{"role": "user", "content": "<tag> a & b \"quoted\" 123"},
+		},
+	}
+	if _, err := client.Complete(context.Background(), opts); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	reqs := cap.snapshot()
+	if len(reqs) != 1 {
+		t.Fatalf("requests=%d", len(reqs))
+	}
+	raw := reqs[0].body
+	want, err := os.ReadFile(filepath.Join("testdata", "legacy_chat_rich_body.golden"))
+	if err != nil {
+		t.Fatalf("read legacy rich golden: %v", err)
+	}
+	if !bytes.Equal(raw, want) {
+		t.Fatalf("legacy rich body changed:\n got=%s\nwant=%s", raw, want)
+	}
+	if !bytes.Contains(raw, []byte("\\u003c")) || !bytes.Contains(raw, []byte("\\u0026")) || !bytes.Contains(raw, []byte("\\u003e")) {
+		t.Fatalf("legacy rich body should keep HTML escaping: %s", raw)
+	}
+	if bytes.Contains(raw, []byte("callerKey")) || bytes.Contains(raw, []byte("custom_number")) {
+		t.Fatalf("legacy must not start merging workbuddy extra fields: %s", raw)
+	}
 }
 
 func TestWorkBuddyCLILegacyGoldenByteForByte(t *testing.T) {

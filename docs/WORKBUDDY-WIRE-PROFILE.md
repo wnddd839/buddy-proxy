@@ -14,7 +14,7 @@
 6. **`X-Feature-Module`**：主对话为 `local-task`（真机抓包）；只有辅助/标题链为空串。此前 yreidev 文档写「默认空值」已由其 2026-12-28 beta.15 与 workbuddy2api 真机抓包修正为主对话 `local-task`。
 7. **`x-stainless-*` 数量有分歧**：真机抓包是 7 个（无 `x-stainless-timeout`）；yreidev 静态解包与 magpie 认为有第 8 个 `X-Stainless-Timeout: 1200`。本契约默认按抓包发 7 个，保留可选开关发送第 8 个（风险低）。
 8. **`X-Private-Data`**：官方 CN 个人号默认发 `false`（模型优化默认开），GL 个人号与企业号发 `true`。本契约建议默认发 `true`（隐私优先，且是官方用户关闭优化时的合法状态；yreidev 生产已验证两域 200），并提供 `private_data_mode=official`（CN 个人 false / GL 个人 true / 企业 true）与按账号覆盖。
-9. **请求体必须补官方字段**：`cache_retention: "long"`、有思考档位时 `reasoning_summary: "auto"`、`extra_vars.harnessMetadata`（JSON 字符串）、`extra_vars.initiator`、`extra_vars.interactionType: "prompt"`；GL 用户发言额外可带 `extra_vars.growthEvent`；CN 不带 growthEvent。官方不自动发送 `prompt_cache_key`（缺省不补；若要透传客户端显式值必须按账号隔离）。官方默认对非空 POST 正文 gzip（`Content-Encoding: gzip`），线上已实测接受。
+9. **请求体必须补官方字段**：`cache_retention: "long"`、有思考档位时 `reasoning_summary: "auto"`、`extra_vars.harnessMetadata`（JSON 字符串）、`extra_vars.initiator`、`extra_vars.interactionType: "prompt"`；GL 用户发言额外可带 `extra_vars.growthEvent`（**默认关闭**，显式开启后才发）；CN 不带 growthEvent。官方不自动发送 `prompt_cache_key`（缺省不补；若要透传客户端显式值必须按账号隔离）。官方默认对非空 POST 正文 gzip（`Content-Encoding: gzip`），线上已实测接受。
 10. **ID 形状**：`X-Conversation-ID` 是 36 字符带连字符 UUID（5.13.x 抓包为 v4；内置 CLI 新会话为 v7，两种形状官方都出现，网关建议用 v7 并接受入站 v4/v7）；`X-Conversation-Request-ID`、`X-Conversation-Message-ID`、`X-Request-ID`、`X-Root-Request-ID` 是 32 位小写 hex（UUIDv7 去连字符，前 48 位是毫秒时间戳）；`X-Request-ID == X-Conversation-Message-ID`；消息 ID 每次模型调用新生成、重试复用；轮次 ID 同一次用户发言的工具续步与同号重试不变；换账号必须全部重新生成。
 11. **每账号隔离是硬规则**：换到不同 `X-User-Id` 时禁止复用上一账号的 `X-Conversation-ID`、`X-Conversation-Request-ID`、`X-Conversation-Message-ID`、`X-Request-ID`、`X-Root-Request-ID`、`X-Trace-ID`、`traceparent`、`b3`、`baggage`、`harnessMetadata.contextWindowId` 与 `previous.conversationMessageId`。
 12. **传输层现状**：官方 WorkBuddy CLI/Electron Node 使用 HTTP/1.1（ALPN `http/1.1`）；我们 Go 传输 `ForceAttemptHTTP2: true`（`internal/provider/client.go:103-116`）会与同时支持 h2/h1 的上游协商 HTTP/2。2026-12-28 本机通过代理实测 `www.workbuddy.cn` 与 `www.workbuddy.ai` 的 `/v3/config` 在 `--http2` 与 `--http1.1` 下都返回 200。当前无证据表明上游按 TLS/h2 指纹拦截，故列为 Phase 3 触发项（§6）。
@@ -230,10 +230,10 @@ buddyId=,buddyName=,workbuddy.prompt_request_id=<trace>,workbuddy.client_send_ti
 - `contextWindowId`：36 字符带连字符 UUIDv7。官方语义是「一个上下文窗口一个 id，同窗口多轮稳定，compaction 换新」（workbuddy2api 注释）。网关不检测 compaction，按 **(账号 uid, X-Conversation-ID)** 稳定派生（同号同会话多轮不变；换号因 uid 与会话 id 均变而自动隔离；compaction 后保持旧值，属可接受简化；若未来接入 compaction 再换新）。
 - **步骤状态机**（按 `X-Conversation-Request-ID` 轮次跟踪；参照 yreidev `internal/session/harness.go` 语义）：
   1. 一轮的首个模型调用 `stepIndex=0`，不带 `previous`；
-  2. 同轮工具续步（请求末尾为 `tool` 等续步消息且同号同轮）`stepIndex` 依次递增，`previous.conversationMessageId` = 该轮上一步实际发出的 `X-Conversation-Message-ID`；
-  3. 单次模型调用失败后的重试（同号重发）复用同一 `messageId` 与 `stepIndex`，不推进步数；成功后提交（Peek 发前读 + Commit 成功后推进）；重复提交同一 messageId 幂等；
-  4. 换账号：轮次 id、消息 id、步数状态全部重算，从 `stepIndex=0` 开始，`previous` 不得引用旧账号消息 id；
-  5. 记录 TTL 建议 2 小时（覆盖一轮内最长工具间隔），容量上限，超限淘汰；网关重启后正在进行的轮会从 0 重算（可接受，yreidev 同样说明）。
+  2. 同轮工具续步（同号同轮且消息指纹变化）`stepIndex` 依次递增，`previous.conversationMessageId` = 该轮上一步实际发出的 `X-Conversation-Message-ID`；步状态由 provider 按 `(uid, conversationID, turnID)` 维护（**不再从 messages 直接推导 stepIndex/previous**），请求消息指纹只用于区分「失败重试复用」与「工具续步」；
+  3. 单次模型调用失败后的重试（同消息指纹）复用同一 `messageId`/`stepIndex`/`previous`，不推进步数；成功后提交（Peek 发前读 + Commit 成功后推进）；重复提交同一 messageId 幂等；
+  4. 换账号：状态键含 uid，轮次 id、消息 id、步数状态全部重算，从 `stepIndex=0` 开始，`previous` 不得引用旧账号消息 id；
+  5. 步状态为进程内 map：TTL 2 小时、总条目上限 4096（超限淘汰最旧），单轮已提交步上限 64、在途尝试上限 16；网关重启后正在进行的轮会从 0 重算（可接受，yreidev 同样说明）。
 - 网关需要从入站恢复「轮次 id」：若入站带合法 `X-Conversation-Request-ID`（32 hex）且属于同一账号会话则复用（用于客户端/重试续接）；否则按 (uid, conversationId, 本会话最后一个 user 消息的序号/前缀) 派生/映射稳定的轮次 id。工具续步同属一个轮次；新 user 消息开新轮。当前 `provider.Complete` 每次随机生成，无法满足（§2.4）。
 
 ### 3.3 `initiator` / `interactionType` / GL `growthEvent`
@@ -247,17 +247,17 @@ buddyId=,buddyName=,workbuddy.prompt_request_id=<trace>,workbuddy.client_send_ti
   - `requestModelName`：优先取模型目录中的展示名（magpie 的 `site.models` 表，例如 `gpt-5.5` → `GPT-5.5`）；没有映射时回落 `requestModelId`。
   - 合并规则：保留调用方已有 `growthEvent` 数组；若已有相同 `eventCode=chat_request_send` 且 `id` 等于当前会话 id 的事件则不重复添加；若此前为旧账号/旧会话写过同 code 事件（换号）则替换掉旧 id 的事件；追加本次事件。调用方显式 `initiator` 保留，否则 `"user"`（magpie 行为；与 §3.3 的 processor 规则一致，因为此时末尾为 user）。
   - 仅用户发言（末尾 user）时写；工具续步不写新的 growthEvent（调用方原有的保留）。
-  - **证据等级**：[同类实现 + 旧抓包] magpie 记录 GL 5.6.2 CLI 的 `reportChatRequestSendTelemetry` 与 5.9.4 抓包（`growth.test.mjs`）；5.13.x 未重新抓包；官方是否用该事件发放每日积分**未知**。workbuddy2api 不补（理由是它无法得知宿主 `_meta`）；本契约把它列为 GL 可配置项（`emit_growth_event`，默认建议开启以对齐 GL 客户端；若只求最小风险可关）。
+  - **证据等级**：[同类实现 + 旧抓包] magpie 记录 GL 5.6.2 CLI 的 `reportChatRequestSendTelemetry` 与 5.9.4 抓包（`growth.test.mjs`）；5.13.x 事件体未重新抓包复核；官方是否用该事件发放每日积分**未知**。workbuddy2api 不补（理由是它无法得知宿主 `_meta`）；本契约把它列为 GL 可配置项（`emit_growth_event` / `CODEBUDDY_WIRE_GROWTH_EVENT`），**保持默认关闭（off）**（保守策略：5.13.x 未复核）。开启条件：显式配置 `wire_growth_event=true`，且 region=global、product=workbuddy、末尾消息 role=user；默认路径（含 GL）不得写入 `growthEvent`。
   - CN：不写 `growthEvent`（magpie 测试明确 CN build 不带，聊天 body `extra_vars` 为 undefined；CN 的 5.13.x 抓包也无）。
 
 ### 3.4 `prompt_cache_key` 策略
 
 - **默认策略（推荐）**：不自动新增，也不透传客户端的 `prompt_cache_key`（官方 CLI 从不发；前缀缓存靠稳定的 `X-Conversation-ID` 与 `cache_retention`；本仓库当前 chat 重建 body 时本来也不转发该字段，因为只用于 session pin 解析，`server.go:438` / `sessionpin/pin.go:142`）。
-- **如 Phase 2 决定透传客户端显式 `prompt_cache_key`**（例如为了兼容 Codex/pi-ai 客户端的前缀缓存）：
+- **如 Phase 2 决定透传客户端显式 `prompt_cache_key`**（例如为了兼容 Codex/pi-ai 客户端的前缀缓存；开关 `WirePromptCacheKeyPassthrough` / `CODEBUDDY_WIRE_PROMPT_CACHE_KEY`，默认关闭）：
   1. 仅在入站原始 body 显式存在非空字符串 `prompt_cache_key` 时处理；**绝不**因缺失而自动新增；
-  2. 首个使用该键的账号原样透传；同一 `(uid, clientKey)` 后续稳定不变；
-  3. 换到其他账号（或重启后从历史归属记录得知原归属是别的账号）时，按 `(uid, clientKey)` 派生该账号独享的 UUIDv7 带连字符值替换，绝不跨账号共享同一键；
-  4. 稳定性/隔离记录建议持久化（或至少进程内 TTL 缓存 + 重启后不回落原值），防止换号后短暂复用旧账号键；
+  2. 对任意外部显式键，无论是否首次出现，都按 `(uid, clientKey)` 使用固定合成时间戳确定性派生（**不采用「首个账号原样透传」，不依赖进程内 first-owner/归属表**）：同一 `(uid, clientKey)` 在进程重启/多实例后稳定不变；
+  3. 不同账号对同一 `clientKey` 必得不同 UUIDv7（派生公式见 §4.4），绝不跨账号共享同一键；
+  4. 因为派生本身是纯函数，无需持久化归属记录，也消除了重启后短暂复用旧账号键的窗口；
   5. 建议在外层再用 `cache_retention: "long"` + 稳定 `X-Conversation-ID` 触发官方前缀缓存；`prompt_cache_key` 只是兼容层。
 - 本仓库旧实现 / workbuddy2api 旧策略会自动补 `prompt_cache_key`（`workbuddy2api/internal/upstream/cache_key.go`），与官方 5.13.x 抓包不一致，不采纳。
 
@@ -703,10 +703,10 @@ buddyId=,buddyName=,workbuddy.prompt_request_id=<trace>,workbuddy.client_send_ti
 ```json
 {
   "fixture": "D-prompt-cache-key-account-isolation",
-  "note": "只在实现选择「透传客户端显式 prompt_cache_key」时适用；默认契约不补、不透传该字段（官方 CLI 不发）。派生值示例使用 §4.4 公式、时间戳 0x019a0c2c7d38。",
+  "note": "只在实现选择「透传客户端显式 prompt_cache_key」时适用；默认契约不补、不透传该字段（官方 CLI 不发）。所有显式键均按 §4.4 公式确定性派生（无 first-owner 原样透传/内存归属表），固定时间戳 1761140833592；重启/多实例结果不变。",
   "cases": [
     {
-      "name": "D1-first-owner-passthrough",
+      "name": "D1-first-account-derived",
       "input": {
         "accountUid": "00000000-0000-4000-8000-000000000001",
         "inboundPromptCacheKey": "client-sess-1",
@@ -714,7 +714,7 @@ buddyId=,buddyName=,workbuddy.prompt_request_id=<trace>,workbuddy.client_send_ti
         "nowMs": 1761140833592
       },
       "expected": {
-        "outboundPromptCacheKey": "client-sess-1"
+        "outboundPromptCacheKey": "019a0c2c-7d38-7b9a-bf2e-3af390a475bf"
       }
     },
     {
@@ -784,7 +784,7 @@ buddyId=,buddyName=,workbuddy.prompt_request_id=<trace>,workbuddy.client_send_ti
 1. 客户端没有给账号之外的身份，所有上述 ID 必须归属到「本次选中的账号 uid」。换号重试、故障切换、`onExhausted` 路由都必须在新账号上重新分配全部 ID（ConversationID、RequestID、MessageID、RootRequestID、TraceID、ParentSpanID、SpanID、baggage、harnessMetadata 的 contextWindowId 和 previous），并以 `stepIndex=0`、无 previous 的新轮开始。
 2. 同一账号内（粘性 pin 未过期、请求前缀相同）多轮保持 ConversationID 不变，从而复用上游隐式前缀缓存。
 3. 账号切换后，不得在 `extra_vars.harnessMetadata.previous` 引用旧账号上一步的 messageId；也不得把 `baggage` 中的旧账号 `codebuddy.session_id` / `codebuddy.conversation_request_id` 带到新账号。
-4. 多账号共享同一客户端的 `X-Conversation-ID` / `prompt_cache_key` 输入时，必须按 `(uid, clientValue)` 重新派生。
+4. 多账号共享同一客户端的 `X-Conversation-ID` / `prompt_cache_key` 输入时，必须按 `(uid, clientValue)` 确定性派生（同一 uid+同值稳定；不同 uid 必不同；进程重启/多实例后仍隔离）；禁止「首个账号原样透传」或依赖进程内归属表。workbuddy-cli 的默认 `X-Conversation-ID` 优先级：网关 `SessionKey`（按 `(uid, SessionKey)` 派生）→ 外部显式 `ConversationID`（按 `(uid, clientValue)` 派生）→ 请求级随机 UUIDv7（无会话信号时避免同首句碰撞）；`WireIDs` 注入的最终 ID 原样采用。
 5. 这些 ID 不要写进日志全值（尤其 X-Userinfo、Authorization、device token）；诊断日志可记哈希前缀/脱敏。
 
 ### 4.4 网关确定性派生（推荐实现，非官方算法；用合成固定时间得到 fixture 值）
@@ -800,15 +800,16 @@ uuidv7(seed, nowMs):
   bytes[8] = (bytes[8] & 0x3f) | 0x80   // RFC 4122 variant 10xx
   output = 8-4-4-4-12 小写 hex
 
-kind="ctxwin",  scope=X-Conversation-ID,         nowMs=进程启动毫秒  -> contextWindowId
+kind="ctxwin",  scope=X-Conversation-ID,         nowMs=固定合成时间戳(1761140833592) -> contextWindowId（重启稳定）
 kind="trace",   scope=X-Conversation-ID                         -> seed[0..16] hex (32 hex) = X-Trace-ID / X-B3-TraceId / baggage.prompt_request_id
 kind="pspan",   scope=X-Conversation-ID                         -> seed[0..8] hex (16 hex) = X-B3-ParentSpanId
-kind="pck",     scope=客户端显式 prompt_cache_key, nowMs=首次见到该键的毫秒 -> 账号隔离后的 prompt_cache_key
+kind="conv",    scope="session:"+SessionKey 或 "conv:"+外部显式 ConversationID, nowMs=固定合成时间戳 -> 账号隔离后的 X-Conversation-ID
+kind="pck",     scope=客户端显式 prompt_cache_key, nowMs=固定合成时间戳 -> 账号隔离后的 prompt_cache_key
 ```
 
-固定测试时间 `nowMs = 0x019a0c2c7d38 = 1761140833592`、uidA=`00000000-0000-4000-8000-000000000001`、convA=`019a0c2c-7d38-7a10-8f2a-000000000001` 时：`contextWindowId = 019a0c2c-7d38-709f-8808-f68b5f38f7c0`、`trace = de350a733128540ea05ce6c2c4a9b0ee`、`parent = 7c1ba40eaf6141c2`（与 fixture A 一致）；uidB 对同一 `client-sess-1` 的隔离键 = `019a0c2c-7d38-7cfc-9d82-9205b935cd19`（fixture D2）。
+固定测试时间 `nowMs = 0x019a0c2c7d38 = 1761140833592`、uidA=`00000000-0000-4000-8000-000000000001`、convA=`019a0c2c-7d38-7a10-8f2a-000000000001` 时：`contextWindowId = 019a0c2c-7d38-709f-8808-f68b5f38f7c0`、`trace = de350a733128540ea05ce6c2c4a9b0ee`、`parent = 7c1ba40eaf6141c2`（与 fixture A 一致，对应 WireIDs 注入的最终 ID）；uidA 对 `client-sess-1` 的隔离键 = `019a0c2c-7d38-7b9a-bf2e-3af390a475bf`（fixture D1），uidB = `019a0c2c-7d38-7cfc-9d82-9205b935cd19`（fixture D2）；对显式 ConversationID `convA` 的隔离派生为 `019a0c2c-7d38-7a45-8220-74ee483d85a9`。`conv`/`pck`/`ctxwin` 使用固定合成时间戳，保证跨重启/多实例稳定；`WireIDs` 注入（网关/测试最终 ID）不重新派生。
 
-轮次/消息 ID 派生（可选确定性方案，若不想维护状态）：`turnId = uuidv7Hex(seed(turn, uid, conversationID + "\x1e" + 本轮最后一个 user 消息的序号/前缀哈希))`；`messageId = uuidv7Hex(seed(msg, uid, conversationID + "\x1e" + turnId + "\x1e" + stepIndex + "\x1e" + 上一步消息 id/重试序号))`。更稳妥的是按 §3.2 在内存/持久表里 Peek/Commit（同号重试复用同一 messageId）；两种实现都必须满足稳定矩阵与换号隔离。
+轮次/消息 ID 派生：`turnId = uuidv7Hex(seed(turn, uid, conversationID + "\x1e" + 本轮最后一个 user 消息的序号/前缀哈希))`；`messageId = uuidv7Hex(seed(msg, uid, conversationID + "\x1e" + turnId + "\x1e" + stepIndex))`。`stepIndex/previous` 按 §3.2 由 `(uid, conversationID, turnID)` 的进程内 Peek/Commit 步状态决定（消息指纹区分重试/工具续步），不由 messages 直接推导。
 
 ### 4.5 当前实现差距
 
@@ -1011,10 +1012,10 @@ Phase 2 只做头/体/ID 对齐，**不**默认引入 uTLS 或重写传输；出
 - **`X-Root-Request-ID` 语义**：抓包首轮等于 `X-Conversation-Request-ID`，workbuddy2api 注释称为会话根常量；Phase 2 按等于轮次 id 实现，后续若证伪改为会话首个 request id（并按账号隔离持久化）。
 - **trace/parent-span 的稳定性**：来自 workbuddy2api 2026-12-02 GL 11 条抓包（会话常量），与 yreidev 采用的「trace=conversationRequestID、无 parent」不同；本契约采用抓包证据（会话级 trace/parent，独立于轮次 id）。需在 CN/GL 各复抓验证。
 - **`contextWindowId`**：派生公式为网关自定义；官方真实算法/何时换新（compaction 边界）未确认；抓包只看到字段存在与形状。
-- **`growthEvent` 与 `/v2/report`**：5.13.x 事件体未重新抓包；官方是否用它们发每日积分/活跃未证实；Phase 2 可先做 chat 的 growthEvent（配置开关）与 `/v2/report` 的 stats 记录，不影响主链路。
+- **`growthEvent` 与 `/v2/report`**：5.13.x 事件体未重新抓包；官方是否用它们发每日积分/活跃未证实；chat 的 growthEvent 已实现但**默认关闭**（`CODEBUDDY_WIRE_GROWTH_EVENT` 显式开启且 GL+user 发言才写），`/v2/report` 未实现（Phase 3 候选），不影响主链路。
 - **`X-Device-Token`**：生产上是否需要、多账号共用边界、Turing SDK 刷新周期、`X-Device-Token-Error` 语义未核实；网关默认不发；如启用按 §5 选项 A。`X-Device-Id` 等登录头在 5.13.x 是否默认发送未核实（5.14.1 解包确认新增 `X-Client-Platform-Version`）。
 - **传输层**：我方实际是否 h2、Go TLS JA3/JA4 与官方差值、上游是否做 TLS/h2 风控均未实测；见 §6。`Accept-Encoding` 中 br 未支持；`X-Stainless-Timeout`、头序/大小写、JSON 字段顺序与 `max_completion_tokens` 别名等残余差异是否影响准入未验证。
-- **body gzip** 已由 yreidev 2026-12-28 在线验证，但我方网关/代理链未实测；实施时务必保留 415/400+11101 明文回退。
+- **body gzip** 已由 yreidev 2026-12-28 在线验证，但我方网关/代理链未实测；实施保留 415（仅响应体含 gzip/encoding 解析失败特征）/400+11101+gzip 特征时的明文回退并按进程记住开关，泛化 415 不触发禁用。
 - **搜索/资料/OAuth/账单**等其它出站面当前是不同旧 UA（§2.4），Phase 2 需决定是否一并统一到 region 常量；若只改 chat，仍存在同一账号多条链路 UA 不一致的混合指纹（建议至少把版本/UA 常量集中，按路由族取 chat/RPC/axios）。
 
 ### 8.3 Phase 2 实施建议顺序（供实现任务参考）

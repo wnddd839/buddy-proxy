@@ -804,12 +804,16 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		})
 		return
 	case path == "/direct-admin/api/wire-profile" && r.Method == http.MethodGet:
-		// 只读诊断：只返回当前 WireProfile 与可能发送的头名列表，绝不返回任何头值/凭据。
-		profile := config.NormalizeWireProfile(s.Svc.Config().WireProfile)
+		// 只读诊断：只返回配置/生效 WireProfile 与可能发送的头名列表，绝不返回任何头值/凭据。
+		cfg := s.Svc.Config()
+		configured := config.NormalizeWireProfile(cfg.WireProfile)
+		effective := provider.EffectiveWireProfile(configured, cfg.Product)
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
-			"ok":          true,
-			"wireProfile": profile,
-			"headerNames": provider.WireHeaderNames(profile),
+			"ok":                true,
+			"wireProfile":       effective,
+			"effectiveProfile":  effective,
+			"configuredProfile": configured,
+			"headerNames":       provider.WireHeaderNames(effective),
 		})
 		return
 	case path == "/direct-admin/api/usage" && r.Method == http.MethodGet:

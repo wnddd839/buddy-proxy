@@ -596,6 +596,7 @@ func (s *Service) chatOptionsFromAccount(account accounts.Account, opts Complete
 		ExtraVars:           opts.ExtraVars,
 		ExtraFields:         opts.ExtraFields,
 		PromptCacheKey:      opts.PromptCacheKey,
+		SessionKey:          opts.SessionKey,
 		BearerToken:         account.BearerToken,
 		UserID:              accounts.AccountEffectiveUserID(account),
 		BaseURL:             baseURL,

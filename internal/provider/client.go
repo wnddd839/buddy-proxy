@@ -53,8 +53,7 @@ type Client struct {
 	wireState struct {
 		mu        sync.Mutex
 		sendTimes map[string]int64
-		pckOwner  map[string]string
-		convOwner map[string]string
+		steps     map[string]*wireStepEntry
 	}
 }
 
@@ -215,6 +214,10 @@ type ChatOptions struct {
 
 	// WireIDs 非 nil 时覆盖 workbuddy-cli 的确定性 ID（fixture/网关注入用）。
 	WireIDs *WireIDs
+	// SessionKey 是网关计算的会话键（来自 inbound header / prompt_cache_key /
+	// 内容前缀）。workbuddy-cli 默认按 (uid, SessionKey) 派生稳定的
+	// X-Conversation-ID，避免同首句碰撞与跨账号复用。
+	SessionKey string
 	// ExtraVars 是客户端显式携带的 extra_vars；workbuddy-cli 只补缺不覆盖。
 	ExtraVars map[string]any
 	// PromptCacheKey 是客户端显式携带的 prompt_cache_key；默认不透传（文档 §3.4）。
@@ -1387,6 +1390,12 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 	// 两者都只有到这里才齐，所以在返回前一次性写进共享指针。
 	if opts.IOReport != nil {
 		opts.IOReport.PromptTokens = result.Turn.Usage.PromptTokens
+	}
+	if wireProfile == config.WireProfileWorkBuddyCLI && opts.WireIDs == nil {
+		// 成功完成后提交步状态：失败重试保持同一待提交 messageID/stepIndex，
+		// 后续工具续步才会推进到 stepIndex+1 并引用上一步实际发出的 messageID。
+		c.commitWireStep(strings.TrimSpace(opts.UserID), wireIDs.ConversationID, wireIDs.ConversationRequestID,
+			wireMessagesFingerprint(opts.Messages), wireIDs.MessageID, time.Now().UnixMilli())
 	}
 	return result, nil
 }

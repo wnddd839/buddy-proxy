@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"reflect"
 	"strings"
 	"time"
 )
@@ -56,23 +57,23 @@ func SanitizeAccountIdentities(account Account) (Account, []string, bool) {
 		out.AuthStatus.UserNickname = usableNickname
 		fields = append(fields, "authStatus.userNickname")
 	}
-	if IsPIIIdentifier(out.Label) {
+	if IsPIIIdentifier(out.Label) && !isAlreadyMaskedIdentifier(out.Label) {
 		out.Label = MaskPIIIdentifier(out.Label)
 		fields = append(fields, "label")
 	}
 	if out.Profile != nil {
-		if IsPIIIdentifier(out.Profile.Nickname) {
+		if IsPIIIdentifier(out.Profile.Nickname) && !isAlreadyMaskedIdentifier(out.Profile.Nickname) {
 			out.Profile.Nickname = MaskPIIIdentifier(out.Profile.Nickname)
 			fields = append(fields, "profile.nickname")
 		}
 		for i := range out.Profile.Identities {
-			if IsPIIIdentifier(out.Profile.Identities[i].Nickname) {
+			if IsPIIIdentifier(out.Profile.Identities[i].Nickname) && !isAlreadyMaskedIdentifier(out.Profile.Identities[i].Nickname) {
 				out.Profile.Identities[i].Nickname = MaskPIIIdentifier(out.Profile.Identities[i].Nickname)
 				fields = append(fields, "profile.identities.nickname")
 			}
 		}
 		for i := range out.Profile.Accounts {
-			if IsPIIIdentifier(out.Profile.Accounts[i].Nickname) {
+			if IsPIIIdentifier(out.Profile.Accounts[i].Nickname) && !isAlreadyMaskedIdentifier(out.Profile.Accounts[i].Nickname) {
 				out.Profile.Accounts[i].Nickname = MaskPIIIdentifier(out.Profile.Accounts[i].Nickname)
 				fields = append(fields, "profile.identities.nickname")
 			}
@@ -96,8 +97,24 @@ func dedupeFields(fields []string) []string {
 	return out
 }
 
+// isAlreadyMaskedIdentifier reports whether value is a previously masked
+// email/phone (e.g. a***@example.com or 138****8000) so repeated sanitize runs
+// are idempotent and never treat masked output as fresh raw PII.
+func isAlreadyMaskedIdentifier(value string) bool {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return false
+	}
+	if at := strings.LastIndex(v, "@"); at > 0 && strings.Contains(v[:at], "***") {
+		return true
+	}
+	return strings.Contains(v, "****")
+}
+
 // SanitizeIdentities scans the pool and optionally persists all identity
-// cleanups in a single write. dryRun leaves memory and disk untouched.
+// cleanups in a single write. dryRun leaves memory and disk untouched. If the
+// single persist fails, memory is rolled back to the pre-sanitize snapshot
+// (conditional on accounts not having been concurrently changed).
 func (p *Pool) SanitizeIdentities(dryRun bool) (IdentitySanitizeResult, Store, error) {
 	result := IdentitySanitizeResult{OK: true, DryRun: dryRun, Changes: []IdentitySanitizeChange{}}
 	if p == nil {
@@ -109,6 +126,10 @@ func (p *Pool) SanitizeIdentities(dryRun bool) (IdentitySanitizeResult, Store, e
 		return result, Store{}, err
 	}
 	now := time.Now().UnixMilli()
+	var previousAccounts map[string]Account
+	if !dryRun {
+		previousAccounts = make(map[string]Account)
+	}
 	for i := range p.mem.Accounts {
 		result.Scanned++
 		cleaned, fields, needsProfile := SanitizeAccountIdentities(p.mem.Accounts[i])
@@ -123,6 +144,7 @@ func (p *Pool) SanitizeIdentities(dryRun bool) (IdentitySanitizeResult, Store, e
 		result.Updated++
 		result.Changes = append(result.Changes, IdentitySanitizeChange{AccountID: p.mem.Accounts[i].ID, Fields: fields})
 		if !dryRun {
+			previousAccounts[p.mem.Accounts[i].ID] = cloneAccount(p.mem.Accounts[i])
 			cleaned.UpdatedAt = now
 			p.mem.Accounts[i] = cleaned
 		}
@@ -135,10 +157,30 @@ func (p *Pool) SanitizeIdentities(dryRun bool) (IdentitySanitizeResult, Store, e
 	p.mem = NormalizeStore(p.mem)
 	p.gen++
 	snap := cloneStore(p.mem)
+	applied := make(map[string]Account, len(previousAccounts))
+	for _, account := range snap.Accounts {
+		if _, ok := previousAccounts[account.ID]; ok {
+			applied[account.ID] = cloneAccount(account)
+		}
+	}
 	p.mu.Unlock()
 	if err := p.persist(false); err != nil {
 		p.kickFlush()
-		return result, snap, err
+		p.mu.Lock()
+		for i := range p.mem.Accounts {
+			id := p.mem.Accounts[i].ID
+			prev, ok := previousAccounts[id]
+			if !ok {
+				continue
+			}
+			if target, changed := applied[id]; changed && reflect.DeepEqual(p.mem.Accounts[i], target) {
+				p.mem.Accounts[i] = cloneAccount(prev)
+			}
+		}
+		out := cloneStore(p.mem)
+		p.mu.Unlock()
+		result.OK = false
+		return result, out, err
 	}
 	return result, snap, nil
 }
