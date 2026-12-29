@@ -428,3 +428,62 @@ func TestAdminProfileRefreshCNEndpointAndMultiIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminProfileRefreshSameUIDIdentityDriftReturns409(t *testing.T) {
+	srv := testServer(t, false, "", "")
+	acc := seedProfileServerAccount(t, srv)
+	srv.Svc.Provider.HTTP = &http.Client{Transport: profileRoundTrip(func(r *http.Request) (*http.Response, error) {
+		return profileResponse(200, profileSuccessBody), nil
+	})}
+	if rec := doProfileReq(t, srv, http.MethodPost, "/direct-admin/api/codebuddy/accounts/"+acc.ID+"/profile/refresh", "", false, ""); rec.Code != http.StatusOK {
+		t.Fatalf("seed refresh status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	driftBody := `{"code":0,"data":{"accounts":[{"uid":"u-1","nickname":"evil-nick","type":"personal","accountType":"personal","enterpriseId":"ent-2","enterprise":{"name":"新企业"},"departmentFullName":"新部门","idp":"okta","phoneNumber":"13900001111"}]}}`
+	srv.Svc.Provider.HTTP = &http.Client{Transport: profileRoundTrip(func(r *http.Request) (*http.Response, error) {
+		return profileResponse(200, driftBody), nil
+	})}
+	rec := doProfileReq(t, srv, http.MethodPost, "/direct-admin/api/codebuddy/accounts/"+acc.ID+"/profile/refresh", "", false, "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := decodeProfileJSON(t, rec)
+	if body["ok"] != false || body["code"] != profile.CodeIdentityMismatch {
+		t.Fatalf("body=%v", body)
+	}
+	gotFields := map[string]bool{}
+	if raw, ok := body["fields"].([]any); ok {
+		for _, f := range raw {
+			if s, ok := f.(string); ok {
+				gotFields[s] = true
+			}
+		}
+	}
+	for _, want := range []string{"type", "enterpriseId", "departmentFullName", "idp"} {
+		if !gotFields[want] {
+			t.Fatalf("fields=%v missing %s", body["fields"], want)
+		}
+	}
+	sum, ok := body["account"].(map[string]any)
+	if !ok || sum["id"] != acc.ID || sum["identityDrift"] != true {
+		t.Fatalf("account summary missing drift marker: %v", body["account"])
+	}
+	for _, forbidden := range []string{"evil-nick", "13900001111", "新部门", "okta", "ent-2"} {
+		if strings.Contains(rec.Body.String(), forbidden) {
+			t.Fatalf("drift response leaked %q: %s", forbidden, rec.Body.String())
+		}
+	}
+	store, err := srv.Svc.Pool.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := store.Accounts[0]
+	if got.Profile == nil || got.Profile.Nickname != "管理员" || got.Profile.Type != "enterprise" || got.Profile.EnterpriseID != "ent-1" || got.Profile.DepartmentFullName != "研发部" || got.Profile.IDP != "wecom" || got.Profile.FetchedAt == 0 {
+		t.Fatalf("drift overwrote cached profile: %+v", got.Profile)
+	}
+	if got.EnterpriseID != "ent-1" || got.TenantID != "ent-1" || got.EnterpriseID != got.Profile.EnterpriseID {
+		t.Fatalf("account/profile enterprise diverged: account=%q tenant=%q profile=%q", got.EnterpriseID, got.TenantID, got.Profile.EnterpriseID)
+	}
+	if got.IdentityGuard.DriftAt == 0 || len(got.IdentityGuard.DriftFields) != 4 {
+		t.Fatalf("guard=%+v", got.IdentityGuard)
+	}
+}

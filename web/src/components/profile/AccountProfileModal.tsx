@@ -14,6 +14,7 @@ import type {
   AccountProfile,
   AccountProfileResponse,
   AccountSummary,
+  AccountUsageFetchResult,
   AccountUsageItem,
 } from '@/types/api';
 import { computeExpirySummary } from '@/lib/domain';
@@ -32,11 +33,13 @@ import {
   extractAccountFromProfileResponse,
   formatProfileTime,
   hasIdentityDrift,
+  identityMismatchAccountUpdate,
   identityDriftFieldText,
   identityDriftTitle,
   isEnterpriseAccount,
   isEnterpriseUsage,
   loginMethodLabel,
+  mergeAccountProfileUpdate,
   maskedText,
   parseProfileResponse,
   PROFILE_PRIVACY_NOTE,
@@ -45,9 +48,10 @@ import {
   profileHasAvatar,
   profileDisplayName,
   profileUsageStatus,
+  resolveCreditAmounts,
   wecomStatusLabel,
 } from '@/lib/profile';
-import { apiRequest } from '@/lib/api';
+import { ApiRequestError, apiRequest } from '@/lib/api';
 import { useToast } from '@/hooks/useToast';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
@@ -57,7 +61,10 @@ interface AccountProfileModalProps {
   account: AccountSummary | null;
   product?: string;
   usage?: AccountUsageItem | null;
-  onFetchAccountUsage: (accountId: string, silent?: boolean) => Promise<void> | void;
+  onFetchAccountUsage: (
+    accountId: string,
+    silent?: boolean,
+  ) => Promise<AccountUsageFetchResult | void> | void;
   /** 刷新资料成功拿到更新后的账号摘要（身份漂移清除/更新、hasAvatar 等）。 */
   onAccountUpdated?: (account: AccountSummary) => void;
   onClose: () => void;
@@ -174,6 +181,7 @@ export function AccountProfileModal({
   const [errorKind, setErrorKind] = useState<'' | 'load' | 'refresh'>('');
   const [usageBusy, setUsageBusy] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [settledAccountId, setSettledAccountId] = useState('');
 
   const profileRef = useRef<AccountProfile | null>(null);
   const epochRef = useRef(0);
@@ -203,10 +211,8 @@ export function AccountProfileModal({
         // 响应未携带时按「刷新成功且身份一致」清除本地漂移标记，绝不因失败清除。
         const currentAccount = accountRef.current;
         const fromResponse = extractAccountFromProfileResponse(data, id);
-        let nextAccount: AccountSummary | null = fromResponse;
-        if (fromResponse && currentAccount && currentAccount.id === id) {
-          nextAccount = { ...currentAccount, ...fromResponse };
-        }
+        const baseAccount = currentAccount && currentAccount.id === id ? currentAccount : null;
+        let nextAccount: AccountSummary | null = mergeAccountProfileUpdate(baseAccount, fromResponse);
         if (!nextAccount && currentAccount && currentAccount.id === id) {
           nextAccount = {
             ...currentAccount,
@@ -231,9 +237,34 @@ export function AccountProfileModal({
       } catch (e: unknown) {
         if (epoch !== epochRef.current) return;
         const msg = e instanceof Error ? e.message : String(e);
-        setError(`刷新用户资料失败：${msg}`);
-        setErrorKind('refresh');
-        showToast(`刷新用户资料失败：${msg}`, 'error');
+        const errorCode =
+          e instanceof ApiRequestError
+            ? e.code
+            : (e as { code?: unknown } | null)?.code;
+        const errorData =
+          e instanceof ApiRequestError
+            ? e.data
+            : (e as { data?: unknown } | null)?.data;
+        if (errorCode === 'identity_mismatch') {
+          // 刷新失败但后端发现身份漂移：本地更新漂移标记并明确提示，不清除原有资料。
+          const currentAccount = accountRef.current;
+          const baseAccount =
+            currentAccount && currentAccount.id === id ? currentAccount : null;
+          const nextAccount = identityMismatchAccountUpdate(baseAccount, errorData, id);
+          if (nextAccount) {
+            setAccountOverride(nextAccount);
+            onAccountUpdatedRef.current?.(nextAccount);
+          }
+          const driftMsg =
+            '刷新用户资料失败：账号身份与 WorkBuddy 资料不一致（身份漂移），已暂停该账号自动选号；请重新登录或核对资料。';
+          setError(driftMsg);
+          setErrorKind('refresh');
+          showToast(driftMsg, 'error');
+        } else {
+          setError(`刷新用户资料失败：${msg}`);
+          setErrorKind('refresh');
+          showToast(`刷新用户资料失败：${msg}`, 'error');
+        }
       } finally {
         if (refreshFlightRef.current?.epoch === epoch) refreshFlightRef.current = null;
         if (epoch === epochRef.current) setRefreshing(false);
@@ -250,6 +281,7 @@ export function AccountProfileModal({
       refreshFlightRef.current = null;
       setProfile(null);
       setAccountOverride(null);
+      setSettledAccountId('');
       setLoading(false);
       setRefreshing(false);
       setError('');
@@ -263,6 +295,7 @@ export function AccountProfileModal({
     usageFlightRef.current = false;
     setProfile(null);
     setAccountOverride(null);
+    setSettledAccountId('');
     setLoading(true);
     setRefreshing(false);
     setError('');
@@ -280,14 +313,17 @@ export function AccountProfileModal({
           profileRef.current = cached;
           setProfile(cached);
           setLoading(false);
+          setSettledAccountId(accountId);
           return;
         }
         setLoading(false);
+        setSettledAccountId(accountId);
         await refreshProfile(accountId, epoch, true);
       } catch (e: unknown) {
         if (cancelled || epoch !== epochRef.current) return;
         const msg = e instanceof Error ? e.message : String(e);
         setLoading(false);
+        setSettledAccountId(accountId);
         setError(`读取用户画像缓存失败：${msg}`);
         setErrorKind('load');
       }
@@ -308,34 +344,82 @@ export function AccountProfileModal({
 
   const handleFetchUsage = async () => {
     if (!accountId || usageFlightRef.current) return;
+    const requestAccountId = accountId;
+    const requestEpoch = epochRef.current;
     usageFlightRef.current = true;
     setUsageBusy(true);
     try {
-      await onFetchAccountUsage(accountId, false);
+      const result = await onFetchAccountUsage(requestAccountId, false);
+      if (
+        requestEpoch !== epochRef.current ||
+        requestAccountId !== (accountRef.current?.id || '')
+      ) {
+        return;
+      }
+      if (result && result.ok === false) {
+        const reason = result.error || '未知错误';
+        const enterpriseNow =
+          isEnterpriseAccount(profileRef.current) || isEnterpriseAccount(accountRef.current);
+        showToast(
+          enterpriseNow ? `企业积分查询失败：${reason}` : `余额查询失败：${reason}`,
+          'error',
+        );
+      }
     } catch (e: unknown) {
-      showToast(`查询余额失败：${e instanceof Error ? e.message : String(e)}`, 'error');
+      if (
+        requestEpoch !== epochRef.current ||
+        requestAccountId !== (accountRef.current?.id || '')
+      ) {
+        return;
+      }
+      const reason = e instanceof Error ? e.message : String(e);
+      const enterpriseNow =
+        isEnterpriseAccount(profileRef.current) || isEnterpriseAccount(accountRef.current);
+      showToast(
+        enterpriseNow ? `企业积分查询失败：${reason}` : `余额查询失败：${reason}`,
+        'error',
+      );
     } finally {
-      usageFlightRef.current = false;
-      setUsageBusy(false);
+      if (
+        requestEpoch === epochRef.current &&
+        requestAccountId === (accountRef.current?.id || '')
+      ) {
+        usageFlightRef.current = false;
+        setUsageBusy(false);
+      }
     }
   };
 
   const activeAccount = accountOverride && accountOverride.id === accountId ? accountOverride : account;
-  const enterprise = isEnterpriseAccount(profile) || isEnterpriseAccount(activeAccount);
+  const profileEnterprise = isEnterpriseAccount(profile);
+  const enterprise =
+    profile && profile.isEnterprise === false
+      ? false
+      : profileEnterprise || isEnterpriseAccount(activeAccount);
   const displayName = profileDisplayName(
     profile,
     activeAccount?.label,
     activeAccount?.userNickname || activeAccount?.userName || activeAccount?.userId,
   );
-  const typeKey = profileAccountTypeKey(profile);
+  const typeKey = profileAccountTypeKey(profile) || profileAccountTypeKey(activeAccount);
   const identities = buildProfileIdentities(profile);
   const drift = hasIdentityDrift(activeAccount);
   const driftFieldsText = identityDriftFieldText(activeAccount);
   const usageState = enterprise ? enterpriseUsageStatus(usage) : profileUsageStatus(usage);
   const enterpriseCredits = enterprise && isEnterpriseUsage(usage) ? usage?.credits : null;
+  const enterpriseCreditView = enterpriseCredits ? resolveCreditAmounts(enterpriseCredits) : null;
+  const consumerCreditView = usage?.credits ? resolveCreditAmounts(usage.credits) : null;
   const expiry = usage?.credits ? computeExpirySummary(usage) : null;
   const hasProfile = !!profile;
-  const busy = loading || refreshing;
+  const pendingInitialLoad =
+    !!accountId && !profile && !error && settledAccountId !== accountId;
+  const busy = loading || refreshing || pendingInitialLoad;
+  const nicknameText =
+    profile?.preferredName?.trim() ||
+    profile?.nickname?.trim() ||
+    activeAccount?.userNickname ||
+    activeAccount?.userName ||
+    '未提供';
   const usageButtonLabel = enterprise
     ? usageState === 'loaded'
       ? '刷新企业积分'
@@ -389,7 +473,9 @@ export function AccountProfileModal({
                 <StatusBadge tone={accountTypeTone(typeKey)}>
                   {accountTypeLabel(typeKey)}
                 </StatusBadge>
-                {enterprise && <StatusBadge tone="ok">企业账号</StatusBadge>}
+                {enterprise && typeKey.toLowerCase() !== 'enterprise' && (
+                  <StatusBadge tone="ok">企业账号</StatusBadge>
+                )}
                 {profile.isFirstLogin === true && <StatusBadge tone="warn">首次登录</StatusBadge>}
               </>
             )}
@@ -506,7 +592,7 @@ export function AccountProfileModal({
                   {profile.isFirstLogin === true && <StatusBadge tone="warn">首次登录</StatusBadge>}
                 </div>
                 <div className="text-[11px] text-[var(--fg-3)] leading-relaxed break-words">
-                  昵称：{profile.nickname?.trim() || activeAccount?.userNickname || activeAccount?.userName || '未提供'}
+                  昵称：{nicknameText}
                 </div>
                 <div className="text-[11px] text-[var(--fg-3)] leading-relaxed break-words">
                   备注：{activeAccount?.label || '未提供'} · 站点：{siteLabel(activeAccount?.site)} · 产品：
@@ -615,9 +701,9 @@ export function AccountProfileModal({
                       <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span className="text-[var(--fg-2)]">企业积分</span>
                         <span className="ds-mono font-medium text-[var(--fg)]">
-                          {enterpriseCredits.unlimited
+                          {enterpriseCreditView?.unlimited
                             ? '不限量'
-                            : `${enterpriseCredits.remaining ?? '-'} / ${enterpriseCredits.total ?? '-'}`}
+                            : `${enterpriseCreditView?.remaining ?? '-'} / ${enterpriseCreditView?.total ?? '-'}`}
                         </span>
                         {enterpriseCredits.used != null && (
                           <span className="ds-mono text-[11px] text-[var(--fg-3)]">
@@ -642,7 +728,9 @@ export function AccountProfileModal({
                                   {pkg.packageName || '企业积分'}
                                 </span>
                                 <span className="ds-mono text-[var(--fg-2)]">
-                                  {pkg.unlimited
+                                  {enterpriseCredits.unlimited ||
+                                  pkg.unlimited ||
+                                  Number(pkg.total) === -1
                                     ? '不限量'
                                     : `${pkg.remaining ?? '-'} / ${pkg.total ?? '-'}`}
                                 </span>
@@ -704,9 +792,9 @@ export function AccountProfileModal({
                       <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span className="text-[var(--fg-2)]">Credits 余额</span>
                         <span className="ds-mono font-medium text-[var(--fg)]">
-                          {usage.credits.unlimited
+                          {consumerCreditView?.unlimited
                             ? '不限量'
-                            : `${usage.credits.remaining ?? '-'} / ${usage.credits.total ?? '-'}`}
+                            : `${consumerCreditView?.remaining ?? '-'} / ${consumerCreditView?.total ?? '-'}`}
                         </span>
                         {usage.credits.display && (
                           <span className="text-[11px] text-[var(--fg-3)] break-words">

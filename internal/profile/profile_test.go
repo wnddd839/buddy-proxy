@@ -59,7 +59,7 @@ func TestFetchCNPrimaryAccountsMultiIdentityHeadersMaskingAndSanitization(t *tes
 	p, err := Fetch(context.Background(), FetchRequest{
 		Site: "domestic", BaseURL: "https://www.codebuddy.cn",
 		BearerToken: "tok-secret-123", UserID: "u-1",
-		EnterpriseID: "ent-42", DepartmentFullName: "研发部 / 安全",
+		EnterpriseID: "1234567890123456789", DepartmentFullName: "研发部 / 安全",
 		HTTPClient: client,
 		Now:        func() time.Time { return time.UnixMilli(1700000000000) },
 	})
@@ -82,8 +82,8 @@ func TestFetchCNPrimaryAccountsMultiIdentityHeadersMaskingAndSanitization(t *tes
 		"X-Product":         "SaaS",
 		"X-User-Id":         "u-1",
 		"X-Domain":          "www.codebuddy.cn",
-		"X-Enterprise-Id":   "ent-42",
-		"X-Tenant-Id":       "ent-42",
+		"X-Enterprise-Id":   "1234567890123456789",
+		"X-Tenant-Id":       "1234567890123456789",
 		"X-Department-Info": "研发部 / 安全",
 	}
 	for name, want := range headers {
@@ -121,7 +121,7 @@ func TestFetchCNPrimaryAccountsMultiIdentityHeadersMaskingAndSanitization(t *tes
 	if !p.IsCreator || p.IsAdmin || !p.PluginEnabled || !p.AreaInfoComplete || p.IsCurrentOneIDEnterprise || !p.IsCurrentOneIDPersonal || p.IsFirstLogin || !p.LogOutEnable {
 		t.Errorf("bool fields wrong: %+v", p.Identity)
 	}
-	if p.DeployStatus != "2" || p.LastLogin != "1730000000000" || p.LoginMethod != "wechat" || p.WecomStatus != "1" {
+	if p.DeployStatus != "2" || p.LastLogin != "1730000000000" || p.LoginMethod != "wechat" || p.WecomStatus != "linked" {
 		t.Errorf("misc fields = %q %q %q %q", p.DeployStatus, p.LastLogin, p.LoginMethod, p.WecomStatus)
 	}
 	if p.PhoneMasked != "138****0000" || p.EmailMasked != "a***@example.com" {
@@ -446,6 +446,131 @@ func TestParseAmbiguousSameUIDKeepsLocalIdentity(t *testing.T) {
 	if len(p.Identities) != 2 {
 		t.Fatalf("identities should still be returned: %+v", p.Identities)
 	}
+	if p.Current {
+		t.Fatalf("ambiguous match must not guess top current: %+v", p.Identity)
+	}
+	for _, id := range p.Identities {
+		if id.Current {
+			t.Fatalf("ambiguous match must not mark any fetched identity current: %+v", p.Identities)
+		}
+	}
+}
+
+func TestParseNicknamePIIFiltered(t *testing.T) {
+	for _, raw := range []string{"alice@example.com", "13800130000", "+86 138-0013-0000"} {
+		body := `{"uid":"u-1","nickname":` + strconv.Quote(raw) + `,"type":"personal"}`
+		p, err := Parse([]byte(body), FetchRequest{UserID: "u-1"}, false)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", raw, err)
+		}
+		if p.Nickname != "" {
+			t.Fatalf("PII nickname %q persisted: %q", raw, p.Nickname)
+		}
+		if strings.Contains(mustJSON(t, p), raw) {
+			t.Fatalf("profile JSON leaked PII nickname %q: %s", raw, mustJSON(t, p))
+		}
+	}
+	// Normal nicknames still pass through.
+	p, err := Parse([]byte(`{"uid":"u-1","nickname":"小明"}`), FetchRequest{UserID: "u-1"}, false)
+	if err != nil || p.Nickname != "小明" {
+		t.Fatalf("normal nickname = %q err=%v", p.Nickname, err)
+	}
+}
+
+func TestParseExplicitEmptyPresenceFieldsCanUnbind(t *testing.T) {
+	prior := &Profile{FetchedAt: 1, Identity: Identity{
+		UID: "u-1", Nickname: "old", Type: "personal",
+		HasAvatar: true, HasWechat: true, HasMP: true, HasOneID: true, HasSSO: true, HasIDP: true,
+		IDP: "wecom", SSODomain: "sso.example.com",
+	}}
+	// Missing keys are unknown and must keep prior values.
+	p, err := Parse([]byte(`{"code":0,"data":{"accounts":[{"uid":"u-1","type":"personal"}]}}`), FetchRequest{UserID: "u-1", Prior: prior}, false)
+	if err != nil {
+		t.Fatalf("Parse missing fields: %v", err)
+	}
+	if !p.HasAvatar || !p.HasWechat || !p.HasMP || !p.HasOneID || !p.HasSSO || !p.HasIDP || p.IDP != "wecom" || p.SSODomain != "sso.example.com" {
+		t.Fatalf("missing fields erased prior presence: %+v", p.Identity)
+	}
+	// Explicit empty strings mean unbind and must fall back to false/empty.
+	body := `{"code":0,"data":{"accounts":[{"uid":"u-1","type":"personal","avatarUrl":"","wechatOpenId":"","mpOpenId":"","oneidAccountId":"","idp":"","ssoDomain":""}]}}`
+	p2, err := Parse([]byte(body), FetchRequest{UserID: "u-1", Prior: prior}, false)
+	if err != nil {
+		t.Fatalf("Parse explicit empty: %v", err)
+	}
+	if p2.HasAvatar || p2.HasWechat || p2.HasMP || p2.HasOneID || p2.HasSSO || p2.HasIDP || p2.IDP != "" || p2.SSODomain != "" {
+		t.Fatalf("explicit empty did not unbind presence: %+v", p2.Identity)
+	}
+}
+
+func TestParseNormalizesTypeAndEnums(t *testing.T) {
+	body := `{"code":0,"data":{"accounts":[{"uid":"u-1","type":" ENTERPRISE ","accountType":"Enterprise","enterpriseId":"ent-1","loginMethod":"WECHAT","wecomStatus":1}]}}`
+	p, err := Parse([]byte(body), FetchRequest{UserID: "u-1"}, false)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if p.Type != "enterprise" || p.AccountType != "enterprise" || p.LoginMethod != "wechat" || p.WecomStatus != "linked" {
+		t.Fatalf("normalized identity = %+v", p.Identity)
+	}
+	for raw, want := range map[string]string{
+		`"phone"`: "phone", `"wechat"`: "wechat", `"qq"`: "qq", `"email"`: "email",
+		`"SMS"`: "unknown", `"mystery"`: "unknown",
+	} {
+		b := `{"uid":"u-1","type":"Personal","loginMethod":` + raw + `}`
+		got, err := Parse([]byte(b), FetchRequest{UserID: "u-1"}, false)
+		if err != nil {
+			t.Fatalf("Parse loginMethod %s: %v", raw, err)
+		}
+		if got.LoginMethod != want || got.Type != "personal" {
+			t.Fatalf("loginMethod %s => %q type=%q want %q", raw, got.LoginMethod, got.Type, want)
+		}
+	}
+	for raw, want := range map[string]string{
+		`"linked"`: "linked", `"UNLINKED"`: "unlinked", `1`: "linked", `0`: "unlinked", `"bad"`: "unknown", `true`: "linked", `false`: "unlinked",
+	} {
+		b := `{"uid":"u-1","wecomStatus":` + raw + `}`
+		got, err := Parse([]byte(b), FetchRequest{UserID: "u-1"}, false)
+		if err != nil {
+			t.Fatalf("Parse wecomStatus %s: %v", raw, err)
+		}
+		if got.WecomStatus != want {
+			t.Fatalf("wecomStatus %s => %q want %q", raw, got.WecomStatus, want)
+		}
+	}
+}
+
+func TestResolveBaseURLRejectsPlainHTTPForNonLoopback(t *testing.T) {
+	for _, base := range []string{"http://evil.example", "http://www.codebuddy.ai", "http://10.0.0.1"} {
+		got, _ := ResolveBaseURL(FetchRequest{Site: "global", BaseURL: base})
+		if got != "https://www.codebuddy.ai" {
+			t.Fatalf("ResolveBaseURL(%q)=%q want https default", base, got)
+		}
+	}
+	if got, _ := ResolveBaseURL(FetchRequest{Site: "global", BaseURL: "http://127.0.0.1:1234"}); got != "http://127.0.0.1:1234" {
+		t.Fatalf("loopback http rejected: %q", got)
+	}
+}
+
+func TestFetchRefusesRedirects(t *testing.T) {
+	calls := 0
+	client := testClient(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Header:     http.Header{"Location": []string{"https://evil.example/steal"}},
+			Body:       io.NopCloser(strings.NewReader("redirect body SECRET-BODY")),
+		}, nil
+	})
+	_, err := Fetch(context.Background(), FetchRequest{Site: "global", BearerToken: "tok-redirect", UserID: "u-1", HTTPClient: client})
+	var pe *Error
+	if !errors.As(err, &pe) || pe.Code != CodeUpstreamHTTP || pe.HTTPStatus != http.StatusFound {
+		t.Fatalf("redirect err = %v want upstream_http_error 302", err)
+	}
+	if calls != 1 {
+		t.Fatalf("redirect was followed: calls=%d", calls)
+	}
+	if strings.Contains(err.Error(), "SECRET-BODY") || strings.Contains(err.Error(), "tok-redirect") {
+		t.Fatalf("redirect error leaked: %v", err)
+	}
 }
 
 func TestParseSkipsEnterpriseTypeWithoutEnterpriseID(t *testing.T) {
@@ -481,8 +606,13 @@ func TestFetchEnterpriseHeadersTripleAndDepartmentRules(t *testing.T) {
 			wantUserID: "u-1",
 		},
 		{
-			name:       "tenant-fallback",
+			name:       "personal-blocks-tenant-fallback",
 			req:        FetchRequest{Site: "domestic", BearerToken: "tok", UserID: "u-1", EnterpriseID: "personal", TenantID: "tenant-9", DepartmentFullName: "研发部"},
+			wantUserID: "u-1",
+		},
+		{
+			name:       "tenant-fallback-when-enterprise-empty",
+			req:        FetchRequest{Site: "domestic", BearerToken: "tok", UserID: "u-1", EnterpriseID: "", TenantID: "tenant-9", DepartmentFullName: "研发部"},
 			wantEnt:    "tenant-9",
 			wantDept:   "研发部",
 			wantUserID: "u-1",

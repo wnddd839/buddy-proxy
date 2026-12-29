@@ -6,21 +6,30 @@ import (
 	"strings"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/accounts"
+	"github.com/wnddd839/codebuddy-proxy/internal/gateway"
 	"github.com/wnddd839/codebuddy-proxy/internal/httputil"
 	"github.com/wnddd839/codebuddy-proxy/internal/profile"
 )
 
 func (s *Server) findAccountForProfile(id string) (accounts.Account, accounts.Store, error) {
-	store, err := s.Svc.Pool.Read()
+	var selected accounts.Account
+	found := false
+	err := s.Svc.Pool.View(func(store accounts.Store) {
+		for _, item := range store.Accounts {
+			if item.ID == id {
+				selected = accounts.CloneAccount(item)
+				found = true
+				return
+			}
+		}
+	})
 	if err != nil {
 		return accounts.Account{}, accounts.Store{}, err
 	}
-	for _, item := range store.Accounts {
-		if item.ID == id {
-			return item, store, nil
-		}
+	if !found {
+		return accounts.Account{}, accounts.Store{}, accounts.ErrAccountNotFound
 	}
-	return accounts.Account{}, store, accounts.ErrAccountNotFound
+	return selected, accounts.Store{}, nil
 }
 
 // handleAccountProfileGet returns the cached sanitized profile and never
@@ -68,20 +77,52 @@ func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Requ
 	fetched, err := s.Svc.FetchAccountProfile(r.Context(), selected)
 	if err != nil {
 		if isProfileUIDMismatch(err) {
-			_, _, _ = s.Svc.Pool.RecordIdentityDrift(selected.ID, []string{"uid"}, "manual profile refresh uid mismatch")
+			updated, _, _ := s.Svc.Pool.RecordIdentityDrift(selected.ID, []string{"uid"}, "manual profile refresh uid mismatch")
+			if updated.ID == "" {
+				updated = selected
+			}
+			s.writeProfileIdentityDrift(w, selected, updated, []string{"uid"})
+			return
 		}
 		s.writeProfileRefreshError(w, selected, err)
 		return
 	}
+	if fields := gateway.IdentityDriftFields(selected, fetched); len(fields) > 0 {
+		updated, _, _ := s.Svc.Pool.RecordIdentityDrift(selected.ID, fields, "manual profile refresh identity mismatch")
+		if updated.ID == "" {
+			updated = selected
+		}
+		s.writeProfileIdentityDrift(w, selected, updated, fields)
+		return
+	}
 	saved, store, err := s.Svc.Pool.ApplyProfile(selected.ID, fetched)
 	if err != nil {
-		if errors.Is(err, accounts.ErrProfileIdentityMismatch) {
-			_, _, _ = s.Svc.Pool.RecordIdentityDrift(selected.ID, []string{"uid"}, "manual profile refresh uid mismatch")
-			s.writeProfileRefreshError(w, selected, &profile.Error{
-				Code:       profile.CodeIdentityMismatch,
-				HTTPStatus: http.StatusConflict,
-				Message:    "WorkBuddy profile uid does not match the account identity",
+		if errors.Is(err, accounts.ErrProfileStale) {
+			if saved.ID == "" {
+				saved = selected
+			}
+			httputil.WriteJSON(w, http.StatusOK, map[string]any{
+				"ok":        true,
+				"stale":     true,
+				"updated":   false,
+				"warning":   "cached profile is newer; refresh skipped",
+				"accountId": saved.ID,
+				"profile":   saved.Profile,
+				"account":   accounts.SummarizeAccount(saved),
+				"accounts":  s.summarizeStore(store, s.Svc.Pool.Path()),
 			})
+			return
+		}
+		if errors.Is(err, accounts.ErrProfileIdentityMismatch) {
+			fields := gateway.IdentityDriftFields(selected, fetched)
+			if len(fields) == 0 {
+				fields = []string{"identity"}
+			}
+			updated, _, _ := s.Svc.Pool.RecordIdentityDrift(selected.ID, fields, "manual profile refresh identity mismatch")
+			if updated.ID == "" {
+				updated = selected
+			}
+			s.writeProfileIdentityDrift(w, selected, updated, fields)
 			return
 		}
 		s.writeProfileRefreshError(w, selected, err)
@@ -93,6 +134,27 @@ func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Requ
 		"profile":   saved.Profile,
 		"account":   accounts.SummarizeAccount(saved),
 		"accounts":  s.summarizeStore(store, s.Svc.Pool.Path()),
+	})
+}
+
+// writeProfileIdentityDrift returns a 409 with only safe field names and the
+// updated account summary (including the persisted drift marker). The cached
+// profile is returned unchanged and never overwritten by a drifted payload.
+func (s *Server) writeProfileIdentityDrift(w http.ResponseWriter, selected, updated accounts.Account, fields []string) {
+	if len(fields) == 0 {
+		fields = []string{"identity"}
+	}
+	if updated.ID == "" {
+		updated = selected
+	}
+	httputil.WriteJSON(w, http.StatusConflict, map[string]any{
+		"ok":        false,
+		"error":     "WorkBuddy profile identity does not match the account identity",
+		"code":      profile.CodeIdentityMismatch,
+		"accountId": selected.ID,
+		"fields":    append([]string(nil), fields...),
+		"profile":   selected.Profile,
+		"account":   accounts.SummarizeAccount(updated),
 	})
 }
 

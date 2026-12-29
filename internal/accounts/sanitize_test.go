@@ -147,3 +147,39 @@ func TestSanitizeIdentitiesMaskingIsIdempotent(t *testing.T) {
 		t.Fatalf("dry-run after sanitize not idempotent: %+v err=%v", third, err)
 	}
 }
+
+func TestSanitizeIdentitiesCleansDisplayFieldsWhenPIISkippedForProfile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "accounts.json")
+	pool := NewPool(path)
+	defer pool.Close()
+	acc, _, err := pool.Upsert(CreateAccount(Account{
+		Label: "alice@example.com", Site: "global", BearerToken: "tok-display",
+		AuthStatus: AuthStatus{
+			UserID: "user2@example.com", UserName: "13800138000", UserNickname: "bob@example.com",
+		},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, _, err := pool.SanitizeIdentities(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Updated != 1 || res.Skipped != 1 || res.NeedsProfile != 1 {
+		t.Fatalf("result = %+v", res)
+	}
+	store, _ := pool.Read()
+	got := store.Accounts[0]
+	if got.ID != acc.ID || got.AuthStatus.UserID != "user2@example.com" {
+		t.Fatalf("PII UserID must stay protected while profile is missing: %+v", got.AuthStatus)
+	}
+	if got.AuthStatus.UserName != "" || got.AuthStatus.UserNickname != "" || got.Label != "a***@example.com" {
+		t.Fatalf("display fields not cleaned: userName=%q nickname=%q label=%q", got.AuthStatus.UserName, got.AuthStatus.UserNickname, got.Label)
+	}
+	raw, _ := os.ReadFile(path)
+	for _, forbidden := range []string{"alice@example.com", "13800138000", "bob@example.com"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("display PII %q persisted: %s", forbidden, raw)
+		}
+	}
+}

@@ -312,8 +312,8 @@ func TestEnterpriseUsageMissingOrInvalidFieldsReturnsError(t *testing.T) {
 			if usage.Credits.Remaining != nil || usage.Credits.Total != nil || usage.Credits.Used != nil {
 				t.Fatalf("missing fields must never become 0: %+v", usage.Credits)
 			}
-			if tc.name == "business error code" && !strings.Contains(err.Error(), "企业不存在") {
-				t.Fatalf("business error should surface msg: %v", err)
+			if tc.name == "business error code" && (strings.Contains(err.Error(), "企业不存在") || !strings.Contains(err.Error(), "123")) {
+				t.Fatalf("business error should surface stable code, not upstream msg: %v", err)
 			}
 		})
 	}

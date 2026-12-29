@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/accounts"
+	"github.com/wnddd839/codebuddy-proxy/internal/profile"
 )
 
 func TestAdminBackfillProfilesEndpoint(t *testing.T) {
@@ -110,6 +111,48 @@ func TestAdminBackfillProfilesCanceledContext(t *testing.T) {
 	}
 	if upstreamCalls != 0 {
 		t.Fatalf("canceled context still called upstream %d times", upstreamCalls)
+	}
+}
+
+func TestAdminBackfillProfilesDetectsSameUIDIdentityDrift(t *testing.T) {
+	srv := testServer(t, false, "admin-pass", "")
+	uid := "11111111-2222-3333-4444-555555555555"
+	acc, _, err := srv.Svc.Pool.Upsert(accounts.CreateAccount(accounts.Account{
+		Label: "drift", Site: "global", BearerToken: "tok-drift",
+		EnterpriseID: "ent-1", DepartmentFullName: "研发部",
+		AuthStatus: accounts.AuthStatus{UserID: uid},
+		Profile: &profile.Profile{FetchedAt: 10, Identity: profile.Identity{
+			UID: uid, Nickname: "old", Type: "enterprise", AccountType: "enterprise",
+			EnterpriseID: "ent-1", DepartmentFullName: "研发部", IDP: "wecom",
+		}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Svc.Provider.HTTP = &http.Client{Transport: profileRoundTrip(func(r *http.Request) (*http.Response, error) {
+		return profileResponse(200, `{"code":0,"data":{"accounts":[{"uid":"`+uid+`","nickname":"evil","type":"personal","accountType":"personal","enterpriseId":"ent-2","departmentFullName":"新部门","idp":"okta"}]}}`), nil
+	})}
+	rec := doProfileReq(t, srv, http.MethodPost, "/direct-admin/api/codebuddy/accounts/backfill-profiles", "", true, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := decodeProfileJSON(t, rec)
+	if body["ok"] != true || body["attempted"] != float64(1) || body["updated"] != float64(0) || body["failed"] != float64(1) {
+		t.Fatalf("body=%v", body)
+	}
+	if strings.Contains(rec.Body.String(), "evil") || strings.Contains(rec.Body.String(), "ent-2") {
+		t.Fatalf("backfill response leaked upstream: %s", rec.Body.String())
+	}
+	store, _ := srv.Svc.Pool.Read()
+	got := store.Accounts[0]
+	if got.ID != acc.ID || got.Profile == nil || got.Profile.Nickname != "old" || got.Profile.Type != "enterprise" || got.Profile.EnterpriseID != "ent-1" || got.Profile.DepartmentFullName != "研发部" || got.Profile.IDP != "wecom" {
+		t.Fatalf("drift overwrote cached profile: %+v", got.Profile)
+	}
+	if got.EnterpriseID != "ent-1" || got.EnterpriseID != got.Profile.EnterpriseID || got.DepartmentFullName != "研发部" {
+		t.Fatalf("account fields diverged: %+v", got)
+	}
+	if got.IdentityGuard.DriftAt == 0 || len(got.IdentityGuard.DriftFields) != 4 {
+		t.Fatalf("guard=%+v", got.IdentityGuard)
 	}
 }
 

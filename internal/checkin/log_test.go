@@ -178,6 +178,35 @@ func TestLogRedactsEgressCredentialsOnAppend(t *testing.T) {
 	}
 }
 
+func TestLogRedactsMessagePIIOnAppend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log.json")
+	l := checkin.OpenLog(path)
+	if err := l.Append(checkin.Entry{
+		AccountID: "x", Day: "2026-12-27", At: time.Now().UnixMilli(), OK: false,
+		Message: "failed for alice@example.com phone 13800138000",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"alice@example.com", "13800138000"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("log file leaked PII %q: %s", secret, raw)
+		}
+	}
+	entries, err := l.Read()
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("entries=%+v err=%v", entries, err)
+	}
+	for _, secret := range []string{"alice@example.com", "13800138000"} {
+		if strings.Contains(entries[0].Message, secret) {
+			t.Fatalf("Read leaked PII %q: %q", secret, entries[0].Message)
+		}
+	}
+}
+
 // 历史日志里已经落盘的明文凭据在读取时也不能泄露，并应顺手清洗回磁盘。
 func TestLogRedactsHistoricalEgressOnReadAndAppend(t *testing.T) {
 	for _, mode := range []string{"read", "append"} {

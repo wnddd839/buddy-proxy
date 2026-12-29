@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/accounts"
+	"github.com/wnddd839/codebuddy-proxy/internal/gateway"
 	"github.com/wnddd839/codebuddy-proxy/internal/httputil"
 	"github.com/wnddd839/codebuddy-proxy/internal/profile"
 )
@@ -68,9 +70,25 @@ func (s *Server) handleAccountsBackfillProfiles(w http.ResponseWriter, r *http.R
 			result.Failed++
 			continue
 		}
+		if fields := gateway.IdentityDriftFields(account, fetched); len(fields) > 0 {
+			_, _, derr := s.Svc.Pool.RecordIdentityDrift(account.ID, fields, "identity mismatch during profile backfill")
+			if derr == nil && s.Svc.Log != nil {
+				s.Svc.Log.Warn("codebuddy identity drift detected during profile backfill", "accountId", account.ID, "fields", strings.Join(fields, ","))
+			}
+			result.Failed++
+			continue
+		}
 		if _, _, applyErr := s.Svc.Pool.ApplyProfile(account.ID, fetched); applyErr != nil {
+			if errors.Is(applyErr, accounts.ErrProfileStale) {
+				result.Skipped++
+				continue
+			}
 			if errors.Is(applyErr, accounts.ErrProfileIdentityMismatch) {
-				_, _, _ = s.Svc.Pool.RecordIdentityDrift(account.ID, []string{"uid"}, "profile uid mismatch during backfill")
+				fields := gateway.IdentityDriftFields(account, fetched)
+				if len(fields) == 0 {
+					fields = []string{"identity"}
+				}
+				_, _, _ = s.Svc.Pool.RecordIdentityDrift(account.ID, fields, "profile identity mismatch during backfill")
 			}
 			result.Failed++
 			continue

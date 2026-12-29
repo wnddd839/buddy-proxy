@@ -35,15 +35,17 @@ func SanitizeAccountIdentities(account Account) (Account, []string, bool) {
 		profileUID = strings.TrimSpace(out.Profile.UID)
 		profileNickname = strings.TrimSpace(out.Profile.Nickname)
 	}
+	needsProfile := false
+	var fields []string
 	if IsPIIIdentifier(out.AuthStatus.UserID) {
 		if profileUID == "" || IsPIIIdentifier(profileUID) {
-			return account, nil, true
+			// Keep the UserID protection until Profile.UID is available, but
+			// still clean every other display field below.
+			needsProfile = true
+		} else {
+			out.AuthStatus.UserID = profileUID
+			fields = append(fields, "authStatus.userId")
 		}
-		out.AuthStatus.UserID = profileUID
-	}
-	var fields []string
-	if IsPIIIdentifier(account.AuthStatus.UserID) {
-		fields = append(fields, "authStatus.userId")
 	}
 	usableNickname := ""
 	if profileNickname != "" && !IsPIIIdentifier(profileNickname) {
@@ -80,9 +82,9 @@ func SanitizeAccountIdentities(account Account) (Account, []string, bool) {
 		}
 	}
 	if len(fields) == 0 {
-		return account, nil, false
+		return account, nil, needsProfile
 	}
-	return out, dedupeFields(fields), false
+	return out, dedupeFields(fields), needsProfile
 }
 
 func dedupeFields(fields []string) []string {
@@ -136,7 +138,9 @@ func (p *Pool) SanitizeIdentities(dryRun bool) (IdentitySanitizeResult, Store, e
 		if needsProfile {
 			result.Skipped++
 			result.NeedsProfile++
-			continue
+			if len(fields) == 0 {
+				continue
+			}
 		}
 		if len(fields) == 0 {
 			continue

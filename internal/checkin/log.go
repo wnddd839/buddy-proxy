@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -133,11 +134,29 @@ func redactEgress(raw string) string {
 
 func redactEntry(e Entry) (Entry, bool) {
 	redacted := redactEgress(e.Egress)
-	if redacted == e.Egress {
+	message := redactMessage(e.Message)
+	if redacted == e.Egress && message == e.Message {
 		return e, false
 	}
 	e.Egress = redacted
+	e.Message = message
 	return e, true
+}
+
+var (
+	emailTokenRE = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	phoneTokenRE = regexp.MustCompile(`(?:\+?86[- ]?)?1[3-9]\d{9}`)
+)
+
+// redactMessage masks email/phone-shaped tokens in persisted check-in messages
+// so legacy or upstream-originated text can never persist raw PII.
+func redactMessage(value string) string {
+	if value == "" {
+		return value
+	}
+	value = emailTokenRE.ReplaceAllString(value, "***")
+	value = phoneTokenRE.ReplaceAllString(value, "***")
+	return value
 }
 
 func (l *Log) writeLocked(entries []Entry) error {

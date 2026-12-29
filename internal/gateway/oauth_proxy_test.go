@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/wnddd839/codebuddy-proxy/internal/accounts"
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
 )
 
@@ -52,5 +53,22 @@ func TestOAuthProxyUnsetFallsBack(t *testing.T) {
 	svc := newOAuthProxyService(t, config.Config{Site: "domestic"})
 	if svc.oauthGlobal != nil || svc.OAuthHTTPFor("global") != nil {
 		t.Fatal("no proxy configured must stay on default client")
+	}
+}
+
+func TestRefreshHTTPForRespectsAccountProxy(t *testing.T) {
+	svc := newOAuthProxyService(t, config.Config{Site: "global", OAuthProxy: "socks5h://127.0.0.1:17998"})
+	if svc.oauthGlobal == nil {
+		t.Fatal("expected dedicated oauth client")
+	}
+	bound := svc.RefreshHTTPFor(accounts.Account{Site: "global", Proxy: "socks5h://127.0.0.1:17999"})
+	if bound == svc.oauthGlobal.HTTP {
+		t.Fatal("account-bound egress must not be replaced by global OAuth proxy")
+	}
+	if bound != svc.Provider.For("socks5h://127.0.0.1:17999") {
+		t.Fatal("bound client did not come from Provider.For(account.Proxy)")
+	}
+	if got := svc.RefreshHTTPFor(accounts.Account{Site: "global"}); got != svc.oauthGlobal.HTTP {
+		t.Fatal("unbound global account should still use OAuth proxy")
 	}
 }

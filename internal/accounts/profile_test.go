@@ -173,7 +173,7 @@ func TestApplyProfileConcurrentAndCloneDeepCopy(t *testing.T) {
 			p.Identities = []profile.Identity{p.Identity}
 			p.Accounts = []profile.Identity{p.Identity}
 			_, _, err := pool.ApplyProfile(acc.ID, p)
-			if err != nil {
+			if err != nil && !errors.Is(err, ErrProfileStale) {
 				errs <- err
 			}
 		}(i)
@@ -284,8 +284,8 @@ func TestApplyProfileFetchedAtMonotonic(t *testing.T) {
 	}
 	older := profile.Profile{FetchedAt: 100, Identity: profile.Identity{UID: uid, Nickname: "older"}}
 	saved, _, err := pool.ApplyProfile(acc.ID, older)
-	if err != nil {
-		t.Fatalf("stale ApplyProfile err: %v", err)
+	if !errors.Is(err, ErrProfileStale) {
+		t.Fatalf("stale ApplyProfile err = %v want ErrProfileStale", err)
 	}
 	if saved.Profile == nil || saved.Profile.FetchedAt != 200 || saved.Profile.Nickname != "newer" {
 		t.Fatalf("stale snapshot overwrote newer cache: %+v", saved.Profile)
@@ -298,6 +298,106 @@ func TestApplyProfileFetchedAtMonotonic(t *testing.T) {
 	saved, _, err = pool.ApplyProfile(acc.ID, fresher)
 	if err != nil || saved.Profile.FetchedAt != 300 || saved.Profile.Nickname != "fresher" {
 		t.Fatalf("fresher snapshot not applied: %v %+v", err, saved.Profile)
+	}
+}
+
+func TestApplyProfileRejectsNonUIDIdentityConflicts(t *testing.T) {
+	uid := "11111111-2222-3333-4444-555555555555"
+	cases := []struct {
+		name   string
+		fresh  profile.Identity
+		fields string
+	}{
+		{"type", profile.Identity{UID: uid, Type: "personal", AccountType: "personal"}, "type"},
+		{"enterpriseId", profile.Identity{UID: uid, Type: "enterprise", AccountType: "enterprise", EnterpriseID: "ent-2"}, "enterpriseId"},
+		{"department", profile.Identity{UID: uid, Type: "enterprise", AccountType: "enterprise", EnterpriseID: "ent-1", DepartmentFullName: "部门二"}, "departmentFullName"},
+		{"idp", profile.Identity{UID: uid, Type: "enterprise", AccountType: "enterprise", EnterpriseID: "ent-1", DepartmentFullName: "部门一", IDP: "okta"}, "idp"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "accounts.json")
+			pool := NewPool(path)
+			defer pool.Close()
+			acc, _, err := pool.Upsert(CreateAccount(Account{
+				Site: "global", BearerToken: "tok", AuthStatus: AuthStatus{UserID: uid},
+				EnterpriseID: "ent-1", DepartmentFullName: "部门一",
+				Profile: &profile.Profile{FetchedAt: 10, Identity: profile.Identity{
+					UID: uid, Type: "enterprise", AccountType: "enterprise",
+					EnterpriseID: "ent-1", DepartmentFullName: "部门一", IDP: "wecom",
+				}},
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = pool.ApplyProfile(acc.ID, profile.Profile{FetchedAt: 20, Identity: tc.fresh})
+			if !errors.Is(err, ErrProfileIdentityMismatch) {
+				t.Fatalf("err = %v want ErrProfileIdentityMismatch (%s)", err, tc.fields)
+			}
+			store, _ := pool.Read()
+			got := store.Accounts[0]
+			if got.Profile == nil || got.Profile.FetchedAt != 10 || got.Profile.Nickname != "" || got.Profile.EnterpriseID != "ent-1" || got.EnterpriseID != "ent-1" || got.Profile.Type != "enterprise" {
+				t.Fatalf("conflict overwrote cached identity: %+v", got)
+			}
+		})
+	}
+}
+
+func TestApplyProfileNoChangeSkipsPersist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "accounts.json")
+	pool := NewPool(path)
+	defer pool.Close()
+	uid := "11111111-2222-3333-4444-555555555555"
+	acc, _, err := pool.Upsert(CreateAccount(Account{Site: "global", BearerToken: "tok", AuthStatus: AuthStatus{UserID: uid}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := profile.Profile{FetchedAt: 10, Identity: profile.Identity{UID: uid, Nickname: "n"}}
+	if _, _, err := pool.ApplyProfile(acc.ID, fresh); err != nil {
+		t.Fatal(err)
+	}
+	writes := 0
+	origWrite := poolWriteFile
+	poolWriteFile = func(name string, data []byte, perm os.FileMode) error { writes++; return origWrite(name, data, perm) }
+	defer func() { poolWriteFile = origWrite }()
+	if _, _, err := pool.ApplyProfile(acc.ID, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if writes != 0 {
+		t.Fatalf("unchanged ApplyProfile wrote disk %d times", writes)
+	}
+}
+
+func TestApplyProfileNeverWritesPIINickname(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "accounts.json")
+	pool := NewPool(path)
+	defer pool.Close()
+	uid := "11111111-2222-3333-4444-555555555555"
+	acc, _, err := pool.Upsert(CreateAccount(Account{Site: "global", BearerToken: "tok", AuthStatus: AuthStatus{UserID: uid}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, bad := range []string{"alice@example.com", "13800130000"} {
+		fresh := profile.Profile{FetchedAt: int64(10 + i), Identity: profile.Identity{UID: uid, Nickname: bad}}
+		fresh.Identities = []profile.Identity{fresh.Identity}
+		fresh.Accounts = []profile.Identity{fresh.Identity}
+		saved, _, err := pool.ApplyProfile(acc.ID, fresh)
+		if err != nil {
+			t.Fatalf("ApplyProfile: %v", err)
+		}
+		if strings.Contains(saved.Profile.Nickname, bad) || strings.Contains(saved.AuthStatus.UserNickname, bad) {
+			t.Fatalf("PII nickname %q written: profile=%q auth=%q", bad, saved.Profile.Nickname, saved.AuthStatus.UserNickname)
+		}
+		for _, id := range saved.Profile.Identities {
+			if strings.Contains(id.Nickname, bad) {
+				t.Fatalf("PII nickname %q written into identity: %+v", bad, id)
+			}
+		}
+	}
+	raw, _ := os.ReadFile(path)
+	for _, bad := range []string{"alice@example.com", "13800130000"} {
+		if strings.Contains(string(raw), bad) {
+			t.Fatalf("accounts.json leaked PII nickname %q", bad)
+		}
 	}
 }
 

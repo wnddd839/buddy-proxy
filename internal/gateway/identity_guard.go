@@ -60,64 +60,13 @@ func firstNonEmptyString(values ...string) string {
 	return ""
 }
 
-// identityDriftFields compares the locally bound identity with the freshly
+// IdentityDriftFields compares the locally bound identity with the freshly
 // fetched profile. Empty/unknown values on either side never count as drift;
 // oneidAccountId is intentionally not compared because its raw value is never
-// stored.
-func identityDriftFields(account accounts.Account, fetched profile.Profile) []string {
-	var fields []string
-	localUID := ""
-	if account.Profile != nil {
-		localUID = strings.TrimSpace(account.Profile.UID)
-	}
-	if localUID == "" {
-		if legacy := strings.TrimSpace(account.AuthStatus.UserID); profile.IsWorkBuddyUID(legacy) {
-			localUID = legacy
-		}
-	}
-	freshUID := strings.TrimSpace(fetched.UID)
-	if localUID != "" && freshUID != localUID {
-		fields = append(fields, "uid")
-	}
-	localType := ""
-	if account.Profile != nil {
-		localType = strings.ToLower(strings.TrimSpace(firstNonEmptyString(account.Profile.AccountType, account.Profile.Type)))
-	}
-	freshType := strings.ToLower(strings.TrimSpace(firstNonEmptyString(fetched.AccountType, fetched.Type)))
-	if localType != "" && freshType != "" && localType != freshType {
-		fields = append(fields, "type")
-	}
-	localEnt := ""
-	if account.Profile != nil {
-		localEnt = profile.NormalizeEnterpriseID(account.Profile.EnterpriseID)
-	}
-	if localEnt == "" {
-		localEnt = profile.NormalizeEnterpriseID(account.EnterpriseID)
-	}
-	freshEnt := profile.NormalizeEnterpriseID(fetched.EnterpriseID)
-	if localEnt != "" && freshEnt != "" && localEnt != freshEnt {
-		fields = append(fields, "enterpriseId")
-	}
-	localDept := ""
-	if account.Profile != nil {
-		localDept = strings.TrimSpace(account.Profile.DepartmentFullName)
-	}
-	if localDept == "" {
-		localDept = strings.TrimSpace(account.DepartmentFullName)
-	}
-	freshDept := strings.TrimSpace(fetched.DepartmentFullName)
-	if localDept != "" && freshDept != "" && localDept != freshDept {
-		fields = append(fields, "departmentFullName")
-	}
-	localIDP := ""
-	if account.Profile != nil {
-		localIDP = strings.TrimSpace(account.Profile.IDP)
-	}
-	freshIDP := strings.TrimSpace(fetched.IDP)
-	if localIDP != "" && freshIDP != "" && !strings.EqualFold(localIDP, freshIDP) {
-		fields = append(fields, "idp")
-	}
-	return fields
+// stored. Server-side manual refresh/backfill uses the same helper as the
+// automatic post-refresh verification path.
+func IdentityDriftFields(account accounts.Account, fetched profile.Profile) []string {
+	return accounts.ProfileIdentityDriftFields(account, fetched)
 }
 
 // VerifyRefreshedIdentity calls the WorkBuddy profile API with the account's
@@ -153,7 +102,7 @@ func (s *Service) VerifyRefreshedIdentity(ctx context.Context, account accounts.
 		}
 		return account, accounts.Store{}, nil
 	}
-	if fields := identityDriftFields(account, fetched); len(fields) > 0 {
+	if fields := IdentityDriftFields(account, fetched); len(fields) > 0 {
 		saved, store, derr := s.Pool.RecordIdentityDrift(account.ID, fields, "identity mismatch after token refresh")
 		if saved.ID == "" {
 			saved = markAccountIdentityDrift(account, fields, "identity mismatch after token refresh")
@@ -168,6 +117,9 @@ func (s *Service) VerifyRefreshedIdentity(ctx context.Context, account accounts.
 	}
 	saved, store, aerr := s.Pool.ApplyProfile(account.ID, fetched)
 	if aerr != nil {
+		if errors.Is(aerr, accounts.ErrProfileStale) {
+			return saved, store, nil
+		}
 		if errors.Is(aerr, accounts.ErrProfileIdentityMismatch) {
 			fields := []string{"uid"}
 			drifted, dstore, derr := s.Pool.RecordIdentityDrift(account.ID, fields, "uid does not match bound identity")
@@ -216,6 +168,9 @@ func (s *Service) refreshOAuthProfileBestEffort(ctx context.Context, account acc
 	}
 	saved, _, aerr := s.Pool.ApplyProfile(account.ID, fetched)
 	if aerr != nil {
+		if errors.Is(aerr, accounts.ErrProfileStale) {
+			return saved
+		}
 		if s.Log != nil {
 			s.Log.Warn("codebuddy profile apply after login failed", "accountId", account.ID, "error", aerr.Error())
 		}

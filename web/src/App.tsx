@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AccountUsageFetchResult,
   AccountUsageItem,
   CheckinConfigPayload,
   ClientConfigPayload,
@@ -272,7 +273,7 @@ function ConsoleApp() {
   }, []);
 
   const fetchAccountUsage = useCallback(
-    async (accountId: string, silent = false) => {
+    async (accountId: string, silent = false): Promise<AccountUsageFetchResult> => {
       try {
         const result = await apiRequest<AccountUsageItem>(
           `/direct-admin/api/codebuddy/accounts/${encodeURIComponent(accountId)}/usage`,
@@ -282,13 +283,15 @@ function ConsoleApp() {
           const credits = result.credits || {};
           showToast(credits.display || credits.label || '余额已更新', 'success');
         }
+        return { ok: true };
       } catch (e: unknown) {
         const msg = e instanceof Error ? e.message : String(e);
         setUsageByAccount((prev) => ({
           ...prev,
           [accountId]: { accountId, error: msg },
         }));
-        if (!silent) showToast(`查余额失败：${msg}`, 'error');
+        // 错误文案由调用方按企业/个人场景展示（Modal 与企业积分按钮），避免重复 toast。
+        return { ok: false, error: msg };
       }
     },
     [showToast],
@@ -648,8 +651,9 @@ function ConsoleApp() {
               await refreshStatus(fresh);
             }}
             onFetchAccountUsage={async (id, silent) => {
-              await fetchAccountUsage(id, silent);
-              await refreshStatus(false);
+              const result = await fetchAccountUsage(id, silent);
+              if (result.ok) await refreshStatus(false);
+              return result;
             }}
             onNavigate={(t) => selectTab(t, true)}
             onSwitchSite={handleSwitchSite}

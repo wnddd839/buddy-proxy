@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +35,9 @@ var (
 	// ErrProfileIdentityMismatch reports that a fetched profile belongs to a
 	// different uid than the account it would be written to.
 	ErrProfileIdentityMismatch = errors.New("profile uid does not match account identity")
+	// ErrProfileStale reports that ApplyProfile received an older snapshot than
+	// the cached profile; the call is a no-op and the cache stays untouched.
+	ErrProfileStale = errors.New("profile snapshot is older than cached profile")
 )
 
 // 持久化 IO 间接化，便于并发竞态测试编排精确的读写交错（默认仍走真实文件）。
@@ -196,9 +200,12 @@ type Store struct {
 }
 
 type Selection struct {
-	Source           string
-	Account          Account
-	Index            int
+	Source  string
+	Account Account
+	Index   int
+	// Store is deprecated and intentionally left zero: Select no longer
+	// deep-copies the whole pool for every selection. Callers needing a snapshot
+	// should call Pool.Read/View.
 	Store            Store
 	BypassedCooldown bool // 全部账号冷却时降级选最快恢复者
 	FreeModel        bool // 本次请求是 0 credit 免费模型（豁免 quota 保护）
@@ -847,6 +854,66 @@ func AccountEffectiveUserID(account Account) string {
 	return strings.TrimSpace(account.AuthStatus.UserID)
 }
 
+// ProfileIdentityDriftFields compares a locally bound account identity with a
+// freshly fetched profile and returns the safe field names that conflict.
+// Empty/unknown values on either side never count as drift. The field order
+// is stable: uid, type, enterpriseId, departmentFullName, idp.
+func ProfileIdentityDriftFields(account Account, fetched profile.Profile) []string {
+	var fields []string
+	localUID := ""
+	if account.Profile != nil {
+		localUID = strings.TrimSpace(account.Profile.UID)
+	}
+	if localUID == "" {
+		if legacy := strings.TrimSpace(account.AuthStatus.UserID); profile.IsWorkBuddyUID(legacy) {
+			localUID = legacy
+		}
+	}
+	freshUID := strings.TrimSpace(fetched.UID)
+	if localUID != "" && freshUID != "" && localUID != freshUID {
+		fields = append(fields, "uid")
+	}
+	localType := ""
+	if account.Profile != nil {
+		localType = strings.ToLower(strings.TrimSpace(strutil.First(account.Profile.AccountType, account.Profile.Type)))
+	}
+	freshType := strings.ToLower(strings.TrimSpace(strutil.First(fetched.AccountType, fetched.Type)))
+	if localType != "" && freshType != "" && localType != freshType {
+		fields = append(fields, "type")
+	}
+	localEnt := ""
+	if account.Profile != nil {
+		localEnt = profile.NormalizeEnterpriseID(account.Profile.EnterpriseID)
+	}
+	if localEnt == "" {
+		localEnt = profile.NormalizeEnterpriseID(account.EnterpriseID)
+	}
+	freshEnt := profile.NormalizeEnterpriseID(fetched.EnterpriseID)
+	if localEnt != "" && freshEnt != "" && localEnt != freshEnt {
+		fields = append(fields, "enterpriseId")
+	}
+	localDept := ""
+	if account.Profile != nil {
+		localDept = strings.TrimSpace(account.Profile.DepartmentFullName)
+	}
+	if localDept == "" {
+		localDept = strings.TrimSpace(account.DepartmentFullName)
+	}
+	freshDept := strings.TrimSpace(fetched.DepartmentFullName)
+	if localDept != "" && freshDept != "" && localDept != freshDept {
+		fields = append(fields, "departmentFullName")
+	}
+	localIDP := ""
+	if account.Profile != nil {
+		localIDP = strings.TrimSpace(account.Profile.IDP)
+	}
+	freshIDP := strings.TrimSpace(fetched.IDP)
+	if localIDP != "" && freshIDP != "" && !strings.EqualFold(localIDP, freshIDP) {
+		fields = append(fields, "idp")
+	}
+	return fields
+}
+
 var allowedIdentityDriftFields = []string{"uid", "type", "enterpriseId", "departmentFullName", "idp"}
 
 func normalizeIdentityGuard(g IdentityGuard) IdentityGuard {
@@ -1136,7 +1203,7 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 				Chosen:     store.Accounts[i].ID,
 				Source:     SelSourcePin,
 			})
-			return Selection{Source: "pool", Account: cloneAccount(store.Accounts[i]), Index: i, Store: cloneStore(store), FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
+			return Selection{Source: "pool", Account: cloneAccount(store.Accounts[i]), Index: i, FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
 		}
 		return Selection{}, fmt.Errorf("%w: %s", ErrAccountNotFound, opts.AccountID)
 	}
@@ -1236,7 +1303,7 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 		p.mem = store
 		p.markDirtyLocked()
 		p.emitSelection(SelectionEvent{RequestID: opts.RequestID, Site: opts.Site, Model: opts.Model, Candidates: candidates, Examined: examined, Chosen: store.Accounts[idx].ID, Skipped: cloneCounts(skipped), Source: SelSourceRotation})
-		return Selection{Source: "pool", Account: cloneAccount(store.Accounts[idx]), Index: idx, Store: cloneStore(store), FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
+		return Selection{Source: "pool", Account: cloneAccount(store.Accounts[idx]), Index: idx, FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
 	}
 	// 全部候选都只是「这个模型」在限流窗口内 ⇒ 不降级、明确报错。
 	if modelResetAt > 0 && fallbackIdx < 0 {
@@ -1262,7 +1329,6 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 			Source:           "pool",
 			Account:          cloneAccount(store.Accounts[fallbackIdx]),
 			Index:            fallbackIdx,
-			Store:            cloneStore(store),
 			BypassedCooldown: true,
 			FreeModel:        opts.FreeModel,
 			Model:            opts.Model,
@@ -1378,7 +1444,7 @@ func (p *Pool) pickHighestQuotaLocked(store *Store, now int64, site, model, requ
 	})
 	return Selection{
 		Source: "pool", Account: cloneAccount(store.Accounts[bestIdx]),
-		Index: bestIdx, Store: cloneStore(*store), FreeModel: freeModel, Model: model,
+		Index: bestIdx, FreeModel: freeModel, Model: model,
 		RequestID: requestID,
 	}, true
 }
@@ -1916,12 +1982,17 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 			p.mu.Unlock()
 			return Account{}, out, fmt.Errorf("%w: account=%s", ErrProfileIdentityMismatch, id)
 		}
+		if fields := ProfileIdentityDriftFields(current, fresh); len(fields) > 0 {
+			out := cloneStore(p.mem)
+			p.mu.Unlock()
+			return Account{}, out, fmt.Errorf("%w: account=%s fields=%s", ErrProfileIdentityMismatch, id, strings.Join(fields, ","))
+		}
 		// Monotonic fetchedAt protection: an older snapshot must not overwrite
 		// a newer cached profile; return the current account unchanged.
 		if current.Profile != nil && fresh.FetchedAt > 0 && fresh.FetchedAt < currentFetched {
 			out := cloneStore(p.mem)
 			p.mu.Unlock()
-			return cloneAccount(current), out, nil
+			return cloneAccount(current), out, fmt.Errorf("%w: account=%s", ErrProfileStale, id)
 		}
 		if fresh.FetchedAt <= 0 {
 			fresh.FetchedAt = time.Now().UnixMilli()
@@ -1933,12 +2004,29 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 		if strings.TrimSpace(merged.UID) == "" {
 			merged.UID = freshUID
 		}
+		// Never persist email/phone-shaped nicknames, even if a caller bypassed
+		// profile.Parse.
+		if IsPIIIdentifier(merged.Nickname) {
+			merged.Nickname = ""
+		}
+		for i := range merged.Identities {
+			if IsPIIIdentifier(merged.Identities[i].Nickname) {
+				merged.Identities[i].Nickname = ""
+			}
+		}
+		for i := range merged.Accounts {
+			if IsPIIIdentifier(merged.Accounts[i].Nickname) {
+				merged.Accounts[i].Nickname = ""
+			}
+		}
 		updated := current
 		updated.Profile = &merged
 		// authStatus.UserID/UserName and the custom label stay untouched: the
 		// WorkBuddy uid is authoritative only inside Profile.UID.
 		if merged.Nickname != "" {
 			updated.AuthStatus.UserNickname = merged.Nickname
+		} else if IsPIIIdentifier(updated.AuthStatus.UserNickname) {
+			updated.AuthStatus.UserNickname = ""
 		}
 		if strings.TrimSpace(updated.EnterpriseID) == "" && strings.TrimSpace(merged.EnterpriseID) != "" {
 			updated.EnterpriseID = strings.TrimSpace(merged.EnterpriseID)
@@ -1948,6 +2036,13 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 		}
 		if strings.TrimSpace(updated.DepartmentFullName) == "" && strings.TrimSpace(merged.DepartmentFullName) != "" {
 			updated.DepartmentFullName = merged.DepartmentFullName
+		}
+		// No-op refresh (same profile content and already verified): avoid
+		// rewriting accounts.json. Drift clearing still persists below.
+		if reflect.DeepEqual(current, updated) && current.IdentityGuard.DriftAt == 0 && current.IdentityGuard.VerifiedAt > 0 {
+			out := cloneStore(p.mem)
+			p.mu.Unlock()
+			return cloneAccount(current), out, nil
 		}
 		updated.UpdatedAt = time.Now().UnixMilli()
 		// A successful identity-matched profile refresh clears any recorded
@@ -1961,6 +2056,7 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 		p.mem.Accounts[i] = updated
 		p.mem = NormalizeStore(p.mem)
 		p.gen++
+		updatedGen := p.gen
 		snap := cloneStore(p.mem)
 		p.mu.Unlock()
 		if err := p.persist(false); err != nil {
@@ -1968,11 +2064,14 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 			// Roll back the in-memory update when persistence fails so the
 			// caller does not observe a profile that was never written to disk.
 			p.mu.Lock()
-			for j := range p.mem.Accounts {
-				if p.mem.Accounts[j].ID == id && p.mem.Accounts[j].UpdatedAt == updated.UpdatedAt && p.mem.Accounts[j].Profile != nil && p.mem.Accounts[j].Profile.FetchedAt == updated.Profile.FetchedAt {
-					p.mem.Accounts[j] = previous
-					break
+			if p.gen == updatedGen {
+				for j := range p.mem.Accounts {
+					if p.mem.Accounts[j].ID == id {
+						p.mem.Accounts[j] = previous
+						break
+					}
 				}
+				p.gen++
 			}
 			p.mu.Unlock()
 			return Account{}, Store{}, err
@@ -2175,13 +2274,13 @@ func SummarizeAccount(account Account) Summary {
 	hasAvatar := false
 	nickname := ""
 	isEnterprise := false
-	if p := profile.Normalize(account.Profile); p != nil {
+	if p := account.Profile; p != nil {
 		profileFetchedAt = p.FetchedAt
 		accountType = strutil.First(p.AccountType, p.Type)
 		enterpriseName = p.EnterpriseName
 		hasAvatar = p.HasAvatar
 		nickname = p.Nickname
-		isEnterprise = p.IsEnterprise
+		isEnterprise = p.IsEnterprise || strings.TrimSpace(p.EnterpriseID) != ""
 	}
 	guard := normalizeIdentityGuard(account.IdentityGuard)
 	driftFields := append([]string(nil), guard.DriftFields...)

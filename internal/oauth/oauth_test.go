@@ -2,6 +2,9 @@ package oauth
 
 import (
 	"encoding/base64"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +17,92 @@ func TestResolvePluginBaseURL(t *testing.T) {
 	}
 	if got := ResolvePluginBaseURL("global"); got != "https://www.codebuddy.ai" {
 		t.Fatalf("global=%q", got)
+	}
+}
+
+type oauthErrRT func(*http.Request) (*http.Response, error)
+
+func (f oauthErrRT) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func oauthErrResp(status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+}
+
+func TestOAuthErrorsDoNotLeakUpstreamBodies(t *testing.T) {
+	secret := []string{"SECRET-BODY", "SECRET-DESC", "user@example.com", "13800130000", "token-secret"}
+	assertClean := func(t *testing.T, text string) {
+		t.Helper()
+		for _, bad := range secret {
+			if strings.Contains(text, bad) {
+				t.Fatalf("leaked %q in %q", bad, text)
+			}
+		}
+	}
+	client := NewClient(&http.Client{Transport: oauthErrRT(func(r *http.Request) (*http.Response, error) {
+		return oauthErrResp(500, `{"msg":"SECRET-BODY user@example.com","error_description":"SECRET-DESC"}`), nil
+	})})
+	if _, err := client.Start(t.Context(), "global"); err == nil {
+		t.Fatal("expected start error")
+	} else {
+		assertClean(t, err.Error())
+		if !strings.Contains(err.Error(), "500") {
+			t.Fatalf("status missing: %v", err)
+		}
+	}
+	client = NewClient(&http.Client{Transport: oauthErrRT(func(r *http.Request) (*http.Response, error) {
+		return oauthErrResp(200, `{"code":42,"msg":"SECRET-BODY token-secret"}`), nil
+	})})
+	if _, err := client.Start(t.Context(), "global"); err == nil {
+		t.Fatal("expected start business error")
+	} else {
+		assertClean(t, err.Error())
+	}
+	client = NewClient(&http.Client{Transport: oauthErrRT(func(r *http.Request) (*http.Response, error) {
+		return oauthErrResp(401, `{"msg":"SECRET-BODY token-secret","error_description":"SECRET-DESC"}`), nil
+	})})
+	polled, err := client.Poll(t.Context(), "global", "state-1")
+	if err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	assertClean(t, polled.Message)
+	if polled.Payload != nil {
+		t.Fatalf("error poll must not expose raw payload: %+v", polled.Payload)
+	}
+	polled, err = client.Poll(t.Context(), "global", "state-1")
+	if err != nil {
+		t.Fatalf("Poll unknown: %v", err)
+	}
+	_ = polled
+	// Unknown/business error payload must not leak either.
+	client = NewClient(&http.Client{Transport: oauthErrRT(func(r *http.Request) (*http.Response, error) {
+		return oauthErrResp(200, `{"code":99,"msg":"SECRET-BODY user@example.com token-secret"}`), nil
+	})})
+	if polled, err = client.Poll(t.Context(), "global", "state-1"); err != nil {
+		t.Fatal(err)
+	}
+	assertClean(t, polled.Message)
+	if polled.Payload != nil {
+		t.Fatalf("unknown poll must not expose raw payload: %+v", polled.Payload)
+	}
+	// Refresh failures must map to stable status/code.
+	client = NewClient(&http.Client{Transport: oauthErrRT(func(r *http.Request) (*http.Response, error) {
+		return oauthErrResp(400, `{"error_description":"SECRET-DESC token-secret","error":"invalid_grant","msg":"SECRET-BODY"}`), nil
+	})})
+	if _, err := client.Refresh(t.Context(), RefreshOptions{Site: "global", RefreshToken: "rt-1"}); err == nil {
+		t.Fatal("expected refresh error")
+	} else {
+		assertClean(t, err.Error())
+		if !strings.Contains(err.Error(), "400") {
+			t.Fatalf("status missing: %v", err)
+		}
+	}
+	client = NewClient(&http.Client{Transport: oauthErrRT(func(r *http.Request) (*http.Response, error) {
+		return oauthErrResp(200, `{"code":77,"msg":"SECRET-BODY token-secret"}`), nil
+	})})
+	if _, err := client.Refresh(t.Context(), RefreshOptions{Site: "global", RefreshToken: "rt-1"}); err == nil {
+		t.Fatal("expected refresh business error")
+	} else {
+		assertClean(t, err.Error())
 	}
 }
 
@@ -100,5 +189,23 @@ func TestIsPendingAndHostOf(t *testing.T) {
 	}
 	if got := hostOf("https://www.codebuddy.cn/v2/x"); got != "www.codebuddy.cn" {
 		t.Fatalf("hostOf=%q", got)
+	}
+}
+
+func TestExtractTokenDataOmitsMissingDomainScope(t *testing.T) {
+	token := extractTokenData(map[string]any{
+		"data": map[string]any{"accessToken": "tok-1", "expiresIn": float64(3600)},
+	})
+	if token == nil {
+		t.Fatal("token missing")
+	}
+	if token.Domain != "" || token.Scope != "" || token.RefreshToken != "" || token.SessionState != "" || token.TokenType != "Bearer" {
+		t.Fatalf("missing fields normalized wrong: %+v", token)
+	}
+	token2 := extractTokenData(map[string]any{
+		"data": map[string]any{"accessToken": "tok-2", "domain": "www.codebuddy.cn", "scope": "profile", "refreshToken": "rt-2"},
+	})
+	if token2 == nil || token2.Domain != "www.codebuddy.cn" || token2.Scope != "profile" || token2.RefreshToken != "rt-2" {
+		t.Fatalf("present fields = %+v", token2)
 	}
 }

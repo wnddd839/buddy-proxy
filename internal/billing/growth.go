@@ -118,7 +118,7 @@ func growthHeaders(account accounts.Account, base string) (http.Header, error) {
 	h.Set("Authorization", "Bearer "+bearer)
 	h.Set("X-Requested-With", "XMLHttpRequest")
 	h.Set("User-Agent", growthUserAgent)
-	uid := strings.TrimSpace(strutil.First(account.AuthStatus.UserID, account.AuthStatus.UserName, account.ID))
+	uid := accounts.AccountHeaderUserID(account)
 	if uid != "" {
 		h.Set("X-User-Id", uid)
 	}
@@ -186,8 +186,7 @@ func fetchGrowthData(ctx context.Context, client *provider.Client, account accou
 			return nil, fmt.Errorf("growth response parse: %w", err)
 		}
 		if code, ok := asNumber(payload["code"]); ok && code != 0 {
-			msg := strutil.First(fmt.Sprint(payload["msg"]), fmt.Sprint(payload["message"]), fmt.Sprint(payload["error"]), "unknown error")
-			return nil, fmt.Errorf("growth request failed: %s", strutil.Truncate(msg, 240))
+			return nil, fmt.Errorf("growth request failed (code %d)", int(code))
 		}
 		data, _ := payload["data"].(map[string]any)
 		if data == nil {
@@ -275,8 +274,7 @@ func RedeemGrowthTier(ctx context.Context, client *provider.Client, account acco
 		return GrowthRedeemResult{}, err
 	}
 	if code, ok := asNumber(payload["code"]); ok && code != 0 {
-		msg := strutil.First(fmt.Sprint(payload["msg"]), fmt.Sprint(payload["message"]), fmt.Sprint(payload["error"]), "unknown error")
-		return GrowthRedeemResult{}, fmt.Errorf("growth redeem failed: %s", strutil.Truncate(msg, 240))
+		return GrowthRedeemResult{}, fmt.Errorf("growth redeem failed (code %d)", int(code))
 	}
 	data, _ := payload["data"].(map[string]any)
 	if data == nil {
@@ -441,7 +439,7 @@ func growthRPCResultFromSSE(text string, id int) error {
 			continue
 		}
 		if message["error"] != nil {
-			return fmt.Errorf("ACP RPC error: %s", strutil.Truncate(fmt.Sprint(message["error"]), 200))
+			return fmt.Errorf("ACP RPC error")
 		}
 		return nil
 	}

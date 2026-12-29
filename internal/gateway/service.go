@@ -2501,6 +2501,11 @@ func (s *Service) OAuthHTTPFor(site string) *http.Client {
 
 // RefreshHTTPFor preserves the dedicated global OAuth egress for all token refreshes.
 func (s *Service) RefreshHTTPFor(account accounts.Account) *http.Client {
+	// An account with a bound egress must always use that egress (including
+	// profile fetches), even when a global OAuth proxy is configured.
+	if strings.TrimSpace(account.Proxy) != "" {
+		return s.Provider.For(account.Proxy)
+	}
 	if client := s.OAuthHTTPFor(strutil.First(account.Site, s.Config().Site)); client != nil {
 		return client
 	}

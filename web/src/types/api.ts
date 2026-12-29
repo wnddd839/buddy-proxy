@@ -38,6 +38,12 @@ export interface AccountUsageItem {
   quota?: { checkedAt?: number };
 }
 
+/** 余额/积分查询回调结果：失败时不抛错，由调用方按企业/个人展示对应文案。 */
+export interface AccountUsageFetchResult {
+  ok: boolean;
+  error?: string;
+}
+
 export interface AccountSummary {
   id: string;
   label?: string;
@@ -541,6 +547,8 @@ export interface ImportAccountsResult {
 
 /** WorkBuddy 用户画像中的单条身份（仅安全字段，敏感值由后端脱敏）。 */
 export interface ProfileIdentity {
+  /** 身份行昵称（安全显示名，后端仅回传显示名）；个人身份行优先展示。 */
+  nickname?: string;
   enterpriseId?: string;
   enterpriseName?: string;
   type?: string;

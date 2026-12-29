@@ -49,7 +49,7 @@ export function Modal({
       >
         <div className="px-5 py-4 border-b border-[var(--border)] flex items-start justify-between gap-4">
           <div className="min-w-0">
-            <h3 id={resolvedTitleId} className="ds-heading text-lg text-[var(--fg)] m-0">
+            <h3 id={resolvedTitleId} className="ds-heading text-lg text-[var(--fg)] m-0 break-words">
               {title}
             </h3>
             {subtitle && (

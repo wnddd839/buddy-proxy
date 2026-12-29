@@ -130,12 +130,7 @@ func enterpriseAccountID(account accounts.Account) string {
 }
 
 func enterpriseAccountUID(account accounts.Account) string {
-	if account.Profile != nil {
-		if uid := strings.TrimSpace(account.Profile.UID); uid != "" {
-			return uid
-		}
-	}
-	return strings.TrimSpace(strutil.First(account.AuthStatus.UserID, account.AuthStatus.UserName, account.ID))
+	return accounts.AccountHeaderUserID(account)
 }
 
 func FetchAccountUsage(ctx context.Context, client *provider.Client, account accounts.Account, cfg config.Config) (UsageResult, error) {
@@ -170,8 +165,8 @@ func fetchAccountUsage(ctx context.Context, client *provider.Client, account acc
 	billingHeaders.Set("Content-Type", "application/json")
 	billingHeaders.Set("Authorization", "Bearer "+bearer)
 	billingHeaders.Set("X-Requested-With", "XMLHttpRequest")
-	if account.EnterpriseID != "" {
-		billingHeaders.Set("X-Enterprise-Id", account.EnterpriseID)
+	if ent := normalizeEnterpriseID(account.EnterpriseID); ent != "" {
+		billingHeaders.Set("X-Enterprise-Id", ent)
 	}
 
 	resourceEndpoint := strings.TrimRight(billingBase, "/") + "/billing/meter/get-user-resource"
@@ -187,8 +182,7 @@ func fetchAccountUsage(ctx context.Context, client *provider.Client, account acc
 		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed: %w", err)
 	}
 	if code, ok := asNumber(resourcePayload["code"]); ok && code != 0 {
-		msg := strutil.First(fmt.Sprint(resourcePayload["msg"]), fmt.Sprint(resourcePayload["message"]), fmt.Sprint(resourcePayload["error"]), "unknown error")
-		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed: %s", strutil.Truncate(msg, 240))
+		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed (code %d)", int(code))
 	}
 
 	accountsRaw := digSlice(resourcePayload, "data", "Response", "Data", "Accounts")
@@ -231,7 +225,7 @@ func fetchAccountUsage(ctx context.Context, client *provider.Client, account acc
 			BaseURL:             strutil.First(account.BaseURL, cfg.BaseURL),
 			APIEndpoint:         provider.AlignAPIEndpoint(config.NormalizeProduct(cfg.Product), strutil.First(account.APIEndpoint, cfg.APIEndpoint)),
 			BearerToken:         bearer,
-			UserID:              strutil.First(account.AuthStatus.UserID, "anonymous"),
+			UserID:              strutil.First(accounts.AccountHeaderUserID(account), "anonymous"),
 			EnterpriseID:        account.EnterpriseID,
 			TenantID:            account.TenantID,
 			DepartmentFullName:  account.DepartmentFullName,
@@ -409,8 +403,7 @@ func parseEnterpriseUsagePayload(payload map[string]any) (Credits, map[string]an
 	candidates := enterpriseUsageMaps(payload)
 	for _, item := range candidates {
 		if code, ok := asNumber(item["code"]); ok && code != 0 {
-			msg := strutil.First(fmt.Sprint(item["msg"]), fmt.Sprint(item["message"]), fmt.Sprint(item["error"]), "unknown error")
-			return Credits{}, nil, fmt.Errorf("CodeBuddy enterprise credits query failed: %s", strutil.Truncate(msg, 240))
+			return Credits{}, nil, fmt.Errorf("CodeBuddy enterprise credits query failed (code %d)", int(code))
 		}
 	}
 
@@ -714,8 +707,7 @@ func postJSONStatus(ctx context.Context, httpClient *http.Client, endpoint strin
 		payload = map[string]any{}
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		msg := strutil.First(fmt.Sprint(payload["msg"]), fmt.Sprint(payload["message"]), fmt.Sprint(payload["error"]), fmt.Sprintf("HTTP %d", res.StatusCode))
-		return res.StatusCode, payload, fmt.Errorf("%s", strutil.Truncate(msg, 240))
+		return res.StatusCode, payload, fmt.Errorf("upstream HTTP %d", res.StatusCode)
 	}
 	return res.StatusCode, payload, nil
 }

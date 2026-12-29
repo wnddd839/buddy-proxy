@@ -6,6 +6,7 @@
 package profile
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -49,6 +50,8 @@ func (e *Error) Error() string {
 const (
 	maxResponseBytes = 4 << 20
 	defaultTimeout   = 9 * time.Second
+	// maxProfileIdentities bounds the identities list returned to callers.
+	maxProfileIdentities = 64
 )
 
 // Identity is the safe, sanitized projection of one WorkBuddy identity.
@@ -244,6 +247,14 @@ func MergeIdentity(old, fresh Identity) Identity {
 	mergeString(&out.WecomStatus, fresh.WecomStatus, "wecomStatus")
 	mergeString(&out.PhoneMasked, fresh.PhoneMasked, "phoneNumber")
 	mergeString(&out.EmailMasked, fresh.EmailMasked, "email")
+	// Explicit empty idp/ssoDomain means the binding was removed; clear the
+	// stale value instead of keeping it forever.
+	if fresh.present != nil && fresh.present["idp"] && fresh.IDP == "" {
+		out.IDP = ""
+	}
+	if fresh.present != nil && fresh.present["ssoDomain"] && fresh.SSODomain == "" {
+		out.SSODomain = ""
+	}
 	mergeBool := func(dst *bool, value bool, key string) {
 		if fresh.present != nil && fresh.present[key] {
 			*dst = value
@@ -290,8 +301,9 @@ func MergeProfiles(old *Profile, fresh Profile) Profile {
 	out.Identity = MergeIdentity(old.Identity, fresh.Identity)
 	if len(fresh.Identities) > 0 {
 		out.Identities = make([]Identity, 0, len(fresh.Identities))
+		oldIndex := indexOldIdentities(old.Identities)
 		for _, item := range fresh.Identities {
-			if prev, ok := findOldIdentity(old.Identities, item); ok {
+			if prev, ok := findOldIdentityInIndex(oldIndex, item); ok {
 				item = MergeIdentity(prev, item)
 			}
 			out.Identities = append(out.Identities, item)
@@ -305,21 +317,35 @@ func MergeProfiles(old *Profile, fresh Profile) Profile {
 }
 
 func findOldIdentity(old []Identity, fresh Identity) (Identity, bool) {
-	var best *Identity
-	score := -1
-	for i := range old {
-		if old[i].UID == "" || old[i].UID != fresh.UID {
+	return findOldIdentityInIndex(indexOldIdentities(old), fresh)
+}
+
+func indexOldIdentities(old []Identity) map[string][]Identity {
+	index := make(map[string][]Identity, len(old))
+	for _, id := range old {
+		uid := strings.TrimSpace(id.UID)
+		if uid == "" {
 			continue
 		}
+		index[uid] = append(index[uid], id)
+	}
+	return index
+}
+
+func findOldIdentityInIndex(index map[string][]Identity, fresh Identity) (Identity, bool) {
+	var best *Identity
+	score := -1
+	for i := range index[strings.TrimSpace(fresh.UID)] {
+		item := &index[strings.TrimSpace(fresh.UID)][i]
 		s := 1
-		if old[i].EnterpriseID == fresh.EnterpriseID {
+		if item.EnterpriseID == fresh.EnterpriseID {
 			s++
 		}
-		if old[i].AccountType != "" && old[i].AccountType == fresh.AccountType {
+		if item.AccountType != "" && item.AccountType == fresh.AccountType {
 			s++
 		}
 		if s > score {
-			best = &old[i]
+			best = item
 			score = s
 		}
 	}
@@ -418,10 +444,24 @@ func parseHTTPURL(raw string, domestic bool) (*url.URL, bool) {
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
 		return nil, false
 	}
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		return nil, false
+	}
 	if !allowedSiteHost(u.Hostname(), domestic) {
 		return nil, false
 	}
 	return u, true
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(strings.Trim(h, "[]")); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 func baseFromEndpoint(raw string, domestic bool) (string, bool) {
@@ -473,6 +513,14 @@ func Fetch(ctx context.Context, req FetchRequest) (Profile, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}
+	// Never follow redirects: profile requests carry bearer/identity headers and
+	// a cross-host Location could leak them. Returning ErrUseLastResponse turns
+	// any 3xx into a normal non-2xx upstream error.
+	clientCopy := *client
+	clientCopy.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	client = &clientCopy
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultTimeout)
@@ -486,10 +534,14 @@ func Fetch(ctx context.Context, req FetchRequest) (Profile, error) {
 			}
 			return Profile{}, err
 		}
-		if i == 0 && len(paths) > 1 && cnNeedsFallback(body) {
+		root, derr := decodeJSON(body)
+		if derr != nil {
+			return Profile{}, &Error{Code: CodeInvalidResponse, Message: "WorkBuddy profile API returned malformed JSON"}
+		}
+		if i == 0 && len(paths) > 1 && cnNeedsFallbackRoot(root) {
 			continue
 		}
-		parsed, err := Parse(body, req, domestic)
+		parsed, err := parseRoot(root, req, domestic)
 		if err != nil {
 			return Profile{}, err
 		}
@@ -513,6 +565,10 @@ func cnNeedsFallback(body []byte) bool {
 	if err != nil {
 		return false
 	}
+	return cnNeedsFallbackRoot(root)
+}
+
+func cnNeedsFallbackRoot(root any) bool {
 	m, ok := root.(map[string]any)
 	if !ok {
 		return false
@@ -606,8 +662,9 @@ func fetchOnceAttempt(ctx context.Context, client *http.Client, req FetchRequest
 	}
 	// Enterprise headers go as a triple: X-User-Id + X-Enterprise-Id +
 	// X-Tenant-Id (same value); X-Department-Info is only valid with them.
-	ent := NormalizeEnterpriseID(req.EnterpriseID)
-	if ent == "" {
+	rawEnt := strings.TrimSpace(req.EnterpriseID)
+	ent := NormalizeEnterpriseID(rawEnt)
+	if ent == "" && !strings.EqualFold(rawEnt, "personal") {
 		ent = NormalizeEnterpriseID(req.TenantID)
 	}
 	if uid != "" && ent != "" {
@@ -678,7 +735,7 @@ func joinProfileURL(base, path string) string {
 }
 
 func decodeJSON(body []byte) (any, error) {
-	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	var root any
 	if err := dec.Decode(&root); err != nil {
@@ -693,11 +750,16 @@ func Parse(body []byte, req FetchRequest, domestic bool) (Profile, error) {
 	if err != nil {
 		return Profile{}, &Error{Code: CodeInvalidResponse, Message: "WorkBuddy profile API returned malformed JSON"}
 	}
+	return parseRoot(root, req, domestic)
+}
+
+func parseRoot(root any, req FetchRequest, domestic bool) (Profile, error) {
 	rows, err := extractRows(root)
 	if err != nil {
 		return Profile{}, err
 	}
 	identities := make([]Identity, 0, len(rows))
+	seenIdentities := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		id := parseIdentity(row)
 		if id.present == nil {
@@ -706,7 +768,15 @@ func Parse(body []byte, req FetchRequest, domestic bool) (Profile, error) {
 		if skipIdentity(id) {
 			continue
 		}
+		key := identityDedupeKey(id)
+		if seenIdentities[key] {
+			continue
+		}
+		seenIdentities[key] = true
 		identities = append(identities, id)
+		if len(identities) >= maxProfileIdentities {
+			break
+		}
 	}
 	if len(identities) == 0 {
 		return Profile{}, &Error{Code: CodeInvalidResponse, Message: "WorkBuddy profile API returned no usable identity"}
@@ -741,43 +811,58 @@ func Parse(body []byte, req FetchRequest, domestic bool) (Profile, error) {
 			return Profile{}, &Error{Code: CodeIdentityMismatch, HTTPStatus: http.StatusConflict, Message: "WorkBuddy profile uid does not match the account identity"}
 		}
 	}
-	oldEnt := strings.TrimSpace(req.EnterpriseID)
+	oldEnt := NormalizeEnterpriseID(req.EnterpriseID)
 	oldType := ""
 	if prior != nil {
 		if oldEnt == "" {
-			oldEnt = strings.TrimSpace(prior.EnterpriseID)
+			oldEnt = NormalizeEnterpriseID(prior.EnterpriseID)
 		}
 		oldType = strings.ToLower(strings.TrimSpace(firstNonEmpty(prior.AccountType, prior.Type)))
 	}
 	selected, matched := selectIdentity(candidates, oldType, oldEnt)
-	if !matched && prior != nil && strings.TrimSpace(prior.UID) != "" {
-		// Ambiguous same-uid rows: keep the local identity rather than guess.
-		selected = prior.Identity
+	ambiguous := !matched && len(candidates) > 1 && sameUIDRows(candidates)
+	if ambiguous {
+		if prior != nil && strings.TrimSpace(prior.UID) != "" {
+			// Ambiguous same-uid rows: keep the local identity rather than guess
+			// which fetched row is current.
+			selected = prior.Identity
+		} else {
+			selected = candidates[0]
+		}
+		selected.Current = false
+	} else {
+		selected.Current = true
 	}
-	selected.Current = true
 	selectedIdx := findSelectedIdentityIndex(identities, selected)
+	if ambiguous {
+		selectedIdx = -1
+	}
 	mergedTop := selected
 	if prior != nil {
 		mergedTop = MergeIdentity(prior.Identity, selected)
-		mergedTop.Current = true
+		mergedTop.Current = selected.Current
 	}
 	targetUID := strings.TrimSpace(selected.UID)
 	if targetUID == "" {
 		targetUID = strings.TrimSpace(mergedTop.UID)
 	}
 	mergedIdentities := make([]Identity, 0, len(identities))
+	priorIndex := map[string][]Identity(nil)
+	if prior != nil {
+		priorIndex = indexOldIdentities(prior.Identities)
+	}
 	for idx, id := range identities {
 		if strings.TrimSpace(id.UID) != targetUID {
 			continue
 		}
 		merged := id
 		if prior != nil {
-			if prev, ok := findOldIdentity(prior.Identities, id); ok {
+			if prev, ok := findOldIdentityInIndex(priorIndex, id); ok {
 				merged = MergeIdentity(prev, id)
 			}
 		}
 		merged.Current = idx == selectedIdx
-		if selectedIdx < 0 && len(mergedIdentities) == 0 &&
+		if !ambiguous && selectedIdx < 0 && len(mergedIdentities) == 0 &&
 			identityKeyMatches(merged, selected) {
 			merged.Current = true
 		}
@@ -789,6 +874,27 @@ func Parse(body []byte, req FetchRequest, domestic bool) (Profile, error) {
 	fresh.IsEnterprise = strings.TrimSpace(fresh.EnterpriseID) != ""
 	_ = domestic
 	return *Normalize(&fresh), nil
+}
+
+func sameUIDRows(ids []Identity) bool {
+	if len(ids) < 2 {
+		return false
+	}
+	uid := strings.TrimSpace(ids[0].UID)
+	for _, id := range ids[1:] {
+		if strings.TrimSpace(id.UID) != uid {
+			return false
+		}
+	}
+	return true
+}
+
+func identityDedupeKey(id Identity) string {
+	return strings.TrimSpace(id.UID) + "\x00" + NormalizeEnterpriseID(id.EnterpriseID) + "\x00" +
+		strings.ToLower(strings.TrimSpace(firstNonEmpty(id.AccountType, id.Type))) + "\x00" +
+		strings.TrimSpace(id.Nickname) + "\x00" + strings.TrimSpace(id.IDP) + "\x00" +
+		strings.TrimSpace(id.SSODomain) + "\x00" + strings.TrimSpace(id.DepartmentFullName) + "\x00" +
+		strings.TrimSpace(id.LastLogin)
 }
 
 func findSelectedIdentityIndex(identities []Identity, selected Identity) int {
@@ -889,26 +995,30 @@ func parseIdentity(row map[string]any) Identity {
 		*dst = truncate(text, 512)
 	}
 	setText(&id.UID, "uid", []string{"uid"})
-	setText(&id.Nickname, "nickname", []string{"nickname"})
-	if rawAvatar, ok := lookup(row, []string{"avatarUrl"}, []string{"avatar"}); ok {
-		if rawAvatar != nil {
-			has := strings.TrimSpace(asText(rawAvatar)) != ""
-			if !has {
-				switch v := rawAvatar.(type) {
-				case map[string]any:
-					has = len(v) > 0
-				case []any:
-					has = len(v) > 0
-				}
-			}
-			if has {
-				id.present["hasAvatar"] = true
-				id.HasAvatar = true
+	if rawNick, ok := lookup(row, []string{"nickname"}); ok && rawNick != nil {
+		if text := strings.TrimSpace(asText(rawNick)); text != "" && !isPIIIdentifier(text) {
+			id.present["nickname"] = true
+			id.Nickname = truncate(text, 512)
+		}
+	}
+	if rawAvatar, ok := lookup(row, []string{"avatarUrl"}, []string{"avatar"}); ok && rawAvatar != nil {
+		has := strings.TrimSpace(asText(rawAvatar)) != ""
+		if !has {
+			switch v := rawAvatar.(type) {
+			case map[string]any:
+				has = len(v) > 0
+			case []any:
+				has = len(v) > 0
 			}
 		}
+		// Explicit empty avatar (or empty object) unbinds; non-empty sets true.
+		id.present["hasAvatar"] = true
+		id.HasAvatar = has
 	}
 	setText(&id.Type, "type", []string{"type"})
 	setText(&id.AccountType, "accountType", []string{"accountType"}, []string{"type"})
+	id.Type = strings.ToLower(strings.TrimSpace(id.Type))
+	id.AccountType = strings.ToLower(strings.TrimSpace(id.AccountType))
 	setText(&id.EnterpriseName, "enterpriseName", []string{"enterpriseName"}, []string{"enterprise", "name"})
 	if rawEnt, ok := lookup(row, []string{"enterpriseId"}, []string{"enterprise", "id"}); ok && rawEnt != nil {
 		ent := NormalizeEnterpriseID(asText(rawEnt))
@@ -918,24 +1028,30 @@ func parseIdentity(row map[string]any) Identity {
 		}
 	}
 	setText(&id.DepartmentFullName, "departmentFullName", []string{"departmentFullName"})
-	if rawOneID, ok := lookup(row, []string{"oneidAccountId"}, []string{"oneIdAccountId"}); ok {
-		if strings.TrimSpace(asText(rawOneID)) != "" {
-			id.HasOneID = true
-			id.present["oneidAccountId"] = true
-		}
+	if rawOneID, ok := lookup(row, []string{"oneidAccountId"}, []string{"oneIdAccountId"}); ok && rawOneID != nil {
+		id.present["oneidAccountId"] = true
+		id.HasOneID = strings.TrimSpace(asText(rawOneID)) != ""
 	}
-	if rawIDP, ok := lookup(row, []string{"idp"}); ok {
-		if v := strings.TrimSpace(asText(rawIDP)); v != "" {
+	if rawIDP, ok := lookup(row, []string{"idp"}); ok && rawIDP != nil {
+		v := strings.TrimSpace(asText(rawIDP))
+		id.present["idp"] = true
+		if v != "" {
 			id.IDP = truncate(v, 256)
 			id.HasIDP = true
-			id.present["idp"] = true
+		} else {
+			id.IDP = ""
+			id.HasIDP = false
 		}
 	}
-	if rawSSO, ok := lookup(row, []string{"ssoDomain"}, []string{"sso", "domain"}, []string{"sso"}); ok {
-		if v := strings.TrimSpace(asText(rawSSO)); v != "" {
+	if rawSSO, ok := lookup(row, []string{"ssoDomain"}, []string{"sso", "domain"}, []string{"sso"}); ok && rawSSO != nil {
+		v := strings.TrimSpace(asText(rawSSO))
+		id.present["ssoDomain"] = true
+		if v != "" {
 			id.SSODomain = truncate(v, 256)
 			id.HasSSO = true
-			id.present["ssoDomain"] = true
+		} else {
+			id.SSODomain = ""
+			id.HasSSO = false
 		}
 	}
 	setBool := func(dst *bool, presentKey string, keys ...string) {
@@ -958,8 +1074,18 @@ func parseIdentity(row map[string]any) Identity {
 	setBool(&id.LogOutEnable, "logOutEnable", "logOutEnable")
 	setText(&id.DeployStatus, "deployStatus", []string{"deployStatus"})
 	setText(&id.LastLogin, "lastLogin", []string{"lastLogin"})
-	setText(&id.LoginMethod, "loginMethod", []string{"loginMethod"})
-	setText(&id.WecomStatus, "wecomStatus", []string{"wecomStatus"})
+	if rawLogin, ok := lookup(row, []string{"loginMethod"}); ok && rawLogin != nil {
+		if v := strings.TrimSpace(asText(rawLogin)); v != "" {
+			id.present["loginMethod"] = true
+			id.LoginMethod = normalizeLoginMethod(v)
+		}
+	}
+	if rawWecom, ok := lookup(row, []string{"wecomStatus"}); ok && rawWecom != nil {
+		if v := strings.TrimSpace(asText(rawWecom)); v != "" {
+			id.present["wecomStatus"] = true
+			id.WecomStatus = normalizeWecomStatus(v)
+		}
+	}
 	if rawPhone, ok := lookup(row, []string{"phoneNumber"}); ok {
 		if masked := maskPhone(asText(rawPhone)); masked != "" {
 			id.PhoneMasked = masked
@@ -972,17 +1098,13 @@ func parseIdentity(row map[string]any) Identity {
 			id.present["email"] = true
 		}
 	}
-	if rawWechat, ok := lookup(row, []string{"wechatOpenId"}); ok {
-		if strings.TrimSpace(asText(rawWechat)) != "" {
-			id.HasWechat = true
-			id.present["wechatOpenId"] = true
-		}
+	if rawWechat, ok := lookup(row, []string{"wechatOpenId"}); ok && rawWechat != nil {
+		id.present["wechatOpenId"] = true
+		id.HasWechat = strings.TrimSpace(asText(rawWechat)) != ""
 	}
-	if rawMP, ok := lookup(row, []string{"mpOpenId"}); ok {
-		if strings.TrimSpace(asText(rawMP)) != "" {
-			id.HasMP = true
-			id.present["mpOpenId"] = true
-		}
+	if rawMP, ok := lookup(row, []string{"mpOpenId"}); ok && rawMP != nil {
+		id.present["mpOpenId"] = true
+		id.HasMP = strings.TrimSpace(asText(rawMP)) != ""
 	}
 	// Raw uin and uniqueUserId are intentionally discarded.
 	if id.Type == "" {
@@ -1113,6 +1235,71 @@ func isPersonalEdition(enterpriseID, accountType string) bool {
 	default:
 		return true
 	}
+}
+
+func normalizeLoginMethod(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "phone":
+		return "phone"
+	case "wechat":
+		return "wechat"
+	case "qq":
+		return "qq"
+	case "email":
+		return "email"
+	default:
+		return "unknown"
+	}
+}
+
+func normalizeWecomStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "linked", "bound", "1", "true", "yes", "on":
+		return "linked"
+	case "unlinked", "not_bound", "0", "false", "no", "off":
+		return "unlinked"
+	default:
+		return "unknown"
+	}
+}
+
+// isPIIIdentifier reports whether a display value has an email or phone
+// shape. Matches the accounts package contract; duplicated here to avoid an
+// import cycle (accounts imports profile).
+func isPIIIdentifier(value string) bool {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return false
+	}
+	if strings.ContainsAny(v, " \t\r\n") {
+		// International phones may contain spaces; handle below.
+		if !strings.HasPrefix(v, "+") {
+			return false
+		}
+	}
+	if at := strings.LastIndex(v, "@"); at > 0 && at < len(v)-1 {
+		local, domain := v[:at], v[at+1:]
+		if !strings.Contains(local, "@") && strings.Contains(domain, ".") {
+			return true
+		}
+	}
+	plus := strings.HasPrefix(v, "+")
+	digits := make([]byte, 0, len(v))
+	for i := 0; i < len(v); i++ {
+		ch := v[i]
+		switch {
+		case ch >= '0' && ch <= '9':
+			digits = append(digits, ch)
+		case ch == ' ' || ch == '-':
+		case ch == '+' && i == 0:
+		default:
+			return false
+		}
+	}
+	if plus {
+		return len(digits) >= 8 && len(digits) <= 15
+	}
+	return len(digits) == 11 && digits[0] == '1' && digits[1] >= '3' && digits[1] <= '9'
 }
 
 func maskPhone(raw string) string {

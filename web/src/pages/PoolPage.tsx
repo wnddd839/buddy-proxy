@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type {
   AccountSummary,
+  AccountUsageFetchResult,
   AccountUsageItem,
   ImportAccountsResult,
   ModelItem,
@@ -91,7 +92,10 @@ interface PoolPageProps {
   egressState: ProxiesPayload;
   onRefreshEgress: () => Promise<void>;
   onRefreshStatus: (fresh?: boolean) => Promise<void>;
-  onFetchAccountUsage: (accountId: string, silent?: boolean) => Promise<void>;
+  onFetchAccountUsage: (
+    accountId: string,
+    silent?: boolean,
+  ) => Promise<AccountUsageFetchResult | void> | void;
   onNavigate: (tab: TabId) => void;
   onSwitchSite: (site: Site) => void;
   initialModal?: 'oauth' | 'import' | 'strategy' | null;
@@ -455,7 +459,16 @@ export function PoolPage({
         return;
       }
       if (action === 'usage') {
-        await onFetchAccountUsage(account.id, false);
+        const result = await onFetchAccountUsage(account.id, false);
+        if (result && result.ok === false) {
+          const reason = result.error || '未知错误';
+          showToast(
+            isEnterpriseAccount(account)
+              ? `企业积分查询失败：${reason}`
+              : `余额查询失败：${reason}`,
+            'error',
+          );
+        }
         return;
       }
       if (action === 'test') {
@@ -1354,8 +1367,24 @@ export function PoolPage({
                             )
                           ) : (
                             <>
-                              {creditDisplay.tableRemaining}
-                              <span className="text-[var(--fg-3)]">{creditDisplay.tableTotal}</span>
+                              {creditDisplay.kind === 'error' ? (
+                                <StatusBadge
+                                  tone="err"
+                                  title={usage?.error || '余额查询失败'}
+                                >
+                                  查询失败
+                                  {creditDisplay.tableRemaining !== '—'
+                                    ? `（缓存 ${creditDisplay.tableRemaining}）`
+                                    : ''}
+                                </StatusBadge>
+                              ) : (
+                                <>
+                                  {creditDisplay.tableRemaining}
+                                  <span className="text-[var(--fg-3)]">
+                                    {creditDisplay.tableTotal}
+                                  </span>
+                                </>
+                              )}
                             </>
                           )}
                         </td>

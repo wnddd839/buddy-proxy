@@ -51,11 +51,14 @@ export const LOGIN_METHOD_LABELS: Record<string, string> = {
   github: 'GitHub',
   google: 'Google',
   apple: 'Apple',
+  unknown: '未知',
 };
 
 export const WECOM_STATUS_LABELS: Record<string, string> = {
   bound: '已绑定',
+  linked: '已绑定',
   unbound: '未绑定',
+  unlinked: '未绑定',
   not_bound: '未绑定',
   none: '未绑定',
   none_bound: '未绑定',
@@ -65,11 +68,19 @@ export const WECOM_STATUS_LABELS: Record<string, string> = {
   disabled: '已停用',
   pending: '待绑定',
   auth: '已授权',
+  unknown: '未知',
+  non_wecom: '非企业微信',
+  wecom: '企业微信',
+  '1': '已绑定',
+  '0': '未绑定',
 };
 
 export const DEPLOY_STATUS_LABELS: Record<string, string> = {
   deployed: '已部署',
   running: '运行中',
+  normal: '正常',
+  ok: '正常',
+  异常: '异常',
   active: '已启用',
   enabled: '已启用',
   not_deployed: '未部署',
@@ -80,6 +91,7 @@ export const DEPLOY_STATUS_LABELS: Record<string, string> = {
   stopped: '已停止',
   disabled: '已停用',
   inactive: '未启用',
+  unknown: '未知',
 };
 
 export const PROFILE_PRIVACY_NOTE =
@@ -133,13 +145,6 @@ const PROFILE_BOOLEAN_KEYS = [
   'hasIDP',
 ] as const;
 
-const PROFILE_KNOWN_KEYS = new Set<string>([
-  ...PROFILE_STRING_KEYS,
-  ...PROFILE_BOOLEAN_KEYS,
-  'fetchedAt',
-  'identities',
-]);
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
@@ -178,6 +183,7 @@ export function asProfileBoolean(value: unknown): boolean | undefined {
 function normalizeIdentity(raw: unknown): ProfileIdentity | null {
   if (!isPlainObject(raw)) return null;
   const out: ProfileIdentity = {};
+  const nickname = asText(raw.nickname);
   const enterpriseId = asText(raw.enterpriseId);
   const enterpriseName = asText(raw.enterpriseName);
   const type = asText(raw.type);
@@ -190,6 +196,7 @@ function normalizeIdentity(raw: unknown): ProfileIdentity | null {
       : typeof raw.lastLogin === 'string' && raw.lastLogin.trim()
         ? raw.lastLogin.trim()
         : undefined;
+  if (nickname) out.nickname = nickname;
   if (enterpriseId) out.enterpriseId = enterpriseId;
   if (enterpriseName) out.enterpriseName = enterpriseName;
   if (type) out.type = type;
@@ -259,11 +266,6 @@ export function parseProfileResponse(data: unknown): AccountProfile | null {
     return normalizeAccountProfile(data.data.profile);
   }
   return normalizeAccountProfile(data);
-}
-
-export function hasProfileFields(profile: AccountProfile | null | undefined): boolean {
-  if (!profile) return false;
-  return Object.keys(profile).some((key) => PROFILE_KNOWN_KEYS.has(key));
 }
 
 function cleanKey(raw: unknown): string {
@@ -412,6 +414,16 @@ export function profileHasAvatar(profile?: AccountProfile | null, account?: Acco
 
 const IDENTITY_DRIFT_FIELD_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
+/** 身份漂移字段白名单：仅允许已知技术标识，拒绝任意字符串/原值。 */
+export const IDENTITY_DRIFT_FIELD_WHITELIST = new Set<string>([
+  'uid',
+  'type',
+  'enterpriseId',
+  'departmentFullName',
+  'idp',
+  'identity',
+]);
+
 /**
  * 身份漂移字段白名单清洗：只保留技术字段名（如 uid/type/enterpriseId），
  * 拒绝任何非标识符、超长字符串或疑似敏感原值，避免把上游原值透传到界面。
@@ -423,7 +435,14 @@ export function sanitizeIdentityDriftFields(raw: unknown): string[] {
   for (const item of raw) {
     if (typeof item !== 'string') continue;
     const name = item.trim();
-    if (!name || !IDENTITY_DRIFT_FIELD_RE.test(name) || seen.has(name)) continue;
+    if (
+      !name ||
+      !IDENTITY_DRIFT_FIELD_RE.test(name) ||
+      !IDENTITY_DRIFT_FIELD_WHITELIST.has(name) ||
+      seen.has(name)
+    ) {
+      continue;
+    }
     seen.add(name);
     out.push(name);
     if (out.length >= 12) break;
@@ -462,14 +481,15 @@ export function identityDriftAriaLabel(
 export function formatProfileTime(raw: unknown): string {
   if (raw == null || raw === '') return '—';
   if (typeof raw === 'number' && Number.isFinite(raw)) {
-    const ms = raw > 0 && raw < 1e11 ? raw * 1000 : raw;
+    if (raw <= 0) return '—';
+    const ms = raw < 1e11 ? raw * 1000 : raw;
     const d = new Date(ms);
     return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
   }
   if (typeof raw === 'string') {
     const s = raw.trim();
     if (!s) return '—';
-    if (/^\d+$/.test(s)) return formatProfileTime(Number(s));
+    if (/^[+-]?\d+$/.test(s)) return formatProfileTime(Number(s));
     const d = new Date(s);
     return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
   }
@@ -480,12 +500,38 @@ export interface ProfileIdentityRow {
   key: string;
   typeKey: string;
   typeLabel: string;
+  nickname: string;
   enterpriseName: string;
   enterpriseId: string;
   department: string;
   current: boolean;
   lastLoginText: string;
   firstLogin: boolean;
+}
+
+export function formatLastLoginValue(raw: unknown): string {
+  if (raw === true) return '是';
+  if (raw === false) return '否';
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    if (raw <= 0) return '否';
+    if (raw < 1e9) return '是';
+    return formatProfileTime(raw);
+  }
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (!s) return '—';
+    const lower = s.toLowerCase();
+    if (lower === 'true') return '是';
+    if (lower === 'false') return '否';
+    if (/^[+-]?\d+$/.test(s)) {
+      const n = Number(s);
+      if (n <= 0) return '否';
+      if (n < 1e9) return '是';
+      return formatProfileTime(n);
+    }
+    return formatProfileTime(s);
+  }
+  return formatProfileTime(raw);
 }
 
 function identityRowFrom(
@@ -495,21 +541,28 @@ function identityRowFrom(
 ): ProfileIdentityRow {
   const typeKey = String(identity.type || '').trim();
   const typeLabel = identityTypeLabel(typeKey);
+  const nickname = String(identity.nickname || '').trim();
   const enterpriseName = String(identity.enterpriseName || '').trim();
   const enterpriseId = String(identity.enterpriseId || '').trim();
   const department = String(identity.departmentFullName || identity.department || '').trim();
   const current = identity.current === true;
+  const isPersonal = typeKey.toLowerCase() === 'personal';
+  // 个人身份行优先展示昵称（回退企业名/类型），企业身份行优先企业名（回退昵称/类型）。
+  const displayName = isPersonal
+    ? nickname || enterpriseName || typeLabel
+    : enterpriseName || nickname || typeLabel;
   return {
     key: `${index}:${typeKey}:${enterpriseId || enterpriseName || 'identity'}`,
     typeKey,
     typeLabel,
-    enterpriseName: enterpriseName || typeLabel,
+    nickname,
+    enterpriseName: displayName,
     enterpriseId,
     department,
     current,
     lastLoginText:
       identity.lastLogin != null && identity.lastLogin !== ''
-        ? formatProfileTime(identity.lastLogin)
+        ? formatLastLoginValue(identity.lastLogin)
         : '—',
     firstLogin: current && firstLogin,
   };
@@ -545,6 +598,7 @@ export function buildProfileIdentities(profile?: AccountProfile | null): Profile
     identityRowFrom(
       {
         type: derivedType,
+        nickname: profile.nickname || profile.preferredName,
         enterpriseName,
         enterpriseId,
         departmentFullName: department,
@@ -629,6 +683,125 @@ export function extractAccountFromProfileResponse(
   }
   return null;
 }
+
+/**
+ * 合并资料刷新返回的账号摘要：
+ * - updated.identityDrift === false 时强制清空 identityDriftFields（即使响应省略该键），避免旧字段残留；
+ * - updated 缺失（响应未携带 account）时按「刷新成功且身份一致」清除漂移并保留其余本地字段；
+ * - 漂移仍存在时保留/清洗响应字段，响应缺字段时回退本地字段。
+ */
+export function mergeAccountProfileUpdate(
+  current: AccountSummary | null | undefined,
+  updated: AccountSummary | null | undefined,
+  now = Date.now(),
+): AccountSummary | null {
+  if (!updated) {
+    if (!current) return null;
+    return {
+      ...current,
+      identityDrift: false,
+      identityDriftFields: [],
+      identityVerifiedAt: now,
+    };
+  }
+  const sameAccount = !!current && current.id === updated.id;
+  const next: AccountSummary = sameAccount
+    ? { ...current, ...updated }
+    : { ...updated };
+  const updatedFields = Array.isArray(updated.identityDriftFields)
+    ? sanitizeIdentityDriftFields(updated.identityDriftFields)
+    : null;
+  const currentFields = sameAccount
+    ? sanitizeIdentityDriftFields(current?.identityDriftFields)
+    : [];
+  let fields: string[] = [];
+  let drift: boolean;
+  if (updated.identityDrift === false) {
+    // 强制清空：旧 summary 里的 identityDriftFields 不得残留。
+    drift = false;
+    fields = [];
+  } else if (updated.identityDrift === true) {
+    drift = true;
+    fields = updatedFields && updatedFields.length ? updatedFields : currentFields;
+  } else {
+    fields = updatedFields ?? currentFields;
+    drift = fields.length > 0;
+  }
+  next.identityDrift = drift;
+  next.identityDriftFields = fields;
+  if (!drift) {
+    if (typeof updated.identityVerifiedAt !== 'number') {
+      next.identityVerifiedAt = now;
+    }
+  }
+  return next;
+}
+
+/**
+ * 资料刷新失败且 code === 'identity_mismatch' 时本地落盘漂移状态：
+ * 优先用后端错误 payload 中的 account（新行为），旧响应没有 account 时合成 identityDrift 更新。
+ */
+export function identityMismatchAccountUpdate(
+  current: AccountSummary | null | undefined,
+  errorData: unknown,
+  accountId?: string,
+  now = Date.now(),
+): AccountSummary | null {
+  const targetId = String(accountId || current?.id || '').trim();
+  if (!targetId && !isPlainObject(errorData)) return null;
+  const fromPayload = extractAccountFromProfileResponse(errorData, targetId || undefined);
+  const base = current && (!targetId || current.id === targetId) ? current : null;
+  const id = (fromPayload && fromPayload.id) || targetId || (base && base.id) || '';
+  if (!id) return null;
+  const fallbackAccount: AccountSummary = base || {
+    id,
+    enabled: false,
+    hasCredentials: false,
+  };
+  const fields = sanitizeIdentityDriftFields(fromPayload?.identityDriftFields);
+  return mergeAccountProfileUpdate(
+    base,
+    {
+      ...fallbackAccount,
+      ...(fromPayload || {}),
+      id,
+      identityDrift: true,
+      identityDriftFields: fields.length ? fields : ['uid'],
+    },
+    now,
+  );
+}
+
+export interface ResolvedCreditAmounts {
+  unlimited: boolean;
+  remaining: number | null;
+  total: number | null;
+}
+
+function finiteCreditNumber(raw: unknown): number | null {
+  if (raw == null) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * 解析积分摘要：顶层字段缺失时回退到套餐包数值；
+ * unlimited 兼容顶层标记、套餐标记与 total === -1（后端不限量语义）。
+ */
+export function resolveCreditAmounts(credits?: CreditsInfo | null): ResolvedCreditAmounts {
+  if (!credits) return { unlimited: false, remaining: null, total: null };
+  const packages = Array.isArray(credits.packages) ? credits.packages : [];
+  const pkg = packages.find((p) => p.packageName === '企业积分') || packages[0];
+  const unlimited =
+    credits.unlimited === true ||
+    pkg?.unlimited === true ||
+    Number(pkg?.total) === -1 ||
+    Number(credits.total) === -1;
+  const remaining = finiteCreditNumber(credits.remaining ?? pkg?.remaining);
+  const total = finiteCreditNumber(credits.total ?? pkg?.total);
+  return { unlimited, remaining, total };
+}
+
 /**
  * 账号展示态：企业账号忽略消费者配额相关状态（缓存 quotaRemaining=0 / quotaExhausted / quota 冷却），
  * 避免管理台把企业账号误标为「配额耗尽」或计入问题账号；个人账号保持原逻辑。
@@ -699,11 +872,14 @@ export function accountConsumerCreditDisplay(
     if (isEnterpriseUsage(usage) && usage?.credits) {
       const credits = usage.credits;
       const pkg = credits.packages?.find((p) => p.packageName === '企业积分') || credits.packages?.[0];
-      const unlimited = credits.unlimited === true || pkg?.unlimited === true;
-      const remainingNum = credits.remaining != null ? Number(credits.remaining) : null;
-      const totalNum = credits.total != null ? Number(credits.total) : null;
-      const remaining = remainingNum != null && Number.isFinite(remainingNum) ? remainingNum : null;
-      const total = totalNum != null && Number.isFinite(totalNum) ? totalNum : null;
+      const unlimited =
+        credits.unlimited === true ||
+        pkg?.unlimited === true ||
+        Number(pkg?.total) === -1 ||
+        Number(credits.total) === -1;
+      const resolved = resolveCreditAmounts(credits);
+      const remaining = resolved.remaining;
+      const total = resolved.total;
       return {
         applicable: true,
         kind: 'enterprise-loaded',
@@ -732,11 +908,10 @@ export function accountConsumerCreditDisplay(
   }
   const credits = usage?.credits;
   if (credits) {
-    const unlimited = credits.unlimited === true;
-    const remainingNum = credits.remaining != null ? Number(credits.remaining) : null;
-    const totalNum = credits.total != null ? Number(credits.total) : null;
-    const remaining = remainingNum != null && Number.isFinite(remainingNum) ? remainingNum : null;
-    const total = totalNum != null && Number.isFinite(totalNum) ? totalNum : null;
+    const resolved = resolveCreditAmounts(credits);
+    const unlimited = resolved.unlimited;
+    const remaining = resolved.remaining;
+    const total = resolved.total;
     return {
       applicable: true,
       kind: 'loaded',
@@ -745,15 +920,15 @@ export function accountConsumerCreditDisplay(
       total,
       tableRemaining: unlimited
         ? '不限量'
-        : credits.remaining != null
-          ? String(credits.remaining)
+        : remaining != null
+          ? String(remaining)
           : account.quotaRemaining != null
             ? String(account.quotaRemaining)
             : '—',
-      tableTotal: unlimited || credits.total == null ? '' : ` / ${credits.total}`,
+      tableTotal: unlimited || total == null ? '' : ` / ${total}`,
       cardValue: unlimited
         ? '不限量'
-        : `${credits.remaining ?? '-'} / ${credits.total ?? '-'}`,
+        : `${remaining ?? '-'} / ${total ?? '-'}`,
     };
   }
   if (usage?.error) {

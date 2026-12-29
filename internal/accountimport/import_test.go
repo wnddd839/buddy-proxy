@@ -195,3 +195,26 @@ func TestParseNeverWritesEmailOrPhoneIntoIdentity(t *testing.T) {
 		t.Fatalf("explicit uid/nickname not retained: %+v label=%q", got3[0].AuthStatus, got3[0].Label)
 	}
 }
+
+func TestParseNumericEnterpriseTenantAndPIILabel(t *testing.T) {
+	raw := `[{"uid":"u-num","enterpriseId":900000000001,"tenantId":1234567890123456789,"label":"alice@example.com","access_token":"tok-num"}]`
+	got, err := Parse([]byte(raw), Options{})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	acc := got[0]
+	if acc.EnterpriseID != "900000000001" || acc.TenantID != "1234567890123456789" {
+		t.Fatalf("numeric ids = ent:%q tenant:%q", acc.EnterpriseID, acc.TenantID)
+	}
+	if strings.Contains(acc.Label, "alice@example.com") || acc.Label == "" {
+		t.Fatalf("PII label not masked: %q", acc.Label)
+	}
+	raw2 := `[{"uid":"u-num2","enterpriseId":"ent-1","label":"13800130000","access_token":"tok-num2"}]`
+	got2, err := Parse([]byte(raw2), Options{})
+	if err != nil {
+		t.Fatalf("Parse phone label: %v", err)
+	}
+	if strings.Contains(got2[0].Label, "13800130000") || got2[0].Label == "" {
+		t.Fatalf("PII phone label not masked: %q", got2[0].Label)
+	}
+}

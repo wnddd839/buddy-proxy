@@ -13,6 +13,7 @@
 package accountimport
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,7 +52,9 @@ func Parse(raw []byte, opts Options) ([]Candidate, error) {
 		return nil, ErrNoAccounts
 	}
 	var root any
-	if err := json.Unmarshal([]byte(trimmed), &root); err != nil {
+	dec := json.NewDecoder(bytes.NewReader([]byte(trimmed)))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil {
 		return nil, fmt.Errorf("不是合法 JSON：%w", err)
 	}
 
@@ -123,7 +126,18 @@ func collect(root any) []any {
 func toAccount(item map[string]any, opts Options) (accounts.Account, bool) {
 	// 已是本程序的账号条目：带 bearerToken/apiKey + authStatus 时直接复用。
 	if isNativeAccount(item) {
-		raw, err := json.Marshal(item)
+		clone := make(map[string]any, len(item))
+		for k, v := range item {
+			clone[k] = v
+		}
+		for _, key := range []string{"enterpriseId", "tenantId"} {
+			if v, ok := clone[key]; ok && v != nil {
+				if s := scalarString(v); s != "" {
+					clone[key] = s
+				}
+			}
+		}
+		raw, err := json.Marshal(clone)
 		if err != nil {
 			return accounts.Account{}, false
 		}
@@ -199,7 +213,7 @@ func toAccount(item map[string]any, opts Options) (accounts.Account, bool) {
 
 	loggedIn := true
 	raw := accounts.Account{
-		Label:              str(item, "label"),
+		Label:              accounts.MaskPIIIdentifier(str(item, "label")),
 		APIKey:             apiKey,
 		BearerToken:        bearer,
 		RefreshToken:       refresh,
@@ -209,8 +223,8 @@ func toAccount(item map[string]any, opts Options) (accounts.Account, bool) {
 		Source:             "manual_import",
 		Transport:          strutil.First(str(item, "transport")),
 		Proxy:              str(item, "proxy"),
-		EnterpriseID:       strutil.First(str(account, "enterpriseId", "enterprise_id"), str(item, "enterpriseId", "enterprise_id")),
-		TenantID:           strutil.First(str(account, "tenantId", "tenant_id"), str(item, "tenantId", "tenant_id")),
+		EnterpriseID:       strutil.First(strNum(account, "enterpriseId", "enterprise_id"), strNum(item, "enterpriseId", "enterprise_id")),
+		TenantID:           strutil.First(strNum(account, "tenantId", "tenant_id"), strNum(item, "tenantId", "tenant_id")),
 		DepartmentFullName: strutil.First(str(account, "departmentFullName", "department_full_name"), str(item, "departmentFullName", "department_full_name")),
 		AuthStatus: accounts.AuthStatus{
 			LoggedIn:     &loggedIn,
@@ -241,6 +255,7 @@ func finalize(account accounts.Account, opts Options) accounts.Account {
 		account.Site = site
 	}
 	normalized := accounts.CreateAccount(account)
+	normalized.Label = accounts.MaskPIIIdentifier(normalized.Label)
 	if prefix := strings.TrimSpace(opts.Label); prefix != "" {
 		normalized.Label = prefix + " · " + strutil.First(accounts.SanitizeIdentityValue(normalized.AuthStatus.UserNickname), accounts.SanitizeIdentityValue(normalized.AuthStatus.UserID), normalized.ID)
 	}
@@ -386,6 +401,31 @@ func str(m map[string]any, keys ...string) string {
 				return trimmed
 			}
 		}
+	}
+	return ""
+}
+
+// strNum accepts JSON strings and numbers for identifier fields such as
+// enterpriseId/tenantId. Precision is preserved because Parse uses UseNumber.
+func strNum(m map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if v, ok := m[key]; ok {
+			if trimmed := scalarString(v); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func scalarString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case json.Number:
+		return strings.TrimSpace(x.String())
+	case float64:
+		return strings.TrimSpace(fmt.Sprintf("%.0f", x))
 	}
 	return ""
 }

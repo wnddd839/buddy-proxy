@@ -113,3 +113,19 @@ func SanitizeIdentityValue(value string) string {
 	}
 	return v
 }
+
+// AccountHeaderUserID returns the only value safe to send as upstream
+// X-User-Id: Profile.UID wins; a non-PII legacy authStatus.UserID is the only
+// fallback. Email/phone-shaped legacy ids, usernames and nicknames are never
+// returned.
+func AccountHeaderUserID(account Account) string {
+	if account.Profile != nil {
+		if uid := strings.TrimSpace(account.Profile.UID); uid != "" && !IsPIIIdentifier(uid) {
+			return uid
+		}
+	}
+	if legacy := strings.TrimSpace(account.AuthStatus.UserID); legacy != "" && !IsPIIIdentifier(legacy) {
+		return legacy
+	}
+	return ""
+}

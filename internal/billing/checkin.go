@@ -92,11 +92,15 @@ func enterpriseCheckinUnsupportedMessage() string {
 func enterpriseCheckinResult(account accounts.Account) CheckinResult {
 	return CheckinResult{
 		AccountID: account.ID,
-		Label:     account.Label,
+		Label:     checkinLabel(account),
 		Site:      config.NormalizeSite(account.Site),
 		Supported: false,
 		Message:   enterpriseCheckinUnsupportedMessage(),
 	}
+}
+
+func checkinLabel(account accounts.Account) string {
+	return accounts.MaskPIIIdentifier(account.Label)
 }
 
 func FetchCheckinActivity(ctx context.Context, client *provider.Client, account accounts.Account, cfg config.Config) (CheckinActivity, string, error) {
@@ -116,8 +120,7 @@ func FetchCheckinActivity(ctx context.Context, client *provider.Client, account 
 		return CheckinActivity{}, endpoint, fmt.Errorf("checkin status failed: %w", err)
 	}
 	if code, ok := asNumber(payload["code"]); ok && code != 0 {
-		msg := strutil.First(fmt.Sprint(payload["msg"]), fmt.Sprint(payload["message"]), "unknown error")
-		return CheckinActivity{}, endpoint, fmt.Errorf("checkin status failed: %s", strutil.Truncate(msg, 240))
+		return CheckinActivity{}, endpoint, fmt.Errorf("checkin status failed (code %d)", int(code))
 	}
 	data, _ := payload["data"].(map[string]any)
 	if data == nil {
@@ -134,7 +137,7 @@ func DailyCheckinForAccount(ctx context.Context, client *provider.Client, accoun
 	normalizedSite := config.NormalizeSite(site)
 	result := CheckinResult{
 		AccountID: account.ID,
-		Label:     account.Label,
+		Label:     checkinLabel(account),
 		Site:      normalizedSite,
 	}
 	if IsEnterpriseAccount(account) {
@@ -198,8 +201,10 @@ func DailyCheckinForAccount(ctx context.Context, client *provider.Client, accoun
 		msg := checkinMessage(payload)
 		if strings.Contains(msg, "未开启") || strings.Contains(msg, "过期") {
 			result.Supported = false
+			result.Message = unsupportedCheckinMessage()
+		} else {
+			result.Message = fmt.Sprintf("签到失败（code %d）", int(code))
 		}
-		result.Message = msg
 		return result
 	}
 
@@ -328,7 +333,7 @@ func (b *CheckinBatchResult) addUnattempted(account accounts.Account, message st
 	b.Summary.Skipped++
 	b.Results = append(b.Results, CheckinResult{
 		AccountID: account.ID,
-		Label:     account.Label,
+		Label:     checkinLabel(account),
 		Site:      config.NormalizeSite(account.Site),
 		Supported: true,
 		Message:   message,
@@ -377,7 +382,7 @@ func checkinRequest(client *provider.Client, account accounts.Account, cfg confi
 	if bearer == "" {
 		return "", nil, fmt.Errorf("account has no credentials: %s", account.ID)
 	}
-	userID := strutil.First(account.AuthStatus.UserID, account.AuthStatus.UserName)
+	userID := accounts.AccountHeaderUserID(account)
 	if userID == "" {
 		return "", nil, fmt.Errorf("account missing user id: %s", account.ID)
 	}

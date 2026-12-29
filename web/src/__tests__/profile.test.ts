@@ -5,6 +5,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import {
+  accountConsumerCreditDisplay,
   accountTypeLabel,
   accountTypeTone,
   booleanText,
@@ -15,16 +16,19 @@ import {
   ENTERPRISE_CREDITS_FALLBACK,
   enterpriseUsageStatus,
   extractAccountFromProfileResponse,
+  formatLastLoginValue,
   formatProfileTime,
   hasIdentityDrift,
   identityDriftAriaLabel,
   identityDriftFieldText,
   identityDriftTitle,
+  identityMismatchAccountUpdate,
   identityTypeLabel,
   isEnterpriseAccount,
   isEnterpriseUsage,
   loginMethodLabel,
   maskedText,
+  mergeAccountProfileUpdate,
   normalizeAccountProfile,
   parseProfileResponse,
   PROFILE_PRIVACY_NOTE,
@@ -33,10 +37,16 @@ import {
   profileDisplayName,
   profileHasAvatar,
   profileUsageStatus,
+  resolveCreditAmounts,
   sanitizeIdentityDriftFields,
   wecomStatusLabel,
 } from '@/lib/profile';
-import { ProfileAvatar } from '@/components/profile/AccountProfileModal';
+import { ApiRequestError } from '@/lib/api';
+import {
+  AccountProfileModal,
+  ProfileAvatar,
+} from '@/components/profile/AccountProfileModal';
+import { ToastProvider } from '@/hooks/useToast';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const src = (p: string) => readFileSync(join(here, '..', p), 'utf8');
@@ -45,6 +55,9 @@ const profileModal = src('components/profile/AccountProfileModal.tsx');
 const modal = src('components/ui/Modal.tsx');
 const apiTypes = src('types/api.ts');
 const profileLib = src('lib/profile.ts');
+const apiLib = src('lib/api.ts');
+const app = src('App.tsx');
+const statusBadge = src('components/ui/StatusBadge.tsx');
 
 describe('用户画像映射与未知状态', () => {
   it('账号类型使用中性中文映射，未知类型原样显示', () => {
@@ -587,5 +600,397 @@ describe('用户画像入口与 Modal 可访问性', () => {
     expect(profileModal).toContain('grid-cols-1 sm:grid-cols-2');
     expect(profileModal).toContain('min-w-0');
     expect(profileModal).not.toContain('min-w-[960px]');
+  });
+});
+
+describe('profile semantic hardening (round 1)', () => {
+  it('lastLogin boolean flags render as yes/no instead of invalid time', () => {
+    const rows = buildProfileIdentities({
+      identities: [
+        { type: 'personal', current: true, lastLogin: 'true' },
+        { type: 'enterprise', current: false, lastLogin: 'false' },
+      ],
+    });
+    expect(rows[0]?.lastLoginText).toBe('是');
+    expect(rows[1]?.lastLoginText).toBe('否');
+  });
+
+});
+
+describe('用户画像强化 Round 1 修复', () => {
+  it('P1 漂移清除：新 account identityDrift=false 强制清空旧 fields（即使省略该键）', () => {
+    const current = {
+      id: 'a1',
+      enabled: true,
+      hasCredentials: true,
+      label: '账号A',
+      identityDrift: true,
+      identityDriftFields: ['uid'],
+    };
+    const merged = mergeAccountProfileUpdate(
+      current,
+      { id: 'a1', identityDrift: false, enabled: true, hasCredentials: true },
+      1234,
+    );
+    expect(merged).toMatchObject({
+      id: 'a1',
+      label: '账号A',
+      identityDrift: false,
+      identityDriftFields: [],
+      identityVerifiedAt: 1234,
+    });
+    expect(hasIdentityDrift(merged)).toBe(false);
+    const fromResponse = extractAccountFromProfileResponse(
+      { ok: true, account: { id: 'a1', identityDrift: false } },
+      'a1',
+    );
+    const merged2 = mergeAccountProfileUpdate(current, fromResponse, 5678);
+    expect(merged2?.identityDrift).toBe(false);
+    expect(merged2?.identityDriftFields).toEqual([]);
+  });
+
+  it('P1 漂移清除：响应缺少 account 时 fallback 清漂移并保留旧摘要', () => {
+    const current = {
+      id: 'a1',
+      enabled: true,
+      hasCredentials: true,
+      label: '账号A',
+      identityDrift: true,
+      identityDriftFields: ['uid'],
+    };
+    expect(mergeAccountProfileUpdate(current, null, 999)).toMatchObject({
+      id: 'a1',
+      label: '账号A',
+      identityDrift: false,
+      identityDriftFields: [],
+      identityVerifiedAt: 999,
+    });
+    expect(mergeAccountProfileUpdate(null, null, 999)).toBeNull();
+  });
+
+  it('P1 漂移保持：漂移仍存在时清洗字段并保留漂移', () => {
+    const current = {
+      id: 'a1',
+      enabled: true,
+      hasCredentials: true,
+      identityDrift: false,
+      identityDriftFields: [],
+    };
+    const merged = mergeAccountProfileUpdate(
+      current,
+      {
+        id: 'a1',
+        enabled: true,
+        hasCredentials: true,
+        identityDrift: true,
+        identityDriftFields: ['uid', 'alice@example.com', 'foo'],
+      },
+      10,
+    );
+    expect(merged?.identityDrift).toBe(true);
+    expect(merged?.identityDriftFields).toEqual(['uid']);
+  });
+
+  it('刷新失败 identity_mismatch：新错误 payload 带 account 时更新漂移并保留安全字段', () => {
+    const cur = {
+      id: 'a1',
+      enabled: true,
+      hasCredentials: true,
+      label: '旧备注',
+      identityDrift: false,
+      identityDriftFields: [],
+    };
+    const next = identityMismatchAccountUpdate(
+      cur,
+      {
+        ok: false,
+        code: 'identity_mismatch',
+        account: {
+          id: 'a1',
+          identityDrift: true,
+          identityDriftFields: ['type', 'alice@example.com'],
+          hasAvatar: true,
+          identityVerifiedAt: 111,
+        },
+      },
+      'a1',
+      2222,
+    );
+    expect(next).toMatchObject({
+      id: 'a1',
+      label: '旧备注',
+      identityDrift: true,
+      identityDriftFields: ['type'],
+      hasAvatar: true,
+      identityVerifiedAt: 111,
+    });
+    expect(hasIdentityDrift(next)).toBe(true);
+  });
+
+  it('刷新失败 identity_mismatch：旧错误 payload 无 account 时合成 uid 漂移', () => {
+    const cur = {
+      id: 'a1',
+      enabled: true,
+      hasCredentials: true,
+      identityDrift: false,
+      identityDriftFields: [],
+    };
+    const next = identityMismatchAccountUpdate(
+      cur,
+      { ok: false, code: 'identity_mismatch', error: 'uid mismatch' },
+      'a1',
+      3333,
+    );
+    expect(next).toMatchObject({ id: 'a1', identityDrift: true, identityDriftFields: ['uid'] });
+    const fromPayload = identityMismatchAccountUpdate(
+      null,
+      { ok: false, code: 'identity_mismatch', account: { id: 'a2', identityDrift: true, identityDriftFields: ['uid'] } },
+      'a2',
+      4444,
+    );
+    expect(fromPayload).toMatchObject({ id: 'a2', identityDrift: true, identityDriftFields: ['uid'] });
+    expect(identityMismatchAccountUpdate(null, { ok: false }, '', 4444)).toBeNull();
+  });
+
+  it('ApiRequestError 保留 status/code/data，apiRequest 以该错误类型抛出', () => {
+    const err = new ApiRequestError('身份不一致', {
+      status: 409,
+      code: 'identity_mismatch',
+      data: { ok: false, code: 'identity_mismatch', account: { id: 'a1' } },
+    });
+    expect(err).toBeInstanceOf(Error);
+    expect(err.name).toBe('ApiRequestError');
+    expect(err.status).toBe(409);
+    expect(err.code).toBe('identity_mismatch');
+    expect(err.data).toMatchObject({ account: { id: 'a1' } });
+    expect(apiLib).toContain('export class ApiRequestError');
+    expect(apiLib).toContain('this.status = opts.status ?? 0');
+    expect(apiLib).toContain('this.code = opts.code');
+    expect(apiLib).toContain('this.data = opts.data');
+    expect(apiLib).toMatch(
+      /throw new ApiRequestError\([\s\S]*?status: res\.status,[\s\S]*?code: extractErrorCode\(data\),[\s\S]*?data,/,
+    );
+    expect(profileModal).toContain('identityMismatchAccountUpdate');
+    expect(profileModal).toContain("errorCode === 'identity_mismatch'");
+    expect(profileModal).toContain('账号身份与 WorkBuddy 资料不一致');
+    expect(profileModal).toContain('mergeAccountProfileUpdate');
+  });
+
+  it('枚举补齐：企业微信/部署状态/登录方式兼容 fixture 值，未知保留原样', () => {
+    expect(wecomStatusLabel('linked')).toBe('已绑定');
+    expect(wecomStatusLabel('unlinked')).toBe('未绑定');
+    expect(wecomStatusLabel('unknown')).toBe('未知');
+    expect(wecomStatusLabel('non_wecom')).toBe('非企业微信');
+    expect(wecomStatusLabel('wecom')).toBe('企业微信');
+    expect(wecomStatusLabel('1')).toBe('已绑定');
+    expect(wecomStatusLabel('0')).toBe('未绑定');
+    expect(wecomStatusLabel(1)).toBe('已绑定');
+    expect(deployStatusLabel('normal')).toBe('正常');
+    expect(deployStatusLabel('ok')).toBe('正常');
+    expect(deployStatusLabel('异常')).toBe('异常');
+    expect(deployStatusLabel('unknown')).toBe('未知');
+    // 未映射的 fixture 数值如实保留，不编造含义。
+    expect(deployStatusLabel('2')).toBe('2');
+    expect(deployStatusLabel(2)).toBe('2');
+    expect(loginMethodLabel('unknown')).toBe('未知');
+    expect(loginMethodLabel('mystery')).toBe('mystery');
+    const fixture = parseProfileResponse({
+      profile: { wecomStatus: 1, deployStatus: 2, loginMethod: 'unknown', nickname: 'fixture' },
+    });
+    expect(fixture?.wecomStatus).toBe('1');
+    expect(fixture?.deployStatus).toBe('2');
+    expect(wecomStatusLabel(fixture?.wecomStatus)).toBe('已绑定');
+    expect(deployStatusLabel(fixture?.deployStatus)).toBe('2');
+    expect(loginMethodLabel(fixture?.loginMethod)).toBe('未知');
+  });
+
+  it('时间语义：0/非正数不显示 1970；lastLogin 布尔/短数字标记与时间戳区分', () => {
+    expect(formatProfileTime(0)).toBe('—');
+    expect(formatProfileTime('0')).toBe('—');
+    expect(formatProfileTime(-1)).toBe('—');
+    expect(formatProfileTime('-1')).toBe('—');
+    const ms = Date.UTC(2026, 0, 2, 3, 4, 5);
+    expect(formatProfileTime(ms)).toBe(new Date(ms).toLocaleString());
+    expect(formatProfileTime(Math.floor(ms / 1000))).toBe(new Date(ms).toLocaleString());
+    expect(formatLastLoginValue(true)).toBe('是');
+    expect(formatLastLoginValue(false)).toBe('否');
+    expect(formatLastLoginValue('true')).toBe('是');
+    expect(formatLastLoginValue('false')).toBe('否');
+    expect(formatLastLoginValue(0)).toBe('否');
+    expect(formatLastLoginValue('0')).toBe('否');
+    expect(formatLastLoginValue(1)).toBe('是');
+    expect(formatLastLoginValue('1')).toBe('是');
+    expect(formatLastLoginValue('2')).toBe('是');
+    expect(formatLastLoginValue(ms)).toBe(new Date(ms).toLocaleString());
+    expect(formatLastLoginValue(String(ms))).toBe(new Date(ms).toLocaleString());
+    const rows = buildProfileIdentities({
+      identities: [
+        { type: 'personal', nickname: '零', lastLogin: 0 },
+        { type: 'personal', nickname: '一', lastLogin: '1' },
+        { type: 'personal', nickname: '时间', lastLogin: ms },
+      ],
+    });
+    expect(rows[0].lastLoginText).toBe('否');
+    expect(rows[1].lastLoginText).toBe('是');
+    expect(rows[2].lastLoginText).toBe(new Date(ms).toLocaleString());
+    const fetchedZero = parseProfileResponse({ profile: { fetchedAt: 0, nickname: 'A' } });
+    expect(fetchedZero?.fetchedAt).toBe(0);
+    expect(formatProfileTime(fetchedZero?.fetchedAt)).toBe('—');
+  });
+
+  it('企业不限量套餐：total=-1/package unlimited 显示不限量，顶层缺字段回退 package', () => {
+    const ent = { id: 'e', enabled: true, hasCredentials: true, isEnterprise: true };
+    const neg = accountConsumerCreditDisplay(ent, {
+      accountId: 'e',
+      enterprise: true,
+      credits: {
+        enterprise: true,
+        packages: [{ packageName: '企业积分', remaining: 0, total: -1 }],
+      },
+    });
+    expect(neg).toMatchObject({
+      kind: 'enterprise-loaded',
+      unlimited: true,
+      tableRemaining: '不限量',
+      tableTotal: '',
+      cardValue: '不限量',
+    });
+    const fallback = accountConsumerCreditDisplay(ent, {
+      accountId: 'e',
+      enterprise: true,
+      credits: {
+        enterprise: true,
+        packages: [{ packageName: '企业积分', remaining: 7, total: 20 }],
+      },
+    });
+    expect(fallback).toMatchObject({
+      kind: 'enterprise-loaded',
+      unlimited: false,
+      remaining: 7,
+      total: 20,
+      tableRemaining: '7',
+      tableTotal: ' / 20',
+      cardValue: '7 / 20',
+    });
+    const pkgUnlimited = accountConsumerCreditDisplay(ent, {
+      accountId: 'e',
+      enterprise: true,
+      credits: { enterprise: true, packages: [{ packageName: '企业积分', unlimited: true }] },
+    });
+    expect(pkgUnlimited.unlimited).toBe(true);
+    expect(pkgUnlimited.tableRemaining).toBe('不限量');
+    expect(resolveCreditAmounts({ packages: [{ remaining: 1, total: -1 }] })).toEqual({
+      unlimited: true,
+      remaining: 1,
+      total: -1,
+    });
+    const personal = { id: 'p', enabled: true, hasCredentials: true, accountType: 'personal' };
+    expect(
+      accountConsumerCreditDisplay(personal, {
+        accountId: 'p',
+        credits: { packages: [{ remaining: 3, total: 9 }] },
+      }),
+    ).toMatchObject({
+      kind: 'loaded',
+      remaining: 3,
+      total: 9,
+      tableRemaining: '3',
+      tableTotal: ' / 9',
+    });
+    expect(profileModal).toContain('enterpriseCredits.unlimited ||');
+    expect(profileModal).toContain('Number(pkg.total) === -1');
+  });
+
+  it('可用性与展示：初始 loading 不闪空态、昵称/identity/类型徽标/长值防溢出', () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        ToastProvider,
+        null,
+        createElement(AccountProfileModal, {
+          account: { id: 'a1', enabled: true, hasCredentials: true },
+          onFetchAccountUsage: () => undefined,
+          onClose: () => {},
+        }),
+      ),
+    );
+    expect(html).toContain('profileLoading');
+    expect(html).not.toContain('暂无用户资料');
+    expect(html).toContain('资料读取中…');
+    expect(profileModal).toContain('pendingInitialLoad');
+    expect(profileModal).toContain('settledAccountId');
+    const parsed = parseProfileResponse({
+      profile: {
+        identities: [
+          { type: 'personal', nickname: '昵称甲', current: true, lastLogin: true },
+          { type: 'enterprise', enterpriseName: '企业乙', nickname: '昵称乙', current: false },
+        ],
+      },
+    });
+    expect(parsed?.identities?.[0].nickname).toBe('昵称甲');
+    const rows = buildProfileIdentities(parsed);
+    expect(rows[0].enterpriseName).toBe('昵称甲');
+    expect(rows[1].enterpriseName).toBe('企业乙');
+    expect(
+      buildProfileIdentities({ accountType: 'personal', nickname: '合成昵称' })[0].enterpriseName,
+    ).toBe('合成昵称');
+    expect(profileModal).toMatch(/profile\?\.preferredName\?\.trim\(\) \|\|/);
+    expect(profileModal).toContain(
+      'profileAccountTypeKey(profile) || profileAccountTypeKey(activeAccount)',
+    );
+    expect(profileModal).toContain('profile.isEnterprise === false');
+    expect(modal).toMatch(/<h3[^>]*break-words/);
+    expect(statusBadge).toContain('max-w-full');
+    expect(statusBadge).toContain('break-words');
+    expect(statusBadge).toContain('whitespace-normal');
+    expect(profileLib).not.toContain('hasProfileFields');
+    expect(profileModal).not.toContain('hasProfileFields');
+  });
+
+  it('余额查询：usage 请求带 epoch/account 保护，App 返回结果，Pool 表格个人失败有错误标记', () => {
+    expect(profileModal).toContain('const requestEpoch = epochRef.current;');
+    expect(profileModal).toContain('const requestAccountId = accountId;');
+    expect(profileModal).toContain("requestAccountId !== (accountRef.current?.id || '')");
+    expect(profileModal).toContain('requestEpoch === epochRef.current');
+    expect(profileModal).toContain('result && result.ok === false');
+    expect(profileModal).toContain('企业积分查询失败');
+    expect(profileModal).toContain('余额查询失败');
+    expect(app).toContain('return { ok: true }');
+    expect(app).toContain('return { ok: false, error: msg }');
+    expect(app).toContain('const result = await fetchAccountUsage(id, silent)');
+    expect(app).toContain('if (result.ok) await refreshStatus(false);');
+    expect(app).toContain('return result;');
+    expect(app).not.toContain("showToast(`查余额失败：${msg}`, 'error')");
+    expect(pool).toContain("creditDisplay.kind === 'error'");
+    expect(pool).toContain('缓存 ${creditDisplay.tableRemaining}');
+    expect(pool).toContain('企业积分查询失败');
+    expect(pool).toContain('余额查询失败');
+  });
+
+  it('漂移字段白名单：仅允许已知集合，拒绝任意标识符与敏感原值', () => {
+    expect(
+      sanitizeIdentityDriftFields([
+        'uid',
+        'type',
+        'enterpriseId',
+        'departmentFullName',
+        'idp',
+        'identity',
+      ]),
+    ).toEqual(['uid', 'type', 'enterpriseId', 'departmentFullName', 'idp', 'identity']);
+    expect(
+      sanitizeIdentityDriftFields([
+        'nickname',
+        'phone',
+        'email',
+        'foo',
+        'userName',
+        'alice',
+        'a1',
+        'identity_v2',
+        'uid',
+      ]),
+    ).toEqual(['uid']);
+    expect(sanitizeIdentityDriftFields(['idp', 'idp', 'identity'])).toEqual(['idp', 'identity']);
+    expect(sanitizeIdentityDriftFields(['a/b', '<script>', ''])).toEqual([]);
   });
 });
