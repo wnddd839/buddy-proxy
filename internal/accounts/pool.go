@@ -622,6 +622,41 @@ func (p *Pool) persist(merge bool) error {
 	return nil
 }
 
+// persistSnapshot writes a previously captured snapshot without cloning the
+// whole store again. If a newer in-memory generation exists by the time the
+// persist lock is acquired, it falls back to the latest state so an older
+// snapshot can never overwrite newer updates.
+func (p *Pool) persistSnapshot(snap Store, snapGen uint64) error {
+	if snapGen == 0 {
+		return nil
+	}
+	p.persistMu.Lock()
+	defer p.persistMu.Unlock()
+	p.mu.Lock()
+	if err := p.ensureLoadedLocked(); err != nil {
+		p.mu.Unlock()
+		return err
+	}
+	if p.gen <= p.persistedGen {
+		p.mu.Unlock()
+		return nil
+	}
+	if p.gen != snapGen {
+		snap = cloneStore(p.mem)
+		snapGen = p.gen
+	}
+	p.mu.Unlock()
+	if err := p.writeDiskLocked(snap); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	if snapGen > p.persistedGen {
+		p.persistedGen = snapGen
+	}
+	p.mu.Unlock()
+	return nil
+}
+
 func (p *Pool) Flush() error { return p.persist(true) }
 
 func (p *Pool) Close() error {
@@ -2053,13 +2088,20 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 		updated.IdentityGuard.DriftFields = nil
 		updated.IdentityGuard.LastError = ""
 		previous := cloneAccount(p.mem.Accounts[i])
+		// Only the updated account needs normalization; re-normalizing the whole
+		// pool here is O(N × identities) on every profile refresh.
+		updated = NormalizeAccount(updated, now)
+		if !HasCredentials(updated) {
+			out := cloneStore(p.mem)
+			p.mu.Unlock()
+			return Account{}, out, ErrNoCredentials
+		}
 		p.mem.Accounts[i] = updated
-		p.mem = NormalizeStore(p.mem)
 		p.gen++
 		updatedGen := p.gen
 		snap := cloneStore(p.mem)
 		p.mu.Unlock()
-		if err := p.persist(false); err != nil {
+		if err := p.persistSnapshot(snap, updatedGen); err != nil {
 			p.kickFlush()
 			// Roll back the in-memory update when persistence fails so the
 			// caller does not observe a profile that was never written to disk.

@@ -29,6 +29,7 @@ import (
 func newLedgerPool(t *testing.T) *Pool {
 	t.Helper()
 	p := NewPool("")
+	t.Cleanup(func() { _ = p.Close() })
 	p.mu.Lock()
 	p.mem = Store{Accounts: []Account{
 		{ID: "acc1", Label: "test", Enabled: true, Site: "global",
