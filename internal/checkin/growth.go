@@ -202,6 +202,10 @@ func (r *Runner) growthTickSite(ctx context.Context, capability, label, site str
 		if growthAccountSite(account, cfg) != site {
 			continue
 		}
+		// 企业账号没有消费者成长任务，直接跳过，避免无意义的上游请求。
+		if billing.IsEnterpriseAccount(account) {
+			continue
+		}
 		all = append(all, account)
 	}
 	day := now.In(beijing).Format("2006-01-02")

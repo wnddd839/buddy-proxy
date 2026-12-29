@@ -227,6 +227,10 @@ func (r *Runner) due(ctx context.Context, prev, now time.Time) {
 				r.log.Info("checkin: 跳过不可用账号", "accountId", rule.AccountID)
 				continue
 			}
+			if billing.IsEnterpriseAccount(account) {
+				r.log.Info("checkin: 跳过企业账号（无消费者签到）", "accountId", rule.AccountID)
+				continue
+			}
 			cfg := r.config()
 			ranAt := now.UnixMilli()
 			result, degraded, egress := r.runOne(ctx, account, cfg)
@@ -290,6 +294,9 @@ func (r *Runner) retryFailed(ctx context.Context, rules []normalizedRule, pool a
 		}
 		account, found := findAccount(pool, rule.AccountID)
 		if !found || !account.Enabled || !accounts.HasCredentials(account) {
+			continue
+		}
+		if billing.IsEnterpriseAccount(account) {
 			continue
 		}
 		if r.results.SucceededToday(account.ID, day) {

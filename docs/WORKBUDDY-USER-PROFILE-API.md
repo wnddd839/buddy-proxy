@@ -70,7 +70,7 @@
 
 - 国际版有两套品牌域：`www.workbuddy.ai`（WorkBuddy AI / 桌面默认）与 `www.codebuddy.ai`（CodeBuddy / 官方国际站）。dsh-connect-workbuddy 明确指出：**“workbuddy.ai 与 codebuddy.ai 两把钥匙各自签发，混用会被网关拒绝”**；BrimDeck 为每个 edition 维护独立 origin 与 session key。
 - 因此资料请求的 origin **必须按账号自己的登录域/令牌签发域选择**，不能简单按实时站点配置选全局 host；也不要在 401 时直接换另一个品牌域重试（可能把 token 发错受众）。
-- CN 的插件 API 与官网 host 不同（`codebuddy.cn` vs `workbuddy.cn`），但同一账号体系；`X-Domain` 填账号 `Domain`（实测/参考里 CN 常见 `www.workbuddy.cn` 或登录 domain，GL 常见 `www.workbuddy.ai`；以账号自身 `Domain` 为准，缺失时按站点回退到 `www.workbuddy.cn` / `www.workbuddy.ai`）。
+- CN 的插件 API 与官网 host 不同（`codebuddy.cn` vs `workbuddy.cn`），但同一账号体系；`X-Domain` 填账号 `Domain`（实测/参考里 CN 常见 `www.workbuddy.cn` 或登录 domain，GL 常见 `www.workbuddy.ai`）。**buddy-proxy 代码口径**：`account.Domain` 优先；缺失时回退请求 endpoint 的主机名；再缺失回退站点默认（CN `www.codebuddy.cn` / GL `www.codebuddy.ai`）。
 - 本文实测的 CN `https://www.codebuddy.cn/v2/plugin/account(s)` 与 GL `https://www.codebuddy.ai/v2/plugin/accounts` 可作为**默认 host**；若账号的 `BaseURL`/`Domain` 明确指向 `workbuddy.ai` 或 `workbuddy.cn`，优先使用该 host，按账号绑定而不是全局猜。
 
 ## 3. 推荐端点 + 头 + 降级
@@ -102,7 +102,7 @@
 | `X-Product` | `SaaS` | 始终（桌面 product.json deploymentType） |
 | `User-Agent` | 该站点/版本的官方或已配置客户端 UA（沿用 buddy-proxy 现有 provider UA；CN 与 GL/CodeBuddy/WorkBuddy 版本可不同） | 始终；不要凭空改浏览器 UA |
 | `X-User-Id` | 本地已知的账号 `uid`（与 Bearer 对应） | 有 uid 时；**企业头三件套的闸门** |
-| `X-Domain` | 账号登录域（裸 host，无 scheme）；缺失回退 CN `www.workbuddy.cn` / GL `www.workbuddy.ai` | 始终 |
+| `X-Domain` | 裸 host（无 scheme）；优先级：`account.Domain` > 请求 endpoint 主机名 > 站点默认 CN `www.codebuddy.cn` / GL `www.codebuddy.ai` | 始终 |
 | `X-Enterprise-Id` | 规范化后的 `enterpriseId` | 仅企业号；与 `X-Tenant-Id` 同值 |
 | `X-Tenant-Id` | 同 `X-Enterprise-Id` | 仅企业号；与 `X-Enterprise-Id` 同时发 |
 | `X-Department-Info` | `departmentFullName` 原文 | 仅企业号且部门全名非空；空/缺失不发 |

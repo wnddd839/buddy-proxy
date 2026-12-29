@@ -53,6 +53,12 @@ import {
   consumerCreditLevel,
   ENTERPRISE_BALANCE_LABEL,
   ENTERPRISE_BALANCE_TITLE,
+  ENTERPRISE_CREDITS_TITLE,
+  enterpriseUsageStatus,
+  hasIdentityDrift,
+  identityDriftAriaLabel,
+  identityDriftFieldText,
+  identityDriftTitle,
   isEnterpriseAccount,
   sortAccountsByConsumerCredits,
   summarizePoolAccountCounts,
@@ -177,6 +183,15 @@ export function PoolPage({
 
   // 单账号用户画像弹窗
   const [profileModalAccount, setProfileModalAccount] = useState<AccountSummary | null>(null);
+  // 画像刷新成功返回的账号摘要补丁（身份漂移清除/更新、hasAvatar 等），不覆盖状态刷新返回的其它字段。
+  const [accountProfilePatches, setAccountProfilePatches] = useState<
+    Record<string, Partial<AccountSummary>>
+  >({});
+
+  // 新的 status 快照到达后以服务端为准，避免旧的画像刷新补丁掩盖后续漂移变化。
+  useEffect(() => {
+    setAccountProfilePatches({});
+  }, [status]);
 
   // 跟随 activeSite 同步默认 OAuth 站点（用户手动选过之后不覆盖）
   useEffect(() => {
@@ -233,8 +248,14 @@ export function PoolPage({
 
   const allAccounts = status?.accounts?.accounts || [];
   const siteAccounts = useMemo(
-    () => allAccounts.filter((a) => normalizeSite(a.site) === activeSite),
-    [allAccounts, activeSite],
+    () =>
+      allAccounts
+        .filter((a) => normalizeSite(a.site) === activeSite)
+        .map((a) => {
+          const patch = accountProfilePatches[a.id];
+          return patch ? { ...a, ...patch } : a;
+        }),
+    [allAccounts, activeSite, accountProfilePatches],
   );
 
   const testModelOptions = useMemo(() => {
@@ -279,7 +300,12 @@ export function PoolPage({
         const usage = usageByAccount[a.id];
         const creditLvl = consumerCreditLevel(a, usage);
         const hasIssue =
-          !logged || a.tokenExpired || states.length > 0 || !!a.lastError || creditLvl !== 'good';
+          !logged ||
+          a.tokenExpired ||
+          states.length > 0 ||
+          !!a.lastError ||
+          creditLvl !== 'good' ||
+          hasIdentityDrift(a);
         if (statusFilter === 'ok' && hasIssue) return false;
         if (statusFilter === 'issue' && !hasIssue) return false;
       }
@@ -429,10 +455,6 @@ export function PoolPage({
         return;
       }
       if (action === 'usage') {
-        if (isEnterpriseAccount(account)) {
-          showToast('企业账号，个人积分/余额不适用', 'default');
-          return;
-        }
         await onFetchAccountUsage(account.id, false);
         return;
       }
@@ -757,6 +779,24 @@ export function PoolPage({
   const openAccountProfileModal = (account: AccountSummary) => {
     setOpenMenuId(null);
     setProfileModalAccount(account);
+  };
+
+  // 画像刷新成功后的账号摘要补丁：立即清除/更新卡片与紧凑表的漂移标记与头像状态。
+  const handleProfileAccountUpdated = (updated: AccountSummary) => {
+    const patch: Partial<AccountSummary> = {};
+    if (typeof updated.hasAvatar === 'boolean') patch.hasAvatar = updated.hasAvatar;
+    if (typeof updated.identityDrift === 'boolean') patch.identityDrift = updated.identityDrift;
+    if (Array.isArray(updated.identityDriftFields)) {
+      patch.identityDriftFields = updated.identityDriftFields;
+    }
+    if (typeof updated.identityVerifiedAt === 'number') {
+      patch.identityVerifiedAt = updated.identityVerifiedAt;
+    }
+    setAccountProfilePatches((prev) => ({
+      ...prev,
+      [updated.id]: { ...(prev[updated.id] || {}), ...patch },
+    }));
+    setProfileModalAccount((cur) => (cur && cur.id === updated.id ? { ...cur, ...patch } : cur));
   };
 
   const handleCheckAccountEgress = async () => {
@@ -1281,13 +1321,37 @@ export function PoolPage({
                                 可用
                               </StatusBadge>
                             )}
+                            {hasIdentityDrift(a) && (
+                              <span
+                                title={identityDriftTitle(a)}
+                                aria-label={identityDriftAriaLabel(a.label || a.id, a)}
+                              >
+                                <StatusBadge tone="warn">
+                                  身份漂移 · {identityDriftFieldText(a)}
+                                </StatusBadge>
+                              </span>
+                            )}
                           </div>
                         </td>
                         <td className="py-2.5 px-3 ds-mono text-[var(--fg)]">
                           {enterprise ? (
-                            <StatusBadge tone="neutral" title={ENTERPRISE_BALANCE_TITLE}>
-                              {ENTERPRISE_BALANCE_LABEL}
-                            </StatusBadge>
+                            creditDisplay.kind === 'enterprise-loaded' ? (
+                              <>
+                                {creditDisplay.tableRemaining}
+                                <span className="text-[var(--fg-3)]">{creditDisplay.tableTotal}</span>
+                              </>
+                            ) : (
+                              <StatusBadge
+                                tone={creditDisplay.kind === 'enterprise-error' ? 'err' : 'neutral'}
+                                title={
+                                  creditDisplay.kind === 'enterprise-error'
+                                    ? usage?.error || '企业积分查询失败'
+                                    : ENTERPRISE_BALANCE_TITLE
+                                }
+                              >
+                                {creditDisplay.tableRemaining}
+                              </StatusBadge>
+                            )
                           ) : (
                             <>
                               {creditDisplay.tableRemaining}
@@ -1345,16 +1409,20 @@ export function PoolPage({
                             variant="ghost"
                             size="xs"
                             loading={busyAction === `${a.id}:usage`}
-                            disabled={!!busyAction || enterprise}
-                            title={enterprise ? ENTERPRISE_BALANCE_TITLE : undefined}
+                            disabled={!!busyAction}
+                            title={enterprise ? ENTERPRISE_CREDITS_TITLE : undefined}
                             aria-label={
                               enterprise
-                                ? `企业账号余额不适用 ${a.label || a.id}`
+                                ? `查询企业积分 ${a.label || a.id}`
                                 : `查询余额 ${a.label || a.id}`
                             }
                             onClick={() => handleAccountAction(a, 'usage')}
                           >
-                            {enterprise ? '不适用' : '余额'}
+                            {enterprise
+                              ? enterpriseUsageStatus(usage) === 'loaded'
+                                ? '刷新企业积分'
+                                : '查企业积分'
+                              : '余额'}
                           </Button>
                           <Button
                             variant="ghost"
@@ -1466,6 +1534,16 @@ export function PoolPage({
                         </StatusBadge>
                         {!a.enabled && <StatusBadge tone="neutral">已禁用</StatusBadge>}
                         {a.tokenExpired && <StatusBadge tone="err">Token 过期</StatusBadge>}
+                        {hasIdentityDrift(a) && (
+                          <span
+                            title={identityDriftTitle(a)}
+                            aria-label={identityDriftAriaLabel(a.label || a.id, a)}
+                          >
+                            <StatusBadge tone="warn">
+                              身份漂移 · {identityDriftFieldText(a)}
+                            </StatusBadge>
+                          </span>
+                        )}
                         {a.proxy && (
                           <StatusBadge tone="info" title={a.proxy}>
                             <Globe className="w-3 h-3" />
@@ -1494,16 +1572,22 @@ export function PoolPage({
                         variant="ghost"
                         size="xs"
                         loading={busyAction === `${a.id}:usage`}
-                        disabled={!!busyAction || enterprise}
-                        title={enterprise ? ENTERPRISE_BALANCE_TITLE : undefined}
+                        disabled={!!busyAction}
+                        title={enterprise ? ENTERPRISE_CREDITS_TITLE : undefined}
                         aria-label={
                           enterprise
-                            ? `企业账号余额不适用 ${a.label || a.id}`
+                            ? `查询企业积分 ${a.label || a.id}`
                             : `查询余额 ${a.label || a.id}`
                         }
                         onClick={() => handleAccountAction(a, 'usage')}
                       >
-                        {enterprise ? '余额不适用' : usage?.credits ? '刷新余额' : '查余额'}
+                        {enterprise
+                          ? enterpriseUsageStatus(usage) === 'loaded'
+                            ? '刷新企业积分'
+                            : '查企业积分'
+                          : usage?.credits
+                            ? '刷新余额'
+                            : '查余额'}
                       </Button>
                       <button
                         type="button"
@@ -1580,11 +1664,32 @@ export function PoolPage({
                   {/* 额度可视化区 */}
                   <div className="ds-surface-2 p-3 space-y-2">
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="text-[var(--fg-2)]">Credits 余额</span>
+                      <span className="text-[var(--fg-2)]">
+                        {enterprise ? '企业积分' : 'Credits 余额'}
+                      </span>
                       {enterprise ? (
-                        <StatusBadge tone="neutral" title={ENTERPRISE_BALANCE_TITLE}>
-                          {ENTERPRISE_BALANCE_LABEL}
-                        </StatusBadge>
+                        creditDisplay.kind === 'enterprise-loaded' ? (
+                          <div className="flex items-center gap-2">
+                            <span className="ds-mono font-medium text-[var(--fg)]">
+                              {creditDisplay.unlimited
+                                ? '不限量'
+                                : `${creditDisplay.remaining ?? '-'} / ${creditDisplay.total ?? '-'}`}
+                            </span>
+                            {usage?.credits?.used != null && (
+                              <span className="ds-mono text-[11px] text-[var(--fg-3)]">
+                                已用 {usage.credits.used}
+                              </span>
+                            )}
+                          </div>
+                        ) : creditDisplay.kind === 'enterprise-error' ? (
+                          <StatusBadge tone="err" title={usage?.error || '企业积分查询失败'}>
+                            企业积分查询失败
+                          </StatusBadge>
+                        ) : (
+                          <StatusBadge tone="neutral" title={ENTERPRISE_BALANCE_TITLE}>
+                            {ENTERPRISE_BALANCE_LABEL}
+                          </StatusBadge>
+                        )
                       ) : usage?.error ? (
                         <StatusBadge tone="err" title={usage.error}>
                           查询失败
@@ -2224,6 +2329,7 @@ export function PoolPage({
         }
         usage={profileModalAccount ? usageByAccount[profileModalAccount.id] : undefined}
         onFetchAccountUsage={onFetchAccountUsage}
+        onAccountUpdated={handleProfileAccountUpdated}
         onClose={() => setProfileModalAccount(null)}
       />
     </div>

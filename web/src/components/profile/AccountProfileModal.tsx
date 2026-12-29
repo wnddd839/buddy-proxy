@@ -17,7 +17,7 @@ import type {
   AccountUsageItem,
 } from '@/types/api';
 import { computeExpirySummary } from '@/lib/domain';
-import { formatTime, productLabel, safeHttpUrl, siteLabel } from '@/lib/format';
+import { formatTime, productLabel, siteLabel } from '@/lib/format';
 import {
   accountTypeLabel,
   accountTypeTone,
@@ -26,14 +26,23 @@ import {
   currentOneIdLabel,
   deployStatusLabel,
   ENTERPRISE_CREDITS_NOTE,
+  ENTERPRISE_CREDITS_FALLBACK,
+  ENTERPRISE_CREDITS_TITLE,
+  enterpriseUsageStatus,
+  extractAccountFromProfileResponse,
   formatProfileTime,
+  hasIdentityDrift,
+  identityDriftFieldText,
+  identityDriftTitle,
   isEnterpriseAccount,
+  isEnterpriseUsage,
   loginMethodLabel,
   maskedText,
   parseProfileResponse,
   PROFILE_PRIVACY_NOTE,
   profileAccountTypeKey,
   profileAvatarInitial,
+  profileHasAvatar,
   profileDisplayName,
   profileUsageStatus,
   wecomStatusLabel,
@@ -49,32 +58,22 @@ interface AccountProfileModalProps {
   product?: string;
   usage?: AccountUsageItem | null;
   onFetchAccountUsage: (accountId: string, silent?: boolean) => Promise<void> | void;
+  /** 刷新资料成功拿到更新后的账号摘要（身份漂移清除/更新、hasAvatar 等）。 */
+  onAccountUpdated?: (account: AccountSummary) => void;
   onClose: () => void;
 }
 
-/** 头像：safeHttpUrl 只放行 http(s)，校验失败或加载失败回退到显示名首字母。 */
-export function ProfileAvatar({ src, name }: { src?: string; name: string }) {
-  const safeUrl = safeHttpUrl(src, '');
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    setFailed(false);
-  }, [safeUrl]);
+/**
+ * 头像：不再加载外部图片（原头像 URL 去 query 后实测 403），
+ * 统一回退显示名首字母；hasAvatar 仅用于标注上游头像是否存在。
+ */
+export function ProfileAvatar({ name, hasAvatar }: { name: string; hasAvatar?: boolean }) {
   const initial = profileAvatarInitial(name);
-  if (safeUrl && !failed) {
-    return (
-      <img
-        src={safeUrl}
-        alt={`${name}的头像`}
-        referrerPolicy="no-referrer"
-        onError={() => setFailed(true)}
-        className="w-14 h-14 rounded-full object-cover border border-[var(--border)] bg-[var(--surface-2)] shrink-0"
-      />
-    );
-  }
   return (
     <div
       role="img"
-      aria-label={`${name}的头像（回退首字母）`}
+      aria-label={`${name}的头像（回退首字母${hasAvatar ? '，上游有头像但不加载外部图片' : ''}）`}
+      data-has-avatar={hasAvatar ? 'true' : 'false'}
       className="w-14 h-14 rounded-full border border-[var(--border)] bg-[var(--surface-2)] text-[var(--fg-2)] ds-heading text-lg flex items-center justify-center shrink-0 select-none"
     >
       {initial}
@@ -161,12 +160,14 @@ export function AccountProfileModal({
   product,
   usage,
   onFetchAccountUsage,
+  onAccountUpdated,
   onClose,
 }: AccountProfileModalProps) {
   const { showToast } = useToast();
   const accountId = account?.id || '';
 
   const [profile, setProfile] = useState<AccountProfile | null>(null);
+  const [accountOverride, setAccountOverride] = useState<AccountSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
@@ -178,6 +179,10 @@ export function AccountProfileModal({
   const epochRef = useRef(0);
   const refreshFlightRef = useRef<{ epoch: number } | null>(null);
   const usageFlightRef = useRef(false);
+  const accountRef = useRef<AccountSummary | null>(account);
+  accountRef.current = account;
+  const onAccountUpdatedRef = useRef<AccountProfileModalProps['onAccountUpdated']>(onAccountUpdated);
+  onAccountUpdatedRef.current = onAccountUpdated;
 
   const refreshProfile = useCallback(
     async (id: string, epoch: number, auto = false) => {
@@ -194,6 +199,26 @@ export function AccountProfileModal({
         );
         if (epoch !== epochRef.current) return;
         const next = parseProfileResponse(data);
+        // 刷新成功：优先用响应中的 account/accounts（含清除后的 identityDrift），
+        // 响应未携带时按「刷新成功且身份一致」清除本地漂移标记，绝不因失败清除。
+        const currentAccount = accountRef.current;
+        const fromResponse = extractAccountFromProfileResponse(data, id);
+        let nextAccount: AccountSummary | null = fromResponse;
+        if (fromResponse && currentAccount && currentAccount.id === id) {
+          nextAccount = { ...currentAccount, ...fromResponse };
+        }
+        if (!nextAccount && currentAccount && currentAccount.id === id) {
+          nextAccount = {
+            ...currentAccount,
+            identityDrift: false,
+            identityDriftFields: [],
+            identityVerifiedAt: Date.now(),
+          };
+        }
+        if (nextAccount) {
+          setAccountOverride(nextAccount);
+          onAccountUpdatedRef.current?.(nextAccount);
+        }
         if (next) {
           profileRef.current = next;
           setProfile(next);
@@ -224,6 +249,7 @@ export function AccountProfileModal({
       profileRef.current = null;
       refreshFlightRef.current = null;
       setProfile(null);
+      setAccountOverride(null);
       setLoading(false);
       setRefreshing(false);
       setError('');
@@ -236,6 +262,7 @@ export function AccountProfileModal({
     refreshFlightRef.current = null;
     usageFlightRef.current = false;
     setProfile(null);
+    setAccountOverride(null);
     setLoading(true);
     setRefreshing(false);
     setError('');
@@ -293,20 +320,33 @@ export function AccountProfileModal({
     }
   };
 
-  const enterprise = isEnterpriseAccount(profile);
+  const activeAccount = accountOverride && accountOverride.id === accountId ? accountOverride : account;
+  const enterprise = isEnterpriseAccount(profile) || isEnterpriseAccount(activeAccount);
   const displayName = profileDisplayName(
     profile,
-    account?.label,
-    account?.userNickname || account?.userName || account?.userId,
+    activeAccount?.label,
+    activeAccount?.userNickname || activeAccount?.userName || activeAccount?.userId,
   );
   const typeKey = profileAccountTypeKey(profile);
   const identities = buildProfileIdentities(profile);
-  const usageState = profileUsageStatus(usage);
+  const drift = hasIdentityDrift(activeAccount);
+  const driftFieldsText = identityDriftFieldText(activeAccount);
+  const usageState = enterprise ? enterpriseUsageStatus(usage) : profileUsageStatus(usage);
+  const enterpriseCredits = enterprise && isEnterpriseUsage(usage) ? usage?.credits : null;
   const expiry = usage?.credits ? computeExpirySummary(usage) : null;
   const hasProfile = !!profile;
   const busy = loading || refreshing;
-  const usageButtonLabel =
-    usageState === 'loaded' ? '刷新余额' : usageState === 'error' ? '重试查询余额' : '查询余额';
+  const usageButtonLabel = enterprise
+    ? usageState === 'loaded'
+      ? '刷新企业积分'
+      : usageState === 'error'
+        ? '重试查询企业积分'
+        : '查询企业积分'
+    : usageState === 'loaded'
+      ? '刷新余额'
+      : usageState === 'error'
+        ? '重试查询余额'
+        : '查询余额';
 
   return (
     <Modal
@@ -314,11 +354,34 @@ export function AccountProfileModal({
       onClose={onClose}
       id="profileModal"
       titleId="profileTitle"
-      title={`用户画像 · ${account?.label || accountId || ''}`}
+      title={`用户画像 · ${activeAccount?.label || accountId || ''}`}
       subtitle="展示 WorkBuddy 账号资料、身份与登录安全状态；所有敏感信息均为脱敏值。"
       maxWidth="max-w-2xl"
     >
       <div className="space-y-3.5 text-xs min-w-0 max-w-full">
+        {drift && (
+          <div
+            id="profileIdentityDrift"
+            role="alert"
+            aria-label={`身份漂移警告：${driftFieldsText}`}
+            title={identityDriftTitle(activeAccount)}
+            className="ds-surface-2 p-3 text-[11px] leading-relaxed text-[var(--warn)] border-l-2 border-[var(--warn)] flex items-start gap-2"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="min-w-0 space-y-1">
+              <div className="font-medium text-xs">
+                身份漂移警告：账号身份信息与 WorkBuddy 资料不一致
+              </div>
+              <div className="break-words text-[var(--fg-2)]">
+                漂移字段（仅技术标识，不含原值）：
+                <span className="ds-mono break-all">{driftFieldsText}</span>
+              </div>
+              <div className="break-words text-[var(--fg-2)]">
+                已暂停该账号自动选号。请重新登录该账号，或点击「刷新资料」重新核对 WorkBuddy 资料；刷新成功且身份一致后此标记会自动清除。
+              </div>
+            </div>
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 flex-wrap min-w-0">
             {hasProfile && (
@@ -426,7 +489,10 @@ export function AccountProfileModal({
         {profile && (
           <div className="space-y-3.5 min-w-0 max-w-full">
             <div className="ds-surface-2 p-3.5 flex items-start gap-3 min-w-0">
-              <ProfileAvatar src={profile.avatarUrl} name={displayName} />
+              <ProfileAvatar
+                name={displayName}
+                hasAvatar={profileHasAvatar(profile, activeAccount)}
+              />
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="ds-heading text-base text-[var(--fg)] break-all">
@@ -440,10 +506,10 @@ export function AccountProfileModal({
                   {profile.isFirstLogin === true && <StatusBadge tone="warn">首次登录</StatusBadge>}
                 </div>
                 <div className="text-[11px] text-[var(--fg-3)] leading-relaxed break-words">
-                  昵称：{profile.nickname?.trim() || account?.userNickname || account?.userName || '未提供'}
+                  昵称：{profile.nickname?.trim() || activeAccount?.userNickname || activeAccount?.userName || '未提供'}
                 </div>
                 <div className="text-[11px] text-[var(--fg-3)] leading-relaxed break-words">
-                  备注：{account?.label || '未提供'} · 站点：{siteLabel(account?.site)} · 产品：
+                  备注：{activeAccount?.label || '未提供'} · 站点：{siteLabel(activeAccount?.site)} · 产品：
                   {productLabel(product)}
                 </div>
               </div>
@@ -535,7 +601,7 @@ export function AccountProfileModal({
             </ProfileSection>
 
             {enterprise ? (
-              <section id="profileEnterpriseCredits" className="ds-surface-2 p-3.5 space-y-1.5 min-w-0">
+              <section id="profileEnterpriseCredits" className="ds-surface-2 p-3.5 space-y-2 min-w-0">
                 <h4 className="text-xs font-medium text-[var(--fg)] m-0 flex items-center gap-1.5">
                   <CreditCard className="w-3.5 h-3.5 text-[var(--fg-3)]" />
                   资源摘要
@@ -543,10 +609,89 @@ export function AccountProfileModal({
                 <p className="text-xs text-[var(--fg-2)] m-0 leading-relaxed break-words">
                   {ENTERPRISE_CREDITS_NOTE}
                 </p>
-                <p className="text-[11px] text-[var(--fg-3)] m-0 leading-relaxed break-words">
-                  企业账号不展示消费者个人积分、套餐余量或签到状态，避免误显示为 0；相关额度请以
-                  WorkBuddy 官方为准。
-                </p>
+                <div className="space-y-2 min-w-0">
+                  {usageState === 'loaded' && enterpriseCredits ? (
+                    <>
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="text-[var(--fg-2)]">企业积分</span>
+                        <span className="ds-mono font-medium text-[var(--fg)]">
+                          {enterpriseCredits.unlimited
+                            ? '不限量'
+                            : `${enterpriseCredits.remaining ?? '-'} / ${enterpriseCredits.total ?? '-'}`}
+                        </span>
+                        {enterpriseCredits.used != null && (
+                          <span className="ds-mono text-[11px] text-[var(--fg-3)]">
+                            已用 {enterpriseCredits.used}
+                          </span>
+                        )}
+                        {enterpriseCredits.display && (
+                          <span className="text-[11px] text-[var(--fg-3)] break-words">
+                            {enterpriseCredits.display}
+                          </span>
+                        )}
+                      </div>
+                      {Array.isArray(enterpriseCredits.packages) &&
+                        enterpriseCredits.packages.length > 0 && (
+                          <ul className="space-y-1.5 m-0 p-0 list-none">
+                            {enterpriseCredits.packages.map((pkg, index) => (
+                              <li
+                                key={index}
+                                className="rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] min-w-0"
+                              >
+                                <span className="text-[var(--fg)] break-all min-w-0">
+                                  {pkg.packageName || '企业积分'}
+                                </span>
+                                <span className="ds-mono text-[var(--fg-2)]">
+                                  {pkg.unlimited
+                                    ? '不限量'
+                                    : `${pkg.remaining ?? '-'} / ${pkg.total ?? '-'}`}
+                                </span>
+                                {pkg.used != null && (
+                                  <span className="ds-mono text-[var(--fg-3)]">
+                                    已用 {pkg.used}
+                                  </span>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      <p className="text-[11px] text-[var(--fg-3)] m-0 leading-relaxed break-words">
+                        企业账号不展示消费者个人积分、签到或成长状态，避免误显示为 0；相关额度请以
+                        WorkBuddy 官方为准。
+                      </p>
+                    </>
+                  ) : usageState === 'error' ? (
+                    <p
+                      role="alert"
+                      className="text-xs text-[var(--err)] m-0 leading-relaxed break-words"
+                    >
+                      企业积分查询失败：{usage?.error || '未知错误'}
+                    </p>
+                  ) : (
+                    <p className="text-xs text-[var(--fg-3)] m-0 leading-relaxed break-words">
+                      {ENTERPRISE_CREDITS_FALLBACK}。点击「{usageButtonLabel}」通过企业积分接口获取；
+                      查询失败会显示错误，不会显示 0 或消费者积分。
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-[var(--fg-3)]">
+                      {usageState === 'loaded'
+                        ? `已加载账号 ${accountId} 的企业积分快照`
+                        : '尚未加载企业积分快照'}
+                    </span>
+                    <Button
+                      id="btnProfileFetchUsage"
+                      variant="ghost"
+                      size="xs"
+                      loading={usageBusy}
+                      disabled={usageBusy}
+                      title={ENTERPRISE_CREDITS_TITLE}
+                      onClick={() => void handleFetchUsage()}
+                    >
+                      {usageButtonLabel}
+                    </Button>
+                  </div>
+                </div>
               </section>
             ) : (
               <ProfileSection
@@ -608,8 +753,8 @@ export function AccountProfileModal({
                   ) : (
                     <p className="text-xs text-[var(--fg-3)] m-0 leading-relaxed break-words">
                       资源数据尚未加载
-                      {account?.quotaRemaining != null
-                        ? `（记录值：${account.quotaRemaining}，尚未确认套餐明细）`
+                      {activeAccount?.quotaRemaining != null
+                        ? `（记录值：${activeAccount?.quotaRemaining}，尚未确认套餐明细）`
                         : ''}
                       。点击「${usageButtonLabel}」通过现有余额接口获取。
                     </p>
@@ -638,6 +783,14 @@ export function AccountProfileModal({
                 <Info className="w-3.5 h-3.5 shrink-0" />
                 <span>资料更新时间：{formatProfileTime(profile.fetchedAt)}</span>
               </div>
+              {activeAccount?.identityVerifiedAt != null && (
+                <div className="flex items-center gap-1.5 text-[var(--fg-2)]">
+                  <Info className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    身份核验时间：{formatProfileTime(activeAccount.identityVerifiedAt)}
+                  </span>
+                </div>
+              )}
               <p className="m-0 break-words">{PROFILE_PRIVACY_NOTE}</p>
             </div>
           </div>

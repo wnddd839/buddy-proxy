@@ -85,7 +85,24 @@ func siteLabelForEmptyNote(site string) string {
 	return "国内"
 }
 
+func enterpriseCheckinUnsupportedMessage() string {
+	return "企业账号无消费者签到"
+}
+
+func enterpriseCheckinResult(account accounts.Account) CheckinResult {
+	return CheckinResult{
+		AccountID: account.ID,
+		Label:     account.Label,
+		Site:      config.NormalizeSite(account.Site),
+		Supported: false,
+		Message:   enterpriseCheckinUnsupportedMessage(),
+	}
+}
+
 func FetchCheckinActivity(ctx context.Context, client *provider.Client, account accounts.Account, cfg config.Config) (CheckinActivity, string, error) {
+	if IsEnterpriseAccount(account) {
+		return CheckinActivity{}, "", fmt.Errorf("%s", enterpriseCheckinUnsupportedMessage())
+	}
 	ctx, cancel := withCheckinTimeout(ctx)
 	defer cancel()
 
@@ -119,6 +136,11 @@ func DailyCheckinForAccount(ctx context.Context, client *provider.Client, accoun
 		AccountID: account.ID,
 		Label:     account.Label,
 		Site:      normalizedSite,
+	}
+	if IsEnterpriseAccount(account) {
+		result.Supported = false
+		result.Message = enterpriseCheckinUnsupportedMessage()
+		return result
 	}
 
 	activity, statusEndpoint, err := FetchCheckinActivity(ctx, client, account, cfg)
@@ -206,17 +228,32 @@ func RunPoolCheckin(ctx context.Context, client *provider.Client, store accounts
 		poolSite = "global"
 	}
 
-	eligible := eligibleCheckinAccounts(store, poolSite)
+	candidates := siteEligibleAccounts(store, poolSite)
+	personalCount := 0
+	for _, account := range candidates {
+		if !IsEnterpriseAccount(account) {
+			personalCount++
+		}
+	}
 	out := CheckinBatchResult{
 		OK:       true,
 		PoolSite: poolSite,
 		Note:     CheckinNoteForSite(poolSite),
 	}
 
-	batchCtx, batchCancel := context.WithTimeout(ctx, checkinBatchTimeout(len(eligible)))
+	batchCtx := ctx
+	batchCancel := func() {}
+	if personalCount > 0 {
+		batchCtx, batchCancel = context.WithTimeout(ctx, checkinBatchTimeout(personalCount))
+	}
 	defer batchCancel()
 
-	for _, account := range eligible {
+	for _, account := range candidates {
+		if IsEnterpriseAccount(account) {
+			// 企业成员没有消费者签到：不发起任何上游请求，直接记为不支持。
+			out.add(enterpriseCheckinResult(account))
+			continue
+		}
 		if batchCtx.Err() != nil {
 			// Batch deadline exhausted: these accounts were never attempted.
 			// Counted as skipped (not failed), but the batch is still a failure.
@@ -255,6 +292,10 @@ func RunAccountCheckin(ctx context.Context, client *provider.Client, store accou
 	}
 	site := config.NormalizeSite(strutil.First(account.Site, cfg.Site, "domestic"))
 	out := CheckinBatchResult{OK: true, PoolSite: site, Note: CheckinNoteForSite(site)}
+	if IsEnterpriseAccount(*account) {
+		out.add(enterpriseCheckinResult(*account))
+		return out, nil
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, checkinRequestTimeout)
 	defer cancel()
 	out.add(DailyCheckinForAccount(reqCtx, client, *account, cfg))
@@ -295,6 +336,18 @@ func (b *CheckinBatchResult) addUnattempted(account accounts.Account, message st
 }
 
 func eligibleCheckinAccounts(store accounts.Store, poolSite string) []accounts.Account {
+	all := siteEligibleAccounts(store, poolSite)
+	out := make([]accounts.Account, 0, len(all))
+	for _, account := range all {
+		if IsEnterpriseAccount(account) {
+			continue
+		}
+		out = append(out, account)
+	}
+	return out
+}
+
+func siteEligibleAccounts(store accounts.Store, poolSite string) []accounts.Account {
 	poolSite = config.NormalizeSite(poolSite)
 	out := make([]accounts.Account, 0, len(store.Accounts))
 	for _, account := range store.Accounts {

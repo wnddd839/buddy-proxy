@@ -50,6 +50,9 @@ func (t *scriptedImageTransport) RoundTrip(req *http.Request) (*http.Response, e
 		t.refreshCalls++
 		return jsonResponse(req, http.StatusOK, header, `{"code":0,"data":{"accessToken":"token-new","refreshToken":"rt-new","expiresIn":3600}}`)
 	}
+	if strings.Contains(path, "/v2/plugin/accounts") || strings.Contains(path, "/v2/plugin/account") {
+		return jsonResponse(req, http.StatusOK, header, `{"code":0,"data":{"accounts":[{"uid":"u-test","nickname":"Test"}]}}`)
+	}
 
 	t.imageCalls = append(t.imageCalls, token)
 	t.imagePaths = append(t.imagePaths, path)

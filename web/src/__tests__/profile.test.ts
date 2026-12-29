@@ -12,9 +12,17 @@ import {
   currentOneIdLabel,
   deployStatusLabel,
   ENTERPRISE_CREDITS_NOTE,
+  ENTERPRISE_CREDITS_FALLBACK,
+  enterpriseUsageStatus,
+  extractAccountFromProfileResponse,
   formatProfileTime,
+  hasIdentityDrift,
+  identityDriftAriaLabel,
+  identityDriftFieldText,
+  identityDriftTitle,
   identityTypeLabel,
   isEnterpriseAccount,
+  isEnterpriseUsage,
   loginMethodLabel,
   maskedText,
   normalizeAccountProfile,
@@ -23,7 +31,9 @@ import {
   profileAccountTypeKey,
   profileAvatarInitial,
   profileDisplayName,
+  profileHasAvatar,
   profileUsageStatus,
+  sanitizeIdentityDriftFields,
   wecomStatusLabel,
 } from '@/lib/profile';
 import { ProfileAvatar } from '@/components/profile/AccountProfileModal';
@@ -33,6 +43,8 @@ const src = (p: string) => readFileSync(join(here, '..', p), 'utf8');
 const pool = src('pages/PoolPage.tsx');
 const profileModal = src('components/profile/AccountProfileModal.tsx');
 const modal = src('components/ui/Modal.tsx');
+const apiTypes = src('types/api.ts');
+const profileLib = src('lib/profile.ts');
 
 describe('用户画像映射与未知状态', () => {
   it('账号类型使用中性中文映射，未知类型原样显示', () => {
@@ -119,7 +131,7 @@ describe('用户画像脱敏与隐私', () => {
         uid: 'u-1',
         nickname: '小明',
         preferredName: '小明（企业）',
-        avatarUrl: 'javascript:alert(1)',
+        hasAvatar: true,
         phoneMasked: '138****0000',
         emailMasked: 'a***@example.com',
         phone: '13800000000',
@@ -159,6 +171,7 @@ describe('用户画像脱敏与隐私', () => {
     expect(profile?.phoneMasked).toBe('138****0000');
     expect(profile?.emailMasked).toBe('a***@example.com');
     expect(profile?.isEnterprise).toBe(true);
+    expect(profile?.hasAvatar).toBe(true);
     expect(profile?.hasWechat).toBe(true);
     expect(profile?.areaInfoComplete).toBe(true);
     expect(profile?.identities?.[0]).toEqual({
@@ -179,6 +192,8 @@ describe('用户画像脱敏与隐私', () => {
       'uinMasked',
       'accessToken',
       'password',
+      'avatar',
+      'avatarUrl',
     ]) {
       expect(Object.prototype.hasOwnProperty.call(obj, rawKey), rawKey).toBe(false);
     }
@@ -197,6 +212,20 @@ describe('用户画像脱敏与隐私', () => {
       nickname: '直接',
     });
     expect(parseProfileResponse({ nickname: '扁平' })).toEqual({ nickname: '扁平' });
+  });
+
+  it('hasAvatar 仅保留布尔标记，不保留/不接受外部头像 URL', () => {
+    const withFlag = parseProfileResponse({ profile: { nickname: 'A', hasAvatar: true } });
+    expect(withFlag?.hasAvatar).toBe(true);
+    const falseFlag = parseProfileResponse({ profile: { nickname: 'B', hasAvatar: 0 } });
+    expect(falseFlag?.hasAvatar).toBe(false);
+    const rawAvatar = parseProfileResponse({
+      profile: { nickname: 'C', avatarUrl: 'https://cdn.example/a.png?token=SIGNED' },
+    });
+    expect(rawAvatar).toEqual({ nickname: 'C' });
+    expect(profileHasAvatar({ hasAvatar: true }, null)).toBe(true);
+    expect(profileHasAvatar({ hasAvatar: false }, { id: 'a', enabled: true, hasCredentials: true, hasAvatar: true })).toBe(true);
+    expect(profileHasAvatar({ hasAvatar: false }, null)).toBe(false);
   });
 
   it('normalizeAccountProfile 拒绝非对象/空对象并丢弃 uinMasked', () => {
@@ -227,30 +256,24 @@ describe('用户画像脱敏与隐私', () => {
     expect(profileDisplayName(null, '', '')).toBe('未命名用户');
   });
 
-  it('头像首字母与安全 URL 回退', () => {
+  it('头像统一首字母回退：不加载外部图片，hasAvatar 仅作标记', () => {
     expect(profileAvatarInitial('张三')).toBe('张');
     expect(profileAvatarInitial('  alice')).toBe('A');
     expect(profileAvatarInitial('')).toBe('?');
     const fallback = renderToStaticMarkup(
-      createElement(ProfileAvatar, { src: 'javascript:alert(1)', name: '张三' }),
+      createElement(ProfileAvatar, { name: '张三' }),
     );
     expect(fallback).not.toContain('<img');
     expect(fallback).toContain('张');
     expect(fallback).toContain('头像（回退首字母）');
-    const httpFallback = renderToStaticMarkup(
-      createElement(ProfileAvatar, { src: 'data:image/svg+xml,<svg/>', name: '李四' }),
+    expect(fallback).toContain('data-has-avatar="false"');
+    const hasAvatar = renderToStaticMarkup(
+      createElement(ProfileAvatar, { name: '李四', hasAvatar: true }),
     );
-    expect(httpFallback).not.toContain('<img');
-    expect(httpFallback).toContain('李');
-    const safe = renderToStaticMarkup(
-      createElement(ProfileAvatar, {
-        src: 'https://cdn.example.com/avatar.png',
-        name: '王五',
-      }),
-    );
-    expect(safe).toContain('<img');
-    expect(safe).toContain('src="https://cdn.example.com/avatar.png"');
-    expect(safe.toLowerCase()).toContain('referrerpolicy="no-referrer"');
+    expect(hasAvatar).not.toContain('<img');
+    expect(hasAvatar).toContain('李');
+    expect(hasAvatar).toContain('data-has-avatar="true"');
+    expect(hasAvatar).toContain('上游有头像但不加载外部图片');
   });
 
   it('资料时间兼容毫秒/秒/ISO，无效显示破折号', () => {
@@ -261,6 +284,100 @@ describe('用户画像脱敏与隐私', () => {
     expect(formatProfileTime(ms)).toBe(new Date(ms).toLocaleString());
     expect(formatProfileTime(Math.floor(ms / 1000))).toBe(new Date(ms).toLocaleString());
     expect(formatProfileTime(new Date(ms).toISOString())).toBe(new Date(ms).toLocaleString());
+  });
+
+  it('身份漂移字段仅保留安全技术标识，不泄露原值', () => {
+    expect(sanitizeIdentityDriftFields(['uid', 'type', 'enterpriseId'])).toEqual([
+      'uid',
+      'type',
+      'enterpriseId',
+    ]);
+    expect(
+      sanitizeIdentityDriftFields([
+        'uid',
+        'uid',
+        'alice@example.com',
+        '13800130000',
+        'type<script>',
+        'a/b',
+        '',
+        123,
+        'departmentFullName',
+      ]),
+    ).toEqual(['uid', 'departmentFullName']);
+    expect(sanitizeIdentityDriftFields('uid')).toEqual([]);
+    expect(sanitizeIdentityDriftFields(null)).toEqual([]);
+
+    expect(hasIdentityDrift({ identityDrift: true, identityDriftFields: ['uid'] })).toBe(true);
+    expect(hasIdentityDrift({ identityDrift: false, identityDriftFields: ['type'] })).toBe(true);
+    expect(hasIdentityDrift({ identityDrift: false, identityDriftFields: [] })).toBe(false);
+    expect(hasIdentityDrift(null)).toBe(false);
+    expect(identityDriftFieldText({ identityDriftFields: ['uid', 'type'] })).toBe('uid、type');
+    expect(identityDriftFieldText({ identityDriftFields: [] })).toBe('未知字段');
+    expect(identityDriftTitle({ identityDriftFields: ['uid'] })).toContain('uid');
+    expect(identityDriftTitle({ identityDriftFields: ['uid'] })).toContain('重新登录');
+    expect(identityDriftAriaLabel('账号A', { identityDriftFields: ['type'] })).toBe(
+      '身份漂移 账号A：type',
+    );
+  });
+
+  it('刷新响应提取 account/accounts 更新摘要（含 data 信封与字段清洗）', () => {
+    const base = {
+      ok: true,
+      profile: { nickname: '小明' },
+      account: {
+        id: 'a1',
+        enabled: true,
+        hasCredentials: true,
+        identityDrift: false,
+        identityDriftFields: [],
+        identityVerifiedAt: 123456,
+        hasAvatar: false,
+      },
+    };
+    expect(extractAccountFromProfileResponse(base, 'a1')).toMatchObject({
+      id: 'a1',
+      identityDrift: false,
+      identityDriftFields: [],
+      identityVerifiedAt: 123456,
+      hasAvatar: false,
+    });
+    expect(extractAccountFromProfileResponse(base, 'other')).toBeNull();
+    expect(extractAccountFromProfileResponse({ accounts: [{ id: 'b1' }, { id: 'a1' }] }, 'a1')).toMatchObject({
+      id: 'a1',
+      identityDrift: false,
+    });
+    expect(
+      extractAccountFromProfileResponse(
+        {
+          data: {
+            accounts: [
+              {
+                id: 'a1',
+                identityDrift: true,
+                identityDriftFields: ['uid', 'alice@example.com'],
+              },
+            ],
+          },
+        },
+        'a1',
+      )?.identityDriftFields,
+    ).toEqual(['uid']);
+    expect(extractAccountFromProfileResponse(null, 'a1')).toBeNull();
+  });
+
+  it('企业 usage 判定需显式 enterprise 标记，消费者积分不算企业积分', () => {
+    expect(isEnterpriseUsage({ enterprise: true })).toBe(true);
+    expect(isEnterpriseUsage({ credits: { enterprise: true } })).toBe(true);
+    expect(isEnterpriseUsage({ credits: { remaining: 10 } })).toBe(false);
+    expect(isEnterpriseUsage(null)).toBe(false);
+    expect(enterpriseUsageStatus(undefined)).toBe('empty');
+    expect(enterpriseUsageStatus({ error: 'boom' })).toBe('error');
+    expect(enterpriseUsageStatus({ credits: { remaining: 10 } })).toBe('empty');
+    expect(enterpriseUsageStatus({ enterprise: true, credits: { enterprise: true, remaining: 0 } })).toBe(
+      'loaded',
+    );
+    expect(ENTERPRISE_CREDITS_FALLBACK).toBe('企业积分未加载/不适用');
   });
 });
 
@@ -340,6 +457,7 @@ describe('用户画像入口与 Modal 可访问性', () => {
     expect(pool).toContain('<AccountProfileModal');
     expect(pool).toContain('usage={profileModalAccount ? usageByAccount[profileModalAccount.id] : undefined}');
     expect(pool).toContain('onFetchAccountUsage={onFetchAccountUsage}');
+    expect(pool).toContain('onAccountUpdated={handleProfileAccountUpdated}');
   });
 
   it('画像 Modal 首开 GET 缓存、无缓存自动 POST refresh、手动刷新与错误保留', () => {
@@ -372,7 +490,7 @@ describe('用户画像入口与 Modal 可访问性', () => {
     expect(profileModal).toContain('正在从 WorkBuddy 拉取用户资料…');
   });
 
-  it('复用现有 Modal 焦点陷阱与 aria 关联，头像经 safeHttpUrl 校验并回退', () => {
+  it('复用现有 Modal 焦点陷阱与 aria 关联，头像不加载外部图片并回退首字母', () => {
     expect(profileModal).toContain('from \'@/components/ui/Modal\'');
     expect(profileModal).toContain('<Modal');
     expect(profileModal).toContain('titleId="profileTitle"');
@@ -383,9 +501,12 @@ describe('用户画像入口与 Modal 可访问性', () => {
     expect(modal).toContain('role="dialog"');
     expect(modal).toContain('aria-modal="true"');
     expect(modal).toContain('aria-labelledby={resolvedTitleId}');
-    expect(profileModal).toContain('safeHttpUrl');
-    expect(profileModal).toContain('onError={() => setFailed(true)}');
+    expect(profileModal).not.toContain('safeHttpUrl');
+    expect(profileModal).not.toContain('<img');
+    expect(profileModal).not.toContain('onError={() => setFailed(true)}');
+    expect(profileModal).toContain('data-has-avatar');
     expect(profileModal).toContain('ProfileAvatar');
+    expect(profileModal).toContain('hasAvatar={profileHasAvatar(profile, activeAccount)}');
   });
 
   it('隐私说明与脱敏展示：不展示原始敏感字段与 uin/uinMasked', () => {
@@ -412,6 +533,51 @@ describe('用户画像入口与 Modal 可访问性', () => {
     expect(profileModal).toContain('企业账号不展示消费者个人积分');
     expect(profileModal).toContain('btnProfileFetchUsage');
     expect(profileModal).toContain('computeExpirySummary');
+    expect(profileModal).toContain('enterpriseUsageStatus');
+    expect(profileModal).toContain('ENTERPRISE_CREDITS_FALLBACK');
+    expect(profileModal).toContain('查询企业积分');
+    expect(profileModal).toContain('企业积分查询失败');
+  });
+
+  it('身份漂移：PoolPage 卡片/紧凑表标记与 Modal 顶部警告、刷新清除', () => {
+    expect(pool).toContain('hasIdentityDrift(a)');
+    expect(pool).toContain('identityDriftTitle(a)');
+    expect(pool).toContain('identityDriftAriaLabel(a.label || a.id, a)');
+    expect(pool).toContain('identityDriftFieldText(a)');
+    expect(pool).toContain('身份漂移 · ');
+    expect(pool).toContain('handleProfileAccountUpdated');
+    expect(pool).toContain('identityDriftFields');
+    expect(pool).toContain('identityVerifiedAt');
+
+    expect(profileModal).toContain('id="profileIdentityDrift"');
+    expect(profileModal).toContain('role="alert"');
+    expect(profileModal).toContain('identityDriftTitle(activeAccount)');
+    expect(profileModal).toContain('identityDriftFieldText(activeAccount)');
+    expect(profileModal).toContain('漂移字段（仅技术标识，不含原值）');
+    expect(profileModal).toContain('重新登录');
+    expect(profileModal).toContain('刷新资料');
+    expect(profileModal).toContain('extractAccountFromProfileResponse');
+    expect(profileModal).toContain('onAccountUpdatedRef.current?.(nextAccount)');
+    expect(profileModal).toContain('identityDrift: false');
+    expect(profileModal).toContain('identityDriftFields: []');
+    // 刷新失败分支不得清除漂移。
+    expect(profileModal).toMatch(/catch \(e: unknown\)[\s\S]*setError\(`刷新用户资料失败/);
+  });
+
+  it('类型与源码契约：移除 avatarUrl，新增 hasAvatar/identityDrift/企业 usage 字段', () => {
+    for (const text of [apiTypes, profileLib, profileModal, pool]) {
+      expect(text).not.toContain('avatarUrl');
+    }
+    expect(profileLib).not.toContain('resolveProfileAvatarUrl');
+    expect(profileLib).toContain('hasAvatar');
+    expect(apiTypes).toContain('hasAvatar?: boolean');
+    expect(apiTypes).toContain('identityDrift?: boolean');
+    expect(apiTypes).toContain('identityDriftFields?: string[]');
+    expect(apiTypes).toContain('identityVerifiedAt?: number');
+    expect(apiTypes).toContain('enterprise?: boolean');
+    expect(apiTypes).toContain('account?: AccountSummary | null');
+    expect(apiTypes).toContain('accounts?: AccountSummary[]');
+    expect(apiTypes).toContain('unlimited?: boolean');
   });
 
   it('390px 移动端布局使用换行/断词避免横向溢出', () => {

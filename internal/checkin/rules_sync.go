@@ -1,6 +1,7 @@
 package checkin
 
 import (
+	"github.com/wnddd839/codebuddy-proxy/internal/billing"
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
 	"github.com/wnddd839/codebuddy-proxy/internal/strutil"
 )
@@ -37,13 +38,15 @@ func (r *Runner) SyncDomesticRules() error {
 	}
 	cfg := r.config()
 	sites := make(map[string]string, len(pool.Accounts))
+	enterprise := make(map[string]bool, len(pool.Accounts))
 	for _, account := range pool.Accounts {
 		sites[account.ID] = config.NormalizeSite(strutil.First(account.Site, cfg.Site, "domestic"))
+		enterprise[account.ID] = billing.IsEnterpriseAccount(account)
 	}
 	changed := false
 	kept := make([]Rule, 0, len(store.Rules))
 	for _, rule := range store.Rules {
-		if site, ok := sites[rule.AccountID]; ok && site != "domestic" {
+		if site, ok := sites[rule.AccountID]; ok && (site != "domestic" || enterprise[rule.AccountID]) {
 			changed = true
 			continue
 		}
@@ -55,7 +58,7 @@ func (r *Runner) SyncDomesticRules() error {
 		existing[rule.AccountID] = struct{}{}
 	}
 	for _, account := range pool.Accounts {
-		if sites[account.ID] != "domestic" {
+		if sites[account.ID] != "domestic" || enterprise[account.ID] {
 			continue
 		}
 		if _, ok := existing[account.ID]; ok {

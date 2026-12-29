@@ -67,12 +67,16 @@ func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Requ
 	}
 	fetched, err := s.Svc.FetchAccountProfile(r.Context(), selected)
 	if err != nil {
+		if isProfileUIDMismatch(err) {
+			_, _, _ = s.Svc.Pool.RecordIdentityDrift(selected.ID, []string{"uid"}, "manual profile refresh uid mismatch")
+		}
 		s.writeProfileRefreshError(w, selected, err)
 		return
 	}
 	saved, store, err := s.Svc.Pool.ApplyProfile(selected.ID, fetched)
 	if err != nil {
 		if errors.Is(err, accounts.ErrProfileIdentityMismatch) {
+			_, _, _ = s.Svc.Pool.RecordIdentityDrift(selected.ID, []string{"uid"}, "manual profile refresh uid mismatch")
 			s.writeProfileRefreshError(w, selected, &profile.Error{
 				Code:       profile.CodeIdentityMismatch,
 				HTTPStatus: http.StatusConflict,

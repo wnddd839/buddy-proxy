@@ -263,8 +263,15 @@ func AccountFromTokenData(token *TokenData, site, label string) accounts.Account
 		bearer = strings.TrimSpace(token.AccessToken)
 	}
 	claims := DecodeJWT(bearer)
-	userID := strutil.First(fmt.Sprint(claims["email"]), fmt.Sprint(claims["preferred_username"]), fmt.Sprint(claims["sub"]))
-	userName := strutil.First(fmt.Sprint(claims["name"]), fmt.Sprint(claims["preferred_username"]), fmt.Sprint(claims["email"]), userID)
+	// Never derive identity/display fields from email or preferred_username:
+	// only the non-PII JWT sub and nickname/name claims are eligible, and the
+	// label falls back to the product name.
+	userID := strutil.First(accounts.SanitizeIdentityValue(fmt.Sprint(claims["sub"])))
+	nickname := strutil.First(
+		accounts.SanitizeIdentityValue(fmt.Sprint(claims["nickname"])),
+		accounts.SanitizeIdentityValue(fmt.Sprint(claims["name"])),
+	)
+	userName := nickname
 	loggedIn := true
 	createdAt := time.Now().Unix()
 	expiresAt := int64(0)
@@ -274,7 +281,7 @@ func AccountFromTokenData(token *TokenData, site, label string) accounts.Account
 		expiresAt = exp * 1000
 	}
 	return accounts.CreateAccount(accounts.Account{
-		Label:          strutil.First(label, userName, userID, "CodeBuddy"),
+		Label:          strutil.First(accounts.SanitizeIdentityValue(label), "CodeBuddy"),
 		Enabled:        true,
 		Source:         "cli_credential",
 		Site:           config.NormalizeSite(site),
@@ -287,7 +294,7 @@ func AccountFromTokenData(token *TokenData, site, label string) accounts.Account
 			LoggedIn:     new(loggedIn),
 			UserID:       userID,
 			UserName:     userName,
-			UserNickname: strutil.First(fmt.Sprint(claims["nickname"]), fmt.Sprint(claims["name"])),
+			UserNickname: nickname,
 			AuthMode:     "cli_oauth",
 		},
 	})

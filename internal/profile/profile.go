@@ -48,14 +48,13 @@ func (e *Error) Error() string {
 
 const (
 	maxResponseBytes = 4 << 20
-	defaultTimeout   = 15 * time.Second
+	defaultTimeout   = 9 * time.Second
 )
 
 // Identity is the safe, sanitized projection of one WorkBuddy identity.
 type Identity struct {
 	UID                      string `json:"uid,omitempty"`
 	Nickname                 string `json:"nickname,omitempty"`
-	AvatarURL                string `json:"avatarUrl,omitempty"`
 	HasAvatar                bool   `json:"hasAvatar"`
 	Type                     string `json:"type,omitempty"`
 	AccountType              string `json:"accountType,omitempty"`
@@ -101,12 +100,44 @@ type Profile struct {
 }
 
 func (p *Profile) UnmarshalJSON(data []byte) error {
-	type alias Profile
+	// Tolerate legacy persisted profiles that still carry an avatarUrl field:
+	// the URL itself is discarded and only presence is kept.
+	type identityJSON struct {
+		Identity
+		LegacyAvatarURL string `json:"avatarUrl"`
+	}
+	type alias struct {
+		FetchedAt int64 `json:"fetchedAt"`
+		Identity
+		LegacyAvatarURL string         `json:"avatarUrl"`
+		Identities      []identityJSON `json:"identities,omitempty"`
+		Accounts        []identityJSON `json:"accounts,omitempty"`
+	}
 	var a alias
 	if err := json.Unmarshal(data, &a); err != nil {
 		return err
 	}
-	*p = Profile(a)
+	top := a.Identity
+	if !top.HasAvatar && strings.TrimSpace(a.LegacyAvatarURL) != "" {
+		top.HasAvatar = true
+	}
+	identities := make([]Identity, 0, len(a.Identities))
+	for _, item := range a.Identities {
+		id := item.Identity
+		if !id.HasAvatar && strings.TrimSpace(item.LegacyAvatarURL) != "" {
+			id.HasAvatar = true
+		}
+		identities = append(identities, id)
+	}
+	accounts := make([]Identity, 0, len(a.Accounts))
+	for _, item := range a.Accounts {
+		id := item.Identity
+		if !id.HasAvatar && strings.TrimSpace(item.LegacyAvatarURL) != "" {
+			id.HasAvatar = true
+		}
+		accounts = append(accounts, id)
+	}
+	*p = Profile{FetchedAt: a.FetchedAt, Identity: top, Identities: identities, Accounts: accounts}
 	if len(p.Identities) == 0 && len(p.Accounts) > 0 {
 		p.Identities = cloneIdentities(p.Accounts)
 	}
@@ -151,8 +182,6 @@ func Normalize(p *Profile) *Profile {
 		out.Accounts = cloneIdentities(out.Identities)
 	}
 	sanitize := func(id *Identity) {
-		id.AvatarURL = safeAvatarURL(id.AvatarURL)
-		id.HasAvatar = id.AvatarURL != ""
 		id.IsEnterprise = strings.TrimSpace(id.EnterpriseID) != ""
 	}
 	for i := range out.Identities {
@@ -202,7 +231,6 @@ func MergeIdentity(old, fresh Identity) Identity {
 	}
 	mergeString(&out.UID, fresh.UID, "uid")
 	mergeString(&out.Nickname, fresh.Nickname, "nickname")
-	mergeString(&out.AvatarURL, fresh.AvatarURL, "avatarUrl")
 	mergeString(&out.Type, fresh.Type, "type")
 	mergeString(&out.AccountType, fresh.AccountType, "accountType")
 	mergeString(&out.EnterpriseID, fresh.EnterpriseID, "enterpriseId")
@@ -229,7 +257,7 @@ func MergeIdentity(old, fresh Identity) Identity {
 	mergeBool(&out.IsCurrentOneIDPersonal, fresh.IsCurrentOneIDPersonal, "isCurrentOneIdPersonal")
 	mergeBool(&out.IsFirstLogin, fresh.IsFirstLogin, "isFirstLogin")
 	mergeBool(&out.LogOutEnable, fresh.LogOutEnable, "logOutEnable")
-	mergeBool(&out.HasAvatar, fresh.HasAvatar, "avatarUrl")
+	mergeBool(&out.HasAvatar, fresh.HasAvatar, "hasAvatar")
 	mergeBool(&out.HasWechat, fresh.HasWechat, "wechatOpenId")
 	mergeBool(&out.HasMP, fresh.HasMP, "mpOpenId")
 	mergeBool(&out.HasOneID, fresh.HasOneID, "oneidAccountId")
@@ -516,6 +544,46 @@ func cnNeedsFallback(body []byte) bool {
 }
 
 func fetchOnce(ctx context.Context, client *http.Client, req FetchRequest, base, path, bearer string, domestic bool) ([]byte, error) {
+	// GET profile lookups are idempotent: retry at most once on 429/5xx or
+	// transport errors. Context cancellation/deadline aborts immediately.
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		body, err := fetchOnceAttempt(ctx, client, req, base, path, bearer, domestic)
+		if err == nil {
+			return body, nil
+		}
+		lastErr = err
+		if attempt == 1 || ctx.Err() != nil || !retryableProfileError(err) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+func retryableProfileError(err error) bool {
+	if err == nil {
+		return false
+	}
+	pe, ok := err.(*Error)
+	if !ok {
+		return false
+	}
+	switch pe.Code {
+	case CodeUpstreamHTTP:
+		switch pe.HTTPStatus {
+		case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+		return false
+	case CodeInvalidResponse:
+		return strings.Contains(strings.ToLower(pe.Message), "request failed") ||
+			strings.Contains(strings.ToLower(pe.Message), "response read failed")
+	default:
+		return false
+	}
+}
+
+func fetchOnceAttempt(ctx context.Context, client *http.Client, req FetchRequest, base, path, bearer string, domestic bool) ([]byte, error) {
 	endpoint := joinProfileURL(base, path)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -823,10 +891,20 @@ func parseIdentity(row map[string]any) Identity {
 	setText(&id.UID, "uid", []string{"uid"})
 	setText(&id.Nickname, "nickname", []string{"nickname"})
 	if rawAvatar, ok := lookup(row, []string{"avatarUrl"}, []string{"avatar"}); ok {
-		if safe := safeAvatarURL(asText(rawAvatar)); safe != "" {
-			id.present["avatarUrl"] = true
-			id.AvatarURL = safe
-			id.HasAvatar = true
+		if rawAvatar != nil {
+			has := strings.TrimSpace(asText(rawAvatar)) != ""
+			if !has {
+				switch v := rawAvatar.(type) {
+				case map[string]any:
+					has = len(v) > 0
+				case []any:
+					has = len(v) > 0
+				}
+			}
+			if has {
+				id.present["hasAvatar"] = true
+				id.HasAvatar = true
+			}
 		}
 	}
 	setText(&id.Type, "type", []string{"type"})
@@ -1068,31 +1146,6 @@ func maskEmail(raw string) string {
 		return "***"
 	}
 	return string(local[:1]) + "***@" + domain
-}
-
-func safeAvatarURL(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || len(raw) > 2048 || containsControl(raw) || strings.ContainsAny(raw, " \t\r\n") {
-		return ""
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return ""
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return ""
-	}
-	if u.User != nil {
-		return ""
-	}
-	// Signed avatar URLs may carry credentials in query/fragment; never
-	// persist or return those parts.
-	u.RawQuery = ""
-	u.ForceQuery = false
-	u.Fragment = ""
-	u.RawFragment = ""
-	return u.String()
 }
 
 // IsWorkBuddyUID reports whether value has the canonical 36-character UUID

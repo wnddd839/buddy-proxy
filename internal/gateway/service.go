@@ -25,6 +25,7 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/modelroute"
 	"github.com/wnddd839/codebuddy-proxy/internal/models"
 	"github.com/wnddd839/codebuddy-proxy/internal/oauth"
+	"github.com/wnddd839/codebuddy-proxy/internal/profile"
 	"github.com/wnddd839/codebuddy-proxy/internal/provider"
 	"github.com/wnddd839/codebuddy-proxy/internal/sessionpin"
 	"github.com/wnddd839/codebuddy-proxy/internal/strutil"
@@ -524,6 +525,9 @@ type CompleteOptions struct {
 	// FoldedRetry 表示已经因 11128 降级过一次；置位后强制 fold，防止无限重试。
 	FoldedRetry      bool
 	sameAccountRetry bool
+	// explicitAccount 记录调用方是否显式指定了账号（而非池内自动选号或会话软钉）。
+	explicitAccount    bool
+	explicitAccountSet bool
 	// SystemOutcome 非空时由 CompleteFromPool 回填实际 system 形态（keep / fold / degraded）。
 	SystemOutcome *SystemPromptOutcome
 	// deferredRoute 是 mode=onExhausted 的整条路由链：先按源站点原模型跑，
@@ -541,11 +545,13 @@ type ImageOptions struct {
 	AccountID string
 	// RequestID 是本次代理请求的 ID，透传给 Pool.Select 供决策日志配对。
 	// 没有它的话，出图请求的 selection 记录 requestId 为空，无法与 request 配对。
-	RequestID    string
-	FixedAccount bool
-	ExcludeIDs   []string
-	RefreshRetry bool
-	RetryDepth   int
+	RequestID          string
+	FixedAccount       bool
+	ExcludeIDs         []string
+	RefreshRetry       bool
+	RetryDepth         int
+	explicitAccount    bool
+	explicitAccountSet bool
 }
 
 // ImageResult is a pooled upstream image response plus the account that served it.
@@ -583,7 +589,7 @@ func (s *Service) chatOptionsFromAccount(account accounts.Account, opts Complete
 		Reasoning:           opts.Reasoning,
 		Thinking:            opts.Thinking,
 		BearerToken:         account.BearerToken,
-		UserID:              account.AuthStatus.UserID,
+		UserID:              accounts.AccountEffectiveUserID(account),
 		BaseURL:             baseURL,
 		Site:                site,
 		Product:             product,
@@ -775,6 +781,10 @@ func SessionPinKey(session, site string) string {
 
 func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (CompleteResult, error) {
 	opts.Model = strutil.First(opts.Model, "auto")
+	if !opts.explicitAccountSet {
+		opts.explicitAccount = opts.AccountID != ""
+		opts.explicitAccountSet = true
+	}
 	// 模式只在首次进入时快照一次，沿所有递归重试沿用：管理员在请求进行中
 	// 切换模式不改变本次请求实际发出的形态，事件归因与降级判定都以它为准。
 	if opts.systemMode == "" {
@@ -929,6 +939,22 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 	selection, err = s.refreshSelected(ctx, selection, false)
 	if err != nil {
 		return CompleteResult{}, err
+	}
+	if selection.Account.IdentityGuard.DriftAt > 0 {
+		driftedID := selection.Account.ID
+		fields := selection.Account.IdentityGuard.DriftFields
+		if opts.FixedAccount || opts.explicitAccount {
+			return CompleteResult{}, driftError(driftedID, fields)
+		}
+		s.Log.Warn("account identity drift detected after token refresh; skipping account",
+			"accountId", driftedID, "fields", joinDriftFields(fields), "site", site)
+		if pinKey != "" {
+			s.Pins.Forget(pinKey)
+		}
+		opts.ExcludeIDs = append(append([]string{}, opts.ExcludeIDs...), driftedID)
+		opts.AccountID = ""
+		opts.RetryDepth++
+		return s.CompleteFromPool(ctx, opts)
 	}
 	account := selection.Account
 	if selection.BypassedCooldown {
@@ -1167,6 +1193,11 @@ func MergeRefreshedToken(existing accounts.Account, token *oauth.TokenData) acco
 	updated.EnterpriseID = existing.EnterpriseID
 	updated.TenantID = existing.TenantID
 	updated.DepartmentFullName = existing.DepartmentFullName
+	updated.Domain = strutil.First(updated.Domain, existing.Domain)
+	updated.Label = existing.Label
+	updated.Profile = profile.Clone(existing.Profile)
+	updated.IdentityGuard = existing.IdentityGuard
+	updated.IdentityGuard.DriftFields = append([]string(nil), existing.IdentityGuard.DriftFields...)
 	updated.CreatedAt = existing.CreatedAt
 	updated.SuccessRequests = existing.SuccessRequests
 	updated.FailedRequests = existing.FailedRequests
@@ -1211,6 +1242,11 @@ func (s *Service) refreshSelected(ctx context.Context, selection accounts.Select
 	}
 	selection.Account = saved
 	s.Log.Info("codebuddy oauth credential refreshed", "accountId", saved.ID, "site", saved.Site)
+	if verified, _, verifyErr := s.VerifyRefreshedIdentity(ctx, saved); verifyErr != nil {
+		s.Log.Warn("codebuddy identity verification failed after token refresh", "accountId", saved.ID, "error", verifyErr.Error())
+	} else {
+		selection.Account = verified
+	}
 	return selection, nil
 }
 
@@ -1481,6 +1517,9 @@ func (s *Service) listQuotaRefreshCandidates(exclude []string, site string, incl
 		if !account.Enabled || !accounts.HasCredentials(account) {
 			continue
 		}
+		if account.IdentityGuard.DriftAt > 0 {
+			continue
+		}
 		if site != "" && config.NormalizeSite(account.Site) != site {
 			continue
 		}
@@ -1567,6 +1606,7 @@ const adminUsageRefreshTimeout = 15 * time.Second
 // PoolUsageItem 是管理台「刷新状态」拉回来的单账号上游额度。
 type PoolUsageItem struct {
 	OK               bool               `json:"ok"`
+	Enterprise       bool               `json:"enterprise,omitempty"`
 	AccountID        string             `json:"accountId"`
 	Site             string             `json:"site,omitempty"`
 	Credits          billing.Credits    `json:"credits,omitzero"`
@@ -1611,6 +1651,7 @@ func (s *Service) RefreshPoolUsage(ctx context.Context, site string) []PoolUsage
 			}
 			items[i] = PoolUsageItem{
 				OK:               usage.OK,
+				Enterprise:       usage.Enterprise,
 				AccountID:        account.ID,
 				Site:             usage.Site,
 				Credits:          usage.Credits,
@@ -1753,7 +1794,7 @@ func (s *Service) listModelsForSite(ctx context.Context, activeSite string, fres
 			BaseURL:             baseURL,
 			InternetEnvironment: internet,
 			BearerToken:         account.BearerToken,
-			UserID:              account.AuthStatus.UserID,
+			UserID:              accounts.AccountEffectiveUserID(account),
 			EnterpriseID:        account.EnterpriseID,
 			TenantID:            account.TenantID,
 			DepartmentFullName:  account.DepartmentFullName,
@@ -2217,6 +2258,11 @@ func (s *Service) PollOAuth(ctx context.Context, publicOrigin string) (map[strin
 		saved, store, err := s.Pool.Upsert(account)
 		if err != nil {
 			return nil, err
+		}
+		// Best-effort profile fetch after OAuth login: failures never block login.
+		saved = s.refreshOAuthProfileBestEffort(ctx, saved)
+		if freshStore, readErr := s.Pool.Read(); readErr == nil {
+			store = freshStore
 		}
 		s.mu.Lock()
 		s.oauth.Status = "success"

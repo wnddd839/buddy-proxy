@@ -122,8 +122,11 @@ func TestAdminProfileRefreshSuccessPersistsAndSanitizes(t *testing.T) {
 	if !ok {
 		t.Fatalf("profile missing: %v", body)
 	}
-	if prof["uid"] != "u-1" || prof["nickname"] != "管理员" || prof["phoneMasked"] != "138****0000" || prof["emailMasked"] != "a***@example.com" || prof["hasWechat"] != true || prof["hasMP"] != true || prof["hasOneID"] != true || prof["hasSSO"] != true || prof["hasIDP"] != true || prof["isEnterprise"] != true || prof["avatarUrl"] != "https://cdn.example/avatar.png" || prof["hasAvatar"] != true {
+	if prof["uid"] != "u-1" || prof["nickname"] != "管理员" || prof["phoneMasked"] != "138****0000" || prof["emailMasked"] != "a***@example.com" || prof["hasWechat"] != true || prof["hasMP"] != true || prof["hasOneID"] != true || prof["hasSSO"] != true || prof["hasIDP"] != true || prof["isEnterprise"] != true || prof["hasAvatar"] != true {
 		t.Fatalf("profile=%v", prof)
+	}
+	if _, exists := prof["avatarUrl"]; exists {
+		t.Fatalf("profile must not expose avatarUrl: %v", prof)
 	}
 	respText := rec.Body.String()
 	for _, secret := range []string{"tok-admin-secret", "13800130000", "alice@example.com", "oid-secret", "uniq-secret", "wx-secret", "mp-secret", "99887766", "uinMasked", "SIGNED-AVATAR-TOKEN"} {
@@ -390,7 +393,7 @@ func TestAdminProfileRefreshCNEndpointAndMultiIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	cnProf := body["profile"].(map[string]any)
-	if cnProf["uid"] != "u-cn" || cnProf["nickname"] != "国内" || cnProf["enterpriseName"] != "国内企业" || cnProf["avatarUrl"] != "https://cdn.example/cn.png" || cnProf["current"] != true {
+	if cnProf["uid"] != "u-cn" || cnProf["nickname"] != "国内" || cnProf["enterpriseName"] != "国内企业" || cnProf["hasAvatar"] != true || cnProf["current"] != true {
 		t.Fatalf("body=%v", body)
 	}
 	cnIDs, ok := cnProf["identities"].([]any)
@@ -419,7 +422,7 @@ func TestAdminProfileRefreshCNEndpointAndMultiIdentity(t *testing.T) {
 		t.Fatalf("list status=%d", listRec.Code)
 	}
 	listText := listRec.Body.String()
-	for _, want := range []string{"profileFetchedAt", "accountType", "enterpriseName", "avatarUrl"} {
+	for _, want := range []string{"profileFetchedAt", "accountType", "enterpriseName", "hasAvatar", "identityDrift", "identityVerifiedAt"} {
 		if !strings.Contains(listText, want) {
 			t.Errorf("accounts summary missing %s: %s", want, listText)
 		}

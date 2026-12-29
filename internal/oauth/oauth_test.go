@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"encoding/base64"
 	"testing"
 	"time"
 
@@ -50,6 +51,40 @@ func TestDecodeJWTAndAccountFromTokenData(t *testing.T) {
 	}
 	if acc.AuthStatus.UserID == "" {
 		t.Fatal("expected user id from jwt")
+	}
+	if acc.AuthStatus.UserID != "u1" || acc.AuthStatus.UserName != "Ada" || acc.AuthStatus.UserNickname != "Ada" || acc.Label != "L" {
+		t.Fatalf("identity/label = %+v label=%q", acc.AuthStatus, acc.Label)
+	}
+}
+
+func TestAccountFromTokenDataNeverUsesEmailOrPreferredUsername(t *testing.T) {
+	makeToken := func(claims string) string {
+		payload := base64.RawURLEncoding.EncodeToString([]byte(claims))
+		return "header." + payload + ".sig"
+	}
+	// Only email/preferred_username claims: all identity/display fields stay empty.
+	acc := AccountFromTokenData(&TokenData{BearerToken: makeToken(`{"email":"user@example.com","preferred_username":"login_name"}`)}, "global", "")
+	if acc.AuthStatus.UserID != "" || acc.AuthStatus.UserName != "" || acc.AuthStatus.UserNickname != "" || acc.Label != "CodeBuddy" {
+		t.Fatalf("PII leaked into identity: %+v label=%q", acc.AuthStatus, acc.Label)
+	}
+	// Email/phone-shaped sub is rejected too.
+	acc = AccountFromTokenData(&TokenData{BearerToken: makeToken(`{"sub":"13800130000","email":"user@example.com"}`)}, "global", "")
+	if acc.AuthStatus.UserID != "" || acc.Label != "CodeBuddy" {
+		t.Fatalf("phone sub leaked: %+v label=%q", acc.AuthStatus, acc.Label)
+	}
+	acc = AccountFromTokenData(&TokenData{BearerToken: makeToken(`{"sub":"user@example.com"}`)}, "global", "")
+	if acc.AuthStatus.UserID != "" {
+		t.Fatalf("email sub leaked: %+v", acc.AuthStatus)
+	}
+	// sub + nickname + name are allowed; explicit label is preserved when non-PII.
+	acc = AccountFromTokenData(&TokenData{BearerToken: makeToken(`{"sub":"u-1","nickname":"小昵称","name":"全名"}`)}, "global", "Custom")
+	if acc.AuthStatus.UserID != "u-1" || acc.AuthStatus.UserName != "小昵称" || acc.AuthStatus.UserNickname != "小昵称" || acc.Label != "Custom" {
+		t.Fatalf("valid claims/label = %+v label=%q", acc.AuthStatus, acc.Label)
+	}
+	// PII label argument is rejected with CodeBuddy fallback.
+	acc = AccountFromTokenData(&TokenData{BearerToken: makeToken(`{"sub":"u-1"}`)}, "global", "user@example.com")
+	if acc.Label != "CodeBuddy" {
+		t.Fatalf("PII label = %q", acc.Label)
 	}
 }
 

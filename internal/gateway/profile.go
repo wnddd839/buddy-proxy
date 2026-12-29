@@ -26,10 +26,7 @@ func (s *Service) FetchAccountProfile(ctx context.Context, account accounts.Acco
 	apiEndpoint := strings.TrimSpace(account.APIEndpoint)
 	client := s.RefreshHTTPFor(account)
 	bearer := strutil.First(account.BearerToken, account.APIKey)
-	userID := strings.TrimSpace(account.AuthStatus.UserID)
-	if account.Profile != nil && strings.TrimSpace(account.Profile.UID) != "" {
-		userID = strings.TrimSpace(account.Profile.UID)
-	}
+	userID := accounts.AccountEffectiveUserID(account)
 	return profile.Fetch(ctx, profile.FetchRequest{
 		Site:                site,
 		InternetEnvironment: strutil.First(account.InternetEnvironment, cfg.InternetEnvironment),

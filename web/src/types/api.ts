@@ -10,6 +10,8 @@ export interface CreditPackage {
   total?: number | null;
   used?: number | null;
   expiresAt?: number;
+  /** 企业积分套餐可能标记不限量（后端 limit = -1）。 */
+  unlimited?: boolean;
 }
 
 export interface CreditsInfo {
@@ -20,6 +22,8 @@ export interface CreditsInfo {
   display?: string;
   label?: string;
   packages?: CreditPackage[];
+  /** 企业积分资源标记（企业账号不再走消费者资源）。 */
+  enterprise?: boolean;
 }
 
 export interface AccountUsageItem {
@@ -27,6 +31,8 @@ export interface AccountUsageItem {
   ok?: boolean;
   error?: string;
   credits?: CreditsInfo;
+  /** 本次 usage 来自企业积分接口。 */
+  enterprise?: boolean;
   officialUsageUrl?: string;
   notify?: { level?: 'good' | 'warn' | 'bad'; message?: string };
   quota?: { checkedAt?: number };
@@ -46,7 +52,8 @@ export interface AccountSummary {
   /** 兼容旧字段/画像类型；企业判定见 isEnterpriseAccount。 */
   type?: string;
   enterpriseName?: string;
-  avatarUrl?: string;
+  /** 仅表示上游存在头像；图片不再由前端外部加载，统一首字母回退。 */
+  hasAvatar?: boolean;
   nickname?: string;
   isEnterprise?: boolean;
   userName?: string;
@@ -69,6 +76,11 @@ export interface AccountSummary {
   checkinCount48h?: number;
   checkinNextAt?: number;
   checkinLastError?: string;
+  /** 身份漂移：自动选号已跳过该账号，等待重新登录/刷新资料核对。 */
+  identityDrift?: boolean;
+  /** 仅字段名（技术标识），绝不携带原始值。 */
+  identityDriftFields?: string[];
+  identityVerifiedAt?: number;
 }
 
 export interface AccountsPayload {
@@ -547,7 +559,8 @@ export interface AccountProfile {
   uid?: string;
   nickname?: string;
   preferredName?: string;
-  avatarUrl?: string;
+  /** 上游头像存在性标记；前端不加载外部图片，统一首字母回退。 */
+  hasAvatar?: boolean;
   phoneMasked?: string;
   emailMasked?: string;
   type?: string;
@@ -585,4 +598,7 @@ export interface AccountProfileResponse {
   cached?: boolean;
   fetchedAt?: number | string | null;
   error?: string;
+  /** 刷新成功时返回更新后的账号摘要（身份漂移已清除/更新）。 */
+  account?: AccountSummary | null;
+  accounts?: AccountSummary[];
 }

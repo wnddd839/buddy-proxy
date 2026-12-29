@@ -202,6 +202,9 @@ func fetchGrowthData(ctx context.Context, client *provider.Client, account accou
 }
 
 func FetchGrowthStreak(ctx context.Context, client *provider.Client, account accounts.Account, cfg config.Config) (GrowthStreak, error) {
+	if IsEnterpriseAccount(account) {
+		return GrowthStreak{}, fmt.Errorf("企业账号无消费者成长任务")
+	}
 	data, err := fetchGrowthData(ctx, client, account, cfg, "/activity/growth/streak")
 	if err != nil {
 		return GrowthStreak{}, err
@@ -229,6 +232,9 @@ func FetchGrowthStreak(ctx context.Context, client *provider.Client, account acc
 }
 
 func FetchGrowthToday(ctx context.Context, client *provider.Client, account accounts.Account, cfg config.Config) (GrowthToday, error) {
+	if IsEnterpriseAccount(account) {
+		return GrowthToday{}, fmt.Errorf("企业账号无消费者成长任务")
+	}
 	data, err := fetchGrowthData(ctx, client, account, cfg, "/activity/growth/heatmap")
 	if err != nil {
 		return GrowthToday{}, err
@@ -251,6 +257,9 @@ func FetchGrowthToday(ctx context.Context, client *provider.Client, account acco
 }
 
 func RedeemGrowthTier(ctx context.Context, client *provider.Client, account accounts.Account, cfg config.Config, tier string) (GrowthRedeemResult, error) {
+	if IsEnterpriseAccount(account) {
+		return GrowthRedeemResult{}, fmt.Errorf("企业账号无消费者成长任务")
+	}
 	base := growthBaseURL(account, cfg)
 	headers, err := growthHeaders(account, base)
 	if err != nil {
@@ -310,6 +319,9 @@ func sleepGrowthVerify(ctx context.Context, d time.Duration) bool {
 
 // ActivateGrowthToday 通过控制台 ACP 会话点亮今日活跃；已活跃不发会话。
 func ActivateGrowthToday(ctx context.Context, client *provider.Client, account accounts.Account, cfg config.Config, model string) GrowthActivateResult {
+	if IsEnterpriseAccount(account) {
+		return GrowthActivateResult{Status: "unsupported", Reason: "企业账号无消费者成长任务"}
+	}
 	site := growthSite(account, cfg)
 	base := growthBaseURL(account, cfg)
 	bearer := growthBearer(account)

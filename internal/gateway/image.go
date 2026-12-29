@@ -14,6 +14,10 @@ import (
 // ImageFromPool 选号并调用出图接口；鉴权失败可刷新同号一次，临时故障可换号。
 // 固定账号 Key 禁止换号；普通出图请求不使用会话钉号。
 func (s *Service) ImageFromPool(ctx context.Context, opts ImageOptions) (ImageResult, error) {
+	if !opts.explicitAccountSet {
+		opts.explicitAccount = opts.AccountID != ""
+		opts.explicitAccountSet = true
+	}
 	if opts.FixedAccount && opts.AccountID == "" {
 		return ImageResult{}, errors.New("固定账号请求缺少账号约束")
 	}
@@ -44,6 +48,19 @@ func (s *Service) ImageFromPool(ctx context.Context, opts ImageOptions) (ImageRe
 	selection, err = s.refreshSelected(ctx, selection, false)
 	if err != nil {
 		return ImageResult{}, err
+	}
+	if selection.Account.IdentityGuard.DriftAt > 0 {
+		driftedID := selection.Account.ID
+		fields := selection.Account.IdentityGuard.DriftFields
+		if opts.FixedAccount || opts.explicitAccount {
+			return ImageResult{}, driftError(driftedID, fields)
+		}
+		s.Log.Warn("account identity drift detected after token refresh; skipping account",
+			"accountId", driftedID, "fields", joinDriftFields(fields), "site", site)
+		opts.ExcludeIDs = append(append([]string{}, opts.ExcludeIDs...), driftedID)
+		opts.AccountID = ""
+		opts.RetryDepth++
+		return s.ImageFromPool(ctx, opts)
 	}
 	account := selection.Account
 	chatOpts := s.chatOptionsFromAccount(account, CompleteOptions{Model: opts.Model, UpstreamModel: upstreamModel, Site: site})

@@ -9,7 +9,10 @@ import {
   consumerCreditLevel,
   ENTERPRISE_BALANCE_LABEL,
   ENTERPRISE_BALANCE_TITLE,
+  enterpriseUsageStatus,
+  hasIdentityDrift,
   isEnterpriseAccount,
+  isEnterpriseUsage,
   sortAccountsByConsumerCredits,
   summarizePoolAccountCounts,
 } from '@/lib/profile';
@@ -56,7 +59,7 @@ describe('企业账号余额/积分展示 helper', () => {
     expect(isEnterpriseAccount(null)).toBe(false);
   });
 
-  it('企业账号即使缓存 quotaRemaining=0 / credits=0 也显示「企业账号 / 不适用」', () => {
+  it('企业账号无企业积分数据时显示「企业积分未加载/不适用」，不显示缓存 quotaRemaining=0', () => {
     const ent = account({ id: 'e', isEnterprise: true, quotaRemaining: 0 });
     const withZeroUsage = usage('e', {
       credits: { remaining: 0, total: 100, unlimited: false },
@@ -69,14 +72,107 @@ describe('企业账号余额/积分展示 helper', () => {
       tableTotal: '',
       cardValue: ENTERPRISE_BALANCE_LABEL,
     });
-    expect(ENTERPRISE_BALANCE_LABEL).toBe('企业账号 / 不适用');
+    expect(ENTERPRISE_BALANCE_LABEL).toBe('企业积分未加载/不适用');
     expect(display.tableRemaining).not.toContain('0');
     expect(display.cardValue).not.toContain('0');
     expect(accountConsumerCreditDisplay(ent, undefined).kind).toBe('enterprise');
-    expect(accountConsumerCreditDisplay(ent, usage('e', { error: 'boom' })).kind).toBe(
-      'enterprise',
+    // 消费者积分（无 enterprise 标记）不能当企业积分展示。
+    expect(accountConsumerCreditDisplay(ent, withZeroUsage).tableRemaining).toBe(
+      ENTERPRISE_BALANCE_LABEL,
     );
-    expect(ENTERPRISE_BALANCE_TITLE).toContain('个人积分/余额不适用');
+    expect(accountConsumerCreditDisplay(ent, usage('e', { error: 'boom' }))).toMatchObject({
+      kind: 'enterprise-error',
+      tableRemaining: '查询失败',
+      cardValue: '查询失败',
+    });
+    expect(ENTERPRISE_BALANCE_TITLE).toContain('个人积分/签到不适用');
+    expect(ENTERPRISE_BALANCE_TITLE).toContain('企业积分');
+  });
+
+  it('企业 usage（enterprise/credits.enterprise）展示企业积分，含不限量与已用', () => {
+    const ent = account({ id: 'e', isEnterprise: true, quotaRemaining: 0 });
+    const loaded = usage('e', {
+      enterprise: true,
+      credits: {
+        enterprise: true,
+        remaining: 120,
+        total: 500,
+        used: 380,
+        packages: [{ packageName: '企业积分', remaining: 120, total: 500, used: 380 }],
+      },
+    });
+    expect(isEnterpriseUsage(loaded)).toBe(true);
+    expect(enterpriseUsageStatus(loaded)).toBe('loaded');
+    expect(accountConsumerCreditDisplay(ent, loaded)).toMatchObject({
+      applicable: true,
+      kind: 'enterprise-loaded',
+      remaining: 120,
+      total: 500,
+      unlimited: false,
+      tableRemaining: '120',
+      tableTotal: ' / 500',
+      cardValue: '120 / 500',
+    });
+
+    const unlimited = usage('e', {
+      enterprise: true,
+      credits: {
+        enterprise: true,
+        unlimited: true,
+        remaining: 0,
+        total: 0,
+        packages: [{ packageName: '企业积分', unlimited: true }],
+      },
+    });
+    expect(accountConsumerCreditDisplay(ent, unlimited)).toMatchObject({
+      kind: 'enterprise-loaded',
+      unlimited: true,
+      tableRemaining: '不限量',
+      tableTotal: '',
+      cardValue: '不限量',
+    });
+
+    const pkgUnlimited = usage('e', {
+      credits: {
+        enterprise: true,
+        remaining: null,
+        total: null,
+        packages: [{ packageName: '企业积分', unlimited: true }],
+      },
+    });
+    expect(accountConsumerCreditDisplay(ent, pkgUnlimited)).toMatchObject({
+      kind: 'enterprise-loaded',
+      unlimited: true,
+      tableRemaining: '不限量',
+    });
+  });
+
+  it('企业积分查询失败显示错误，即使带缓存/零值也不显示 0；未加载显示固定回退文案', () => {
+    const ent = account({ id: 'e', isEnterprise: true, quotaRemaining: 0 });
+    const failed = usage('e', {
+      error: 'enterprise timeout',
+      enterprise: true,
+      credits: { enterprise: true, remaining: 0, total: 0, unlimited: false },
+    });
+    const display = accountConsumerCreditDisplay(ent, failed);
+    expect(display).toMatchObject({
+      kind: 'enterprise-error',
+      tableRemaining: '查询失败',
+      tableTotal: '',
+      cardValue: '查询失败',
+    });
+    expect(display.tableRemaining).not.toBe('0');
+    expect(display.cardValue).not.toContain('0');
+
+    const consumerCreditsForEnterprise = usage('e', {
+      credits: { remaining: 88, total: 100 },
+    });
+    expect(isEnterpriseUsage(consumerCreditsForEnterprise)).toBe(false);
+    expect(accountConsumerCreditDisplay(ent, consumerCreditsForEnterprise)).toMatchObject({
+      kind: 'enterprise',
+      tableRemaining: ENTERPRISE_BALANCE_LABEL,
+    });
+    expect(accountConsumerCreditDisplay(ent, consumerCreditsForEnterprise).cardValue).not.toContain('88');
   });
 
   it('个人账号保持原有余额/缓存/错误/未加载展示语义', () => {
@@ -280,6 +376,19 @@ describe('号池汇总与排序排除企业账号', () => {
       sortAccountsByConsumerCredits(accounts, usageMap, 'credits-desc').map((a) => a.id),
     ).toEqual(['high', 'low', 'ent']);
   });
+
+  it('身份漂移账号标记为问题账号，字段名经清洗不含敏感原值', () => {
+    const drift = account({
+      id: 'drift',
+      accountType: 'personal',
+      identityDrift: true,
+      identityDriftFields: ['uid', 'alice@example.com'],
+    });
+    expect(hasIdentityDrift(drift)).toBe(true);
+    const counts = summarizePoolAccountCounts([drift], {}, NOW);
+    expect(counts.issue).toBe(1);
+    expect(counts.ok).toBe(0);
+  });
 });
 
 describe('PoolPage 企业账号资源展示接入', () => {
@@ -295,20 +404,24 @@ describe('PoolPage 企业账号资源展示接入', () => {
     expect(pool).not.toContain('computeCreditLevel(usage)');
   });
 
-  it('表格与卡片对企业账号显示「企业账号 / 不适用」并禁用余额/签到触发', () => {
+  it('表格与卡片对企业账号显示企业积分（未加载/失败/已加载），允许查询企业积分但签到不适用', () => {
     expect(pool).toContain('ENTERPRISE_BALANCE_LABEL');
     expect(pool).toContain('ENTERPRISE_BALANCE_TITLE');
+    expect(pool).toContain('ENTERPRISE_CREDITS_TITLE');
     expect(pool).toContain("号池总剩余 Credits");
     expect(pool).toContain('不含企业账号');
     expect(pool).toMatch(/personalEnabled === 0 && counts\.enterprise > 0[\s\S]*?'不适用'/);
     expect(pool).toContain('disabled={!!busyAction || enterprise}');
-    expect(pool).toContain('title={enterprise ? ENTERPRISE_BALANCE_TITLE : undefined}');
-    expect(pool).toContain('企业账号余额不适用');
+    expect(pool).toContain('title={enterprise ? ENTERPRISE_CREDITS_TITLE : undefined}');
+    expect(pool).toContain('查询企业积分');
+    expect(pool).toContain('刷新企业积分');
+    expect(pool).toContain('企业积分查询失败');
+    expect(pool).toContain('enterpriseUsageStatus(usage)');
+    expect(pool).toContain("creditDisplay.kind === 'enterprise-loaded'");
+    expect(pool).not.toContain('企业账号余额不适用');
+    expect(pool).not.toContain('余额不适用');
     expect(pool).toContain('企业账号签到不适用');
     expect(pool).toContain('企业账号无消费者签到，不适用');
-    expect(pool).toContain('企业账号，个人积分/余额不适用');
-    expect(pool).toContain("enterprise ? '余额不适用'");
-    expect(pool).toContain("enterprise ? '不适用'");
   });
 
   it('企业账号隐藏卡片进度条/套餐明细，且个人 usage 触发路径跳过企业账号', () => {

@@ -151,3 +151,47 @@ func TestInferSiteFromDomain(t *testing.T) {
 		}
 	}
 }
+
+func TestParseNeverWritesEmailOrPhoneIntoIdentity(t *testing.T) {
+	// Explicit email/phone-shaped uid/nickname are dropped; JWT email/preferred_username ignored.
+	token := fakeJWT(map[string]any{"email": "user@example.com", "preferred_username": "login_name"})
+	raw, _ := json.Marshal([]map[string]any{{
+		"uid": "13800130000", "nickname": "user@example.com", "access_token": token,
+	}})
+	got, err := Parse(raw, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := got[0]
+	if acc.AuthStatus.UserID != "" || acc.AuthStatus.UserName != "" || acc.AuthStatus.UserNickname != "" {
+		t.Fatalf("PII persisted into identity: %+v", acc.AuthStatus)
+	}
+	if strings.Contains(acc.Label, "13800130000") || strings.Contains(acc.Label, "user@example.com") || strings.Contains(acc.Label, "login_name") {
+		t.Fatalf("PII leaked into label: %q", acc.Label)
+	}
+	if !strings.HasPrefix(acc.Label, "CodeBuddy ") {
+		t.Fatalf("default label = %q", acc.Label)
+	}
+	// Gesture: non-PII JWT sub/nickname fill fields when explicit values are absent.
+	token2 := fakeJWT(map[string]any{"sub": "sub-1", "nickname": "昵称", "email": "user@example.com"})
+	raw2, _ := json.Marshal([]map[string]any{{"access_token": token2}})
+	got2, err := Parse(raw2, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc2 := got2[0]
+	if acc2.AuthStatus.UserID != "sub-1" || acc2.AuthStatus.UserName != "昵称" || acc2.AuthStatus.UserNickname != "昵称" || acc2.Label != "昵称" {
+		t.Fatalf("jwt sub/nickname = %+v label=%q", acc2.AuthStatus, acc2.Label)
+	}
+	// Explicit non-PII uid/nickname are retained.
+	raw3, _ := json.Marshal([]map[string]any{{
+		"uid": "explicit-uid", "nickname": "显式昵称", "access_token": token2,
+	}})
+	got3, err := Parse(raw3, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got3[0].AuthStatus.UserID != "explicit-uid" || got3[0].AuthStatus.UserName != "显式昵称" || got3[0].Label != "显式昵称" {
+		t.Fatalf("explicit uid/nickname not retained: %+v label=%q", got3[0].AuthStatus, got3[0].Label)
+	}
+}

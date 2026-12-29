@@ -1111,6 +1111,9 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 	case path == "/direct-admin/api/codebuddy/accounts/import" && r.Method == http.MethodPost:
 		s.handleAccountsImport(w, r)
 		return
+	case path == "/direct-admin/api/codebuddy/accounts/backfill-profiles" && r.Method == http.MethodPost:
+		s.handleAccountsBackfillProfiles(w, r)
+		return
 	// Batch check-in for enabled accounts. Defaults to the active pool site so the
 	// button follows CODEBUDDY_SITE; optional body {"site":"domestic"} overrides it.
 	case path == "/direct-admin/api/codebuddy/checkin" && r.Method == http.MethodPost:
@@ -1652,6 +1655,7 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 		}
 		payload := map[string]any{
 			"ok":               usage.OK,
+			"enterprise":       usage.Enterprise,
 			"provider":         usage.Provider,
 			"accountId":        usage.AccountID,
 			"site":             usage.Site,
@@ -1699,6 +1703,14 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 		if err != nil {
 			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
+		}
+		if verified, verifyStore, verifyErr := s.Svc.VerifyRefreshedIdentity(r.Context(), saved); verifyErr != nil {
+			s.Svc.Log.Warn("codebuddy identity verification failed after admin refresh", "accountId", saved.ID, "error", verifyErr.Error())
+		} else {
+			saved = verified
+			if len(verifyStore.Accounts) > 0 {
+				store = verifyStore
+			}
 		}
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
 			"ok":       true,

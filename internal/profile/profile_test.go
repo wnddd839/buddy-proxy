@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -102,8 +103,11 @@ func TestFetchCNPrimaryAccountsMultiIdentityHeadersMaskingAndSanitization(t *tes
 	if p.FetchedAt != 1700000000000 {
 		t.Errorf("FetchedAt = %d", p.FetchedAt)
 	}
-	if p.UID != "u-1" || p.Nickname != "小明" || p.AvatarURL != "https://cdn.example/a.png" || !p.HasAvatar {
+	if p.UID != "u-1" || p.Nickname != "小明" || !p.HasAvatar {
 		t.Errorf("identity = %+v", p.Identity)
+	}
+	if strings.Contains(p.Identities[0].Nickname, "SIGNED-SECRET") || strings.Contains(mustJSON(t, p), "SIGNED-SECRET") || strings.Contains(mustJSON(t, p), "avatarUrl") {
+		t.Errorf("profile leaked avatar url: %s", mustJSON(t, p))
 	}
 	if p.EnterpriseID != "1234567890123456789" || p.EnterpriseName != "腾讯" || !p.IsEnterprise {
 		t.Errorf("enterprise fields = id:%q name:%q isEnt:%v", p.EnterpriseID, p.EnterpriseName, p.IsEnterprise)
@@ -240,7 +244,7 @@ func TestParseFlatAndMergeKeepsUnknownFields(t *testing.T) {
 	if second.Nickname != "旧昵称" || second.EmailMasked != "o***@example.com" || second.PhoneMasked != "138****0000" {
 		t.Errorf("empty/null overwrote old fields: %+v", second.Identity)
 	}
-	if second.IDP != "wecom" || !second.HasIDP || !second.HasOneID || second.DepartmentFullName != "老部门" || second.AvatarURL != "https://cdn/a.png" {
+	if second.IDP != "wecom" || !second.HasIDP || !second.HasOneID || second.DepartmentFullName != "老部门" || !second.HasAvatar {
 		t.Errorf("unknown fields overwrote old: %+v", second.Identity)
 	}
 	if second.IsAdmin || !second.IsCreator {
@@ -603,21 +607,78 @@ func TestMaskPhoneLengths(t *testing.T) {
 	}
 }
 
-func TestSafeAvatarURL(t *testing.T) {
-	good := map[string]string{
-		"https://cdn.example/a.png":                   "https://cdn.example/a.png",
-		"http://cdn.example/a.png?x=1#frag":           "http://cdn.example/a.png",
-		"https://cdn.example/a.png?token=SIGNED#frag": "https://cdn.example/a.png",
-	}
-	for raw, want := range good {
-		if got := safeAvatarURL(raw); got != want {
-			t.Errorf("safeAvatarURL(%q) = %q want %q", raw, got, want)
+func TestAvatarPresenceOnlyAndLegacyJSONTolerated(t *testing.T) {
+	for _, raw := range []string{"https://cdn.example/a.png", "https://cdn.example/a.png?token=SIGNED#frag", "//cdn.example/a", "x"} {
+		p, err := Parse([]byte(`{"uid":"u-1","avatarUrl":`+strconv.Quote(raw)+`}`), FetchRequest{UserID: "u-1"}, false)
+		if err != nil {
+			t.Fatalf("Parse avatar %q: %v", raw, err)
+		}
+		if !p.HasAvatar {
+			t.Errorf("non-empty raw avatar %q should set HasAvatar", raw)
+		}
+		if strings.Contains(mustJSON(t, p), "avatarUrl") {
+			t.Errorf("avatar URL must not be persisted/returned: %s", mustJSON(t, p))
 		}
 	}
-	bad := []string{"javascript:alert(1)", "data:image/png;base64,abc", "https://user:pass@cdn.example/a.png", "//cdn.example/a", "", "https://cdn.example/a b.png"}
-	for _, raw := range bad {
-		if got := safeAvatarURL(raw); got != "" {
-			t.Errorf("safeAvatarURL(%q) = %q want empty", raw, got)
-		}
+	p, err := Parse([]byte(`{"uid":"u-1","avatarUrl":""}`), FetchRequest{UserID: "u-1"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.HasAvatar {
+		t.Errorf("empty avatar should not set HasAvatar")
+	}
+	// Legacy persisted JSON with avatarUrl still decodes and derives presence only.
+	var legacy Profile
+	if err := json.Unmarshal([]byte(`{"uid":"u-1","avatarUrl":"https://cdn.example/old.png?token=OLD"}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if !legacy.HasAvatar || strings.Contains(mustJSON(t, legacy), "avatarUrl") || strings.Contains(mustJSON(t, legacy), "OLD") {
+		t.Fatalf("legacy profile avatar handling = %+v", legacy.Identity)
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestFetchRetriesOnceOnRetryableGETFailures(t *testing.T) {
+	valid := `{"code":0,"data":{"accounts":[{"uid":"u-1","nickname":"重试成功"}]}}`
+	for _, tc := range []struct {
+		name      string
+		first     func() (*http.Response, error)
+		site      string
+		wantCalls int
+		wantErr   bool
+	}{
+		{"429-then-ok", func() (*http.Response, error) { return response(429, `{}`), nil }, "global", 2, false},
+		{"503-then-ok", func() (*http.Response, error) { return response(503, `{}`), nil }, "global", 2, false},
+		{"timeout-then-ok", func() (*http.Response, error) { return nil, errors.New("request timeout") }, "global", 2, false},
+		{"500-twice", func() (*http.Response, error) { return response(500, `{}`), nil }, "global", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client := testClient(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 || tc.wantErr {
+					return tc.first()
+				}
+				return response(200, valid), nil
+			})
+			p, err := Fetch(context.Background(), FetchRequest{Site: tc.site, BearerToken: "tok", UserID: "u-1", HTTPClient: client})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err=%v wantErr=%v", err, tc.wantErr)
+			}
+			if calls != tc.wantCalls {
+				t.Fatalf("calls=%d want %d", calls, tc.wantCalls)
+			}
+			if !tc.wantErr && p.Nickname != "重试成功" {
+				t.Fatalf("profile=%+v", p.Identity)
+			}
+		})
 	}
 }

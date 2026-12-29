@@ -117,6 +117,15 @@ type AuthStatus struct {
 	AuthMode     string `json:"authMode,omitempty"`
 }
 
+// IdentityGuard records the outcome of WorkBuddy identity verification for
+// an account. DriftFields only contains field names (never raw values).
+type IdentityGuard struct {
+	VerifiedAt  int64    `json:"verifiedAt,omitempty"`
+	DriftAt     int64    `json:"driftAt,omitempty"`
+	DriftFields []string `json:"driftFields,omitempty"`
+	LastError   string   `json:"lastError,omitempty"`
+}
+
 type Account struct {
 	ID                  string `json:"id"`
 	Provider            string `json:"provider"`
@@ -147,6 +156,7 @@ type Account struct {
 	// Profile is the sanitized cached WorkBuddy profile (no raw tokens or
 	// sensitive identifiers). Nil means never fetched.
 	Profile         *profile.Profile `json:"profile,omitempty"`
+	IdentityGuard   IdentityGuard    `json:"identityGuard,omitempty"`
 	CreatedAt       int64            `json:"createdAt"`
 	UpdatedAt       int64            `json:"updatedAt"`
 	LastUsedAt      int64            `json:"lastUsedAt,omitempty"`
@@ -261,6 +271,7 @@ const (
 	SkipQuotaFloor    = "quota_floor"
 	SkipQuotaBlocked  = "quota_blocked"
 	SkipCoolingDown   = "cooldown"
+	SkipIdentityDrift = "identity_drift"
 )
 
 // SelectionEvent 是一次选号（成功或失败都记，失败时 Chosen 为空）。
@@ -361,6 +372,7 @@ func cloneAccount(a Account) Account {
 	a.ModelCooldowns = maps.Clone(a.ModelCooldowns)
 	a.QuotaRemaining = cloneFloatPtr(a.QuotaRemaining)
 	a.Profile = profile.Clone(a.Profile)
+	a.IdentityGuard.DriftFields = append([]string(nil), a.IdentityGuard.DriftFields...)
 	return a
 }
 
@@ -733,7 +745,7 @@ func NormalizeAccount(raw Account, now int64) Account {
 	}
 	label := strutil.Compact(raw.Label)
 	if label == "" {
-		label = strutil.First(auth.UserName, auth.UserID, "CodeBuddy "+id[:min(6, len(id))])
+		label = strutil.First(SanitizeIdentityValue(auth.UserName), SanitizeIdentityValue(auth.UserID), "CodeBuddy "+id[:min(6, len(id))])
 	}
 	enabled := raw.Enabled
 	if !raw.enabledSet && raw.ID == "" && raw.CreatedAt == 0 {
@@ -781,6 +793,7 @@ func NormalizeAccount(raw Account, now int64) Account {
 		CredentialHash:       credHash,
 		AuthStatus:           auth,
 		Profile:              profile.Normalize(raw.Profile),
+		IdentityGuard:        normalizeIdentityGuard(raw.IdentityGuard),
 		CreatedAt:            created,
 		UpdatedAt:            updated,
 		LastUsedAt:           raw.LastUsedAt,
@@ -820,6 +833,36 @@ func CreateAccount(raw Account) Account {
 
 func HasCredentials(account Account) bool {
 	return strutil.Compact(account.BearerToken) != "" || strutil.Compact(account.APIKey) != ""
+}
+
+// AccountEffectiveUserID returns the authoritative WorkBuddy uid for the
+// account: Profile.UID wins when present, otherwise the legacy
+// authStatus.UserID is used as a fallback.
+func AccountEffectiveUserID(account Account) string {
+	if account.Profile != nil {
+		if uid := strings.TrimSpace(account.Profile.UID); uid != "" {
+			return uid
+		}
+	}
+	return strings.TrimSpace(account.AuthStatus.UserID)
+}
+
+var allowedIdentityDriftFields = []string{"uid", "type", "enterpriseId", "departmentFullName", "idp"}
+
+func normalizeIdentityGuard(g IdentityGuard) IdentityGuard {
+	out := IdentityGuard{VerifiedAt: g.VerifiedAt, DriftAt: g.DriftAt, LastError: strutil.Truncate(g.LastError, 300)}
+	if g.DriftAt > 0 && len(g.DriftFields) > 0 {
+		seen := map[string]bool{}
+		for _, f := range g.DriftFields {
+			seen[strings.TrimSpace(f)] = true
+		}
+		for _, name := range allowedIdentityDriftFields {
+			if seen[name] {
+				out.DriftFields = append(out.DriftFields, name)
+			}
+		}
+	}
+	return out
 }
 
 func cloneFloatPtr(v *float64) *float64 {
@@ -919,6 +962,9 @@ func UsableForModel(account Account, nowMillis int64, model string, floor float6
 // 忽略积分下限、额度耗尽阻塞与 quota 来源冷却保护。
 func UsableForModelEx(account Account, nowMillis int64, model string, floor float64, freeModel bool) bool {
 	if !account.Enabled || !HasCredentials(account) {
+		return false
+	}
+	if account.IdentityGuard.DriftAt > 0 {
 		return false
 	}
 	if !freeModel && QuotaBelowFloor(account, nowMillis, floor) {
@@ -1147,6 +1193,10 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 			skipped[SkipExcluded]++
 			continue
 		}
+		if account.IdentityGuard.DriftAt > 0 {
+			skipped[SkipIdentityDrift]++
+			continue
+		}
 		// 上游已明确限制该模型：不能借「全冷却降级」提前再打一次上游，
 		// 只记录解除时刻，供调用方返回 Retry-After。
 		if until := account.ModelCooldowns[opts.Model]; until > now {
@@ -1288,6 +1338,9 @@ func (p *Pool) pickHighestQuotaLocked(store *Store, now int64, site, model, requ
 			continue
 		}
 		if _, skip := exclude[account.ID]; skip {
+			continue
+		}
+		if account.IdentityGuard.DriftAt > 0 {
 			continue
 		}
 		if !freeModel && QuotaBelowFloor(account, now, floor) {
@@ -1594,6 +1647,9 @@ func upsertAccountInStore(store *Store, normalized Account) Account {
 			if normalized.Profile == nil {
 				normalized.Profile = profile.Clone(existing.Profile)
 			}
+			if normalized.IdentityGuard.DriftAt == 0 && normalized.IdentityGuard.VerifiedAt == 0 && normalized.IdentityGuard.LastError == "" {
+				normalized.IdentityGuard = normalizeIdentityGuard(existing.IdentityGuard)
+			}
 			store.Accounts[i] = normalized
 			replaced = true
 			break
@@ -1891,6 +1947,14 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 			updated.DepartmentFullName = merged.DepartmentFullName
 		}
 		updated.UpdatedAt = time.Now().UnixMilli()
+		// A successful identity-matched profile refresh clears any recorded
+		// drift and marks the account as verified.
+		now := updated.UpdatedAt
+		updated.IdentityGuard.VerifiedAt = now
+		updated.IdentityGuard.DriftAt = 0
+		updated.IdentityGuard.DriftFields = nil
+		updated.IdentityGuard.LastError = ""
+		previous := cloneAccount(p.mem.Accounts[i])
 		p.mem.Accounts[i] = updated
 		p.mem = NormalizeStore(p.mem)
 		p.gen++
@@ -1898,6 +1962,16 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 		p.mu.Unlock()
 		if err := p.persist(false); err != nil {
 			p.kickFlush()
+			// Roll back the in-memory update when persistence fails so the
+			// caller does not observe a profile that was never written to disk.
+			p.mu.Lock()
+			for j := range p.mem.Accounts {
+				if p.mem.Accounts[j].ID == id && p.mem.Accounts[j].UpdatedAt == updated.UpdatedAt && p.mem.Accounts[j].Profile != nil && p.mem.Accounts[j].Profile.FetchedAt == updated.Profile.FetchedAt {
+					p.mem.Accounts[j] = previous
+					break
+				}
+			}
+			p.mu.Unlock()
 			return Account{}, Store{}, err
 		}
 		for _, item := range snap.Accounts {
@@ -1906,6 +1980,63 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 			}
 		}
 		return Account{}, snap, nil
+	}
+	out := cloneStore(p.mem)
+	p.mu.Unlock()
+	return Account{}, out, fmt.Errorf("%w: %s", ErrAccountNotFound, id)
+}
+
+// RecordIdentityDrift persists a detected identity mismatch without touching
+// the cached Profile or credentials. Only field names are stored.
+func (p *Pool) RecordIdentityDrift(id string, fields []string, lastErr string) (Account, Store, error) {
+	if p == nil {
+		return Account{}, Store{}, ErrAccountNotFound
+	}
+	p.mu.Lock()
+	if err := p.ensureLoadedLocked(); err != nil {
+		p.mu.Unlock()
+		return Account{}, Store{}, err
+	}
+	for i := range p.mem.Accounts {
+		if p.mem.Accounts[i].ID != id {
+			continue
+		}
+		previous := cloneAccount(p.mem.Accounts[i])
+		guard := normalizeIdentityGuard(IdentityGuard{
+			VerifiedAt:  previous.IdentityGuard.VerifiedAt,
+			DriftAt:     time.Now().UnixMilli(),
+			DriftFields: fields,
+			LastError:   lastErr,
+		})
+		if len(guard.DriftFields) == 0 {
+			guard.DriftFields = []string{"uid"}
+		}
+		updated := previous
+		updated.IdentityGuard = guard
+		updated.UpdatedAt = time.Now().UnixMilli()
+		p.mem.Accounts[i] = updated
+		p.mem = NormalizeStore(p.mem)
+		p.gen++
+		snap := cloneStore(p.mem)
+		p.mu.Unlock()
+		if err := p.persist(false); err != nil {
+			p.kickFlush()
+			p.mu.Lock()
+			for j := range p.mem.Accounts {
+				if p.mem.Accounts[j].ID == id && p.mem.Accounts[j].UpdatedAt == updated.UpdatedAt && p.mem.Accounts[j].IdentityGuard.DriftAt == updated.IdentityGuard.DriftAt {
+					p.mem.Accounts[j] = previous
+					break
+				}
+			}
+			p.mu.Unlock()
+			return Account{}, Store{}, err
+		}
+		for _, item := range snap.Accounts {
+			if item.ID == id {
+				return item, snap, nil
+			}
+		}
+		return cloneAccount(updated), snap, nil
 	}
 	out := cloneStore(p.mem)
 	p.mu.Unlock()
@@ -1966,33 +2097,36 @@ type Summary struct {
 	// Proxy 回显为打码后的 URL（完整 userinfo 替换成 ***），前端据此显示「已绑出口」。
 	Proxy string `json:"proxy,omitempty"`
 	// ProxyID 是原始出口 URL 的稳定短 ID，前端用它匹配候选出口（打码 URL 无法区分同 host 不同凭据）。
-	ProxyID             string `json:"proxyId,omitempty"`
-	AuthType            string `json:"authType"`
-	HasCredentials      bool   `json:"hasCredentials"`
-	LoggedIn            bool   `json:"loggedIn"`
-	UserID              string `json:"userId,omitempty"`
-	ProfileFetchedAt    int64  `json:"profileFetchedAt,omitempty"`
-	AccountType         string `json:"accountType,omitempty"`
-	EnterpriseName      string `json:"enterpriseName,omitempty"`
-	AvatarURL           string `json:"avatarUrl,omitempty"`
-	Nickname            string `json:"nickname,omitempty"`
-	IsEnterprise        bool   `json:"isEnterprise,omitempty"`
-	UserName            string `json:"userName,omitempty"`
-	UserNickname        string `json:"userNickname,omitempty"`
-	AuthMode            string `json:"authMode,omitempty"`
-	BearerTokenPreview  string `json:"bearerTokenPreview,omitempty"`
-	RefreshTokenPreview string `json:"refreshTokenPreview,omitempty"`
-	APIKeyPreview       string `json:"apiKeyPreview,omitempty"`
-	CreatedAt           int64  `json:"createdAt"`
-	UpdatedAt           int64  `json:"updatedAt"`
-	LastUsedAt          int64  `json:"lastUsedAt,omitempty"`
-	LastSelectedAt      int64  `json:"lastSelectedAt,omitempty"`
-	SuccessRequests     int64  `json:"successRequests"`
-	FailedRequests      int64  `json:"failedRequests"`
-	LastError           string `json:"lastError,omitempty"`
-	TokenExpiresAt      int64  `json:"tokenExpiresAt,omitempty"`
-	TokenExpired        bool   `json:"tokenExpired"`
-	CooldownUntil       int64  `json:"cooldownUntil,omitempty"`
+	ProxyID             string   `json:"proxyId,omitempty"`
+	AuthType            string   `json:"authType"`
+	HasCredentials      bool     `json:"hasCredentials"`
+	LoggedIn            bool     `json:"loggedIn"`
+	UserID              string   `json:"userId,omitempty"`
+	ProfileFetchedAt    int64    `json:"profileFetchedAt,omitempty"`
+	AccountType         string   `json:"accountType,omitempty"`
+	EnterpriseName      string   `json:"enterpriseName,omitempty"`
+	HasAvatar           bool     `json:"hasAvatar"`
+	Nickname            string   `json:"nickname,omitempty"`
+	IsEnterprise        bool     `json:"isEnterprise,omitempty"`
+	UserName            string   `json:"userName,omitempty"`
+	UserNickname        string   `json:"userNickname,omitempty"`
+	IdentityDrift       bool     `json:"identityDrift"`
+	IdentityDriftFields []string `json:"identityDriftFields,omitempty"`
+	IdentityVerifiedAt  int64    `json:"identityVerifiedAt,omitempty"`
+	AuthMode            string   `json:"authMode,omitempty"`
+	BearerTokenPreview  string   `json:"bearerTokenPreview,omitempty"`
+	RefreshTokenPreview string   `json:"refreshTokenPreview,omitempty"`
+	APIKeyPreview       string   `json:"apiKeyPreview,omitempty"`
+	CreatedAt           int64    `json:"createdAt"`
+	UpdatedAt           int64    `json:"updatedAt"`
+	LastUsedAt          int64    `json:"lastUsedAt,omitempty"`
+	LastSelectedAt      int64    `json:"lastSelectedAt,omitempty"`
+	SuccessRequests     int64    `json:"successRequests"`
+	FailedRequests      int64    `json:"failedRequests"`
+	LastError           string   `json:"lastError,omitempty"`
+	TokenExpiresAt      int64    `json:"tokenExpiresAt,omitempty"`
+	TokenExpired        bool     `json:"tokenExpired"`
+	CooldownUntil       int64    `json:"cooldownUntil,omitempty"`
 	// CooldownSource 让管理台区分「额度冷却（会自动解除）」与「限流冷却」。
 	CooldownSource string   `json:"cooldownSource,omitempty"`
 	QuotaRemaining *float64 `json:"quotaRemaining,omitempty"`
@@ -2030,21 +2164,23 @@ func SummarizeAccount(account Account) Summary {
 	profileFetchedAt := int64(0)
 	accountType := ""
 	enterpriseName := ""
-	avatarURL := ""
+	hasAvatar := false
 	nickname := ""
 	isEnterprise := false
 	if p := profile.Normalize(account.Profile); p != nil {
 		profileFetchedAt = p.FetchedAt
 		accountType = strutil.First(p.AccountType, p.Type)
 		enterpriseName = p.EnterpriseName
-		avatarURL = p.AvatarURL
+		hasAvatar = p.HasAvatar
 		nickname = p.Nickname
 		isEnterprise = p.IsEnterprise
 	}
+	guard := normalizeIdentityGuard(account.IdentityGuard)
+	driftFields := append([]string(nil), guard.DriftFields...)
 	return Summary{
 		ID:                  account.ID,
 		Provider:            "codebuddy",
-		Label:               account.Label,
+		Label:               MaskPIIIdentifier(account.Label),
 		Enabled:             account.Enabled,
 		Source:              account.Source,
 		Site:                account.Site,
@@ -2058,15 +2194,18 @@ func SummarizeAccount(account Account) Summary {
 		AuthType:            account.AuthType,
 		HasCredentials:      HasCredentials(account),
 		LoggedIn:            loggedIn,
-		UserID:              account.AuthStatus.UserID,
+		UserID:              MaskPIIIdentifier(AccountEffectiveUserID(account)),
 		ProfileFetchedAt:    profileFetchedAt,
 		AccountType:         accountType,
 		EnterpriseName:      enterpriseName,
-		AvatarURL:           avatarURL,
-		Nickname:            nickname,
+		HasAvatar:           hasAvatar,
+		Nickname:            MaskPIIIdentifier(nickname),
 		IsEnterprise:        isEnterprise,
-		UserName:            account.AuthStatus.UserName,
-		UserNickname:        account.AuthStatus.UserNickname,
+		UserName:            MaskPIIIdentifier(account.AuthStatus.UserName),
+		UserNickname:        MaskPIIIdentifier(account.AuthStatus.UserNickname),
+		IdentityDrift:       guard.DriftAt > 0,
+		IdentityDriftFields: driftFields,
+		IdentityVerifiedAt:  guard.VerifiedAt,
 		AuthMode:            account.AuthStatus.AuthMode,
 		BearerTokenPreview:  strutil.MaskSecret(account.BearerToken, 6),
 		RefreshTokenPreview: strutil.MaskSecret(account.RefreshToken, 4),

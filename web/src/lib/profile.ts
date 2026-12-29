@@ -2,6 +2,7 @@ import type {
   AccountProfile,
   AccountSummary,
   AccountUsageItem,
+  CreditsInfo,
   ProfileIdentity,
 } from '@/types/api';
 import {
@@ -11,7 +12,6 @@ import {
   type AccountStateItem,
   type Tone,
 } from '@/lib/domain';
-import { safeHttpUrl } from '@/lib/format';
 
 export const ACCOUNT_TYPE_LABELS: Record<string, string> = {
   personal: '个人版',
@@ -86,17 +86,21 @@ export const PROFILE_PRIVACY_NOTE =
   '资料仅从 WorkBuddy API 拉取，脱敏展示；不展示凭据/完整手机号、邮箱或 UIN。';
 
 export const ENTERPRISE_CREDITS_NOTE =
-  '企业账号，个人积分/签到不适用（以 WorkBuddy 官方为准）';
+  '企业账号，个人积分/签到不适用（成长任务亦不适用）；仅展示企业积分（以 WorkBuddy 官方为准）';
 
-export const ENTERPRISE_BALANCE_LABEL = '企业账号 / 不适用';
+export const ENTERPRISE_BALANCE_LABEL = '企业积分未加载/不适用';
 export const ENTERPRISE_BALANCE_TITLE =
-  '企业账号，个人积分/余额不适用（以 WorkBuddy 官方为准）';
+  '企业账号：个人积分/签到不适用；企业积分尚未加载或当前不适用，点击「查询企业积分」获取（不会显示消费者积分或 0）';
+
+export const ENTERPRISE_CREDITS_FALLBACK = ENTERPRISE_BALANCE_LABEL;
+
+export const ENTERPRISE_CREDITS_TITLE =
+  '查询/刷新企业积分（企业账号不使用消费者积分；查询失败会显示错误，不会显示 0）';
 
 const PROFILE_STRING_KEYS = [
   'uid',
   'nickname',
   'preferredName',
-  'avatarUrl',
   'phoneMasked',
   'emailMasked',
   'type',
@@ -112,6 +116,7 @@ const PROFILE_STRING_KEYS = [
 ] as const;
 
 const PROFILE_BOOLEAN_KEYS = [
+  'hasAvatar',
   'isEnterprise',
   'isCreator',
   'isAdmin',
@@ -400,8 +405,57 @@ export function profileAvatarInitial(name?: string | null): string {
   return (chars[0] || '?').toUpperCase();
 }
 
-export function resolveProfileAvatarUrl(profile?: AccountProfile | null): string {
-  return safeHttpUrl(profile?.avatarUrl, '');
+/** 头像不再外部加载（原 URL 去 query 后实测 403）；是否上游有头像仅作信息展示。 */
+export function profileHasAvatar(profile?: AccountProfile | null, account?: AccountSummary | null): boolean {
+  return profile?.hasAvatar === true || account?.hasAvatar === true;
+}
+
+const IDENTITY_DRIFT_FIELD_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+
+/**
+ * 身份漂移字段白名单清洗：只保留技术字段名（如 uid/type/enterpriseId），
+ * 拒绝任何非标识符、超长字符串或疑似敏感原值，避免把上游原值透传到界面。
+ */
+export function sanitizeIdentityDriftFields(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const name = item.trim();
+    if (!name || !IDENTITY_DRIFT_FIELD_RE.test(name) || seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+export function hasIdentityDrift(
+  account?: Pick<AccountSummary, 'identityDrift' | 'identityDriftFields'> | null,
+): boolean {
+  if (!account) return false;
+  if (account.identityDrift === true) return true;
+  return sanitizeIdentityDriftFields(account.identityDriftFields).length > 0;
+}
+
+/** 漂移字段安全展示文本（仅技术标识，不展示原值）。 */
+export function identityDriftFieldText(account?: Pick<AccountSummary, 'identityDriftFields'> | null): string {
+  const fields = sanitizeIdentityDriftFields(account?.identityDriftFields);
+  return fields.length ? fields.join('、') : '未知字段';
+}
+
+export function identityDriftTitle(
+  account?: Pick<AccountSummary, 'identityDriftFields'> | null,
+): string {
+  return `身份漂移：${identityDriftFieldText(account)}（请重新登录或刷新资料核对，字段名仅为技术标识）`;
+}
+
+export function identityDriftAriaLabel(
+  name: string,
+  account?: Pick<AccountSummary, 'identityDriftFields'> | null,
+): string {
+  return `身份漂移 ${name}：${identityDriftFieldText(account)}`;
 }
 
 /** 资料时间：兼容毫秒/秒时间戳与 ISO 字符串；无效返回「—」。 */
@@ -513,6 +567,68 @@ export function profileUsageStatus(usage?: {
   if (usage.credits) return 'loaded';
   return 'empty';
 }
+
+/** 判断 usage 是否来自企业积分接口（不能把消费者积分当企业积分展示）。 */
+export function isEnterpriseUsage(usage?: {
+  enterprise?: boolean;
+  credits?: CreditsInfo | null;
+} | null): boolean {
+  if (!usage) return false;
+  return usage.enterprise === true || usage.credits?.enterprise === true;
+}
+
+/** 企业账号资源加载态：只接受 enterprise usage；错误优先于未加载。 */
+export function enterpriseUsageStatus(usage?: {
+  enterprise?: boolean;
+  credits?: CreditsInfo | null;
+  error?: string;
+} | null): 'error' | 'loaded' | 'empty' {
+  if (!usage) return 'empty';
+  if (usage.error) return 'error';
+  if (isEnterpriseUsage(usage) && usage.credits) return 'loaded';
+  return 'empty';
+}
+
+/**
+ * 从 profile/refresh 响应中提取更新后的账号摘要（支持 {account}、{accounts} 与 data 信封）。
+ * 只接受与请求 accountId 匹配的账号，并清洗漂移字段名；找不到返回 null。
+ */
+export function extractAccountFromProfileResponse(
+  data: unknown,
+  accountId?: string,
+): AccountSummary | null {
+  const pick = (candidate: unknown): AccountSummary | null => {
+    if (!isPlainObject(candidate)) return null;
+    const id = typeof candidate.id === 'string' ? candidate.id.trim() : '';
+    if (!id) return null;
+    if (accountId && id !== accountId) return null;
+    const out = { ...(candidate as unknown as AccountSummary) };
+    if (Array.isArray((candidate as Record<string, unknown>).identityDriftFields)) {
+      out.identityDriftFields = sanitizeIdentityDriftFields(
+        (candidate as Record<string, unknown>).identityDriftFields,
+      );
+    }
+    if (typeof out.identityDrift !== 'boolean') {
+      out.identityDrift = sanitizeIdentityDriftFields(out.identityDriftFields).length > 0;
+    }
+    return out;
+  };
+  if (!isPlainObject(data)) return null;
+  const containers: unknown[] = [data];
+  if (isPlainObject(data.data)) containers.push(data.data);
+  for (const box of containers) {
+    const obj = box as Record<string, unknown>;
+    const direct = pick(obj.account);
+    if (direct) return direct;
+    if (Array.isArray(obj.accounts)) {
+      for (const item of obj.accounts) {
+        const found = pick(item);
+        if (found) return found;
+      }
+    }
+  }
+  return null;
+}
 /**
  * 账号展示态：企业账号忽略消费者配额相关状态（缓存 quotaRemaining=0 / quotaExhausted / quota 冷却），
  * 避免管理台把企业账号误标为「配额耗尽」或计入问题账号；个人账号保持原逻辑。
@@ -539,7 +655,14 @@ export function consumerCreditLevel(
 
 export interface ConsumerCreditDisplay {
   applicable: boolean;
-  kind: 'enterprise' | 'error' | 'loaded' | 'cached' | 'unloaded';
+  kind:
+    | 'enterprise'
+    | 'enterprise-loaded'
+    | 'enterprise-error'
+    | 'error'
+    | 'loaded'
+    | 'cached'
+    | 'unloaded';
   unlimited: boolean;
   remaining: number | null;
   total: number | null;
@@ -553,13 +676,49 @@ export interface ConsumerCreditDisplay {
 
 /**
  * 单账号消费者余额展示模型（表格与卡片共用）：
- * 企业账号统一返回「企业账号 / 不适用」，即使后端缓存了 quotaRemaining=0 或 credits=0 也不显示 0。
+ * 企业账号只展示企业积分（usage.enterprise / credits.enterprise），不展示消费者积分；
+ * 未加载显示「企业积分未加载/不适用」，查询失败显示错误，绝不显示缓存 quotaRemaining=0。
  */
 export function accountConsumerCreditDisplay(
   account: AccountSummary,
   usage?: AccountUsageItem | null,
 ): ConsumerCreditDisplay {
   if (isEnterpriseAccount(account)) {
+    if (usage?.error) {
+      return {
+        applicable: true,
+        kind: 'enterprise-error',
+        unlimited: false,
+        remaining: null,
+        total: null,
+        tableRemaining: '查询失败',
+        tableTotal: '',
+        cardValue: '查询失败',
+      };
+    }
+    if (isEnterpriseUsage(usage) && usage?.credits) {
+      const credits = usage.credits;
+      const pkg = credits.packages?.find((p) => p.packageName === '企业积分') || credits.packages?.[0];
+      const unlimited = credits.unlimited === true || pkg?.unlimited === true;
+      const remainingNum = credits.remaining != null ? Number(credits.remaining) : null;
+      const totalNum = credits.total != null ? Number(credits.total) : null;
+      const remaining = remainingNum != null && Number.isFinite(remainingNum) ? remainingNum : null;
+      const total = totalNum != null && Number.isFinite(totalNum) ? totalNum : null;
+      return {
+        applicable: true,
+        kind: 'enterprise-loaded',
+        unlimited,
+        remaining,
+        total,
+        tableRemaining: unlimited
+          ? '不限量'
+          : remaining != null
+            ? String(remaining)
+            : '—',
+        tableTotal: unlimited || total == null ? '' : ` / ${total}`,
+        cardValue: unlimited ? '不限量' : `${remaining ?? '-'} / ${total ?? '-'}`,
+      };
+    }
     return {
       applicable: false,
       kind: 'enterprise',
@@ -683,7 +842,14 @@ export function summarizePoolAccountCounts(
     const logged = !!a.loggedIn && a.hasCredentials;
     const usage = usageByAccount[a.id];
     const creditLvl = consumerCreditLevel(a, usage);
-    if (!logged || a.tokenExpired || states.length > 0 || a.lastError || creditLvl !== 'good') {
+    if (
+      !logged ||
+      a.tokenExpired ||
+      states.length > 0 ||
+      a.lastError ||
+      creditLvl !== 'good' ||
+      hasIdentityDrift(a)
+    ) {
       issue++;
     } else {
       ok++;

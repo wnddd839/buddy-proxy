@@ -172,13 +172,26 @@ func toAccount(item map[string]any, opts Options) (accounts.Account, bool) {
 	uid := strutil.First(str(account, "uid", "id", "userId"), str(item, "uid", "userId"))
 	nickname := strutil.First(str(account, "nickname", "name"), str(item, "nickname", "name"))
 
-	// token 里带更权威的身份信息，优先用它。
+	// Prefer the non-PII JWT sub / nickname / name claims only as fallbacks;
+	// explicit uid/nickname fields are retained and email/preferred_username
+	// are never used for userId/userName/nickname/default label.
 	claims := oauth.DecodeJWT(bearer)
-	if v := strutil.First(claim(claims, "email"), claim(claims, "preferred_username"), claim(claims, "sub")); v != "" {
-		uid = v
+	if uid == "" {
+		if v := accounts.SanitizeIdentityValue(claim(claims, "sub")); v != "" {
+			uid = v
+		}
+	} else {
+		uid = accounts.SanitizeIdentityValue(uid)
 	}
-	if v := strutil.First(claim(claims, "nickname"), claim(claims, "name"), claim(claims, "preferred_username")); v != "" {
-		nickname = strutil.First(nickname, v)
+	if nickname == "" {
+		if v := strutil.First(
+			accounts.SanitizeIdentityValue(claim(claims, "nickname")),
+			accounts.SanitizeIdentityValue(claim(claims, "name")),
+		); v != "" {
+			nickname = v
+		}
+	} else {
+		nickname = accounts.SanitizeIdentityValue(nickname)
 	}
 	if exp, ok := claims["exp"].(float64); ok && expires == 0 {
 		expires = int64(exp) * 1000
@@ -229,7 +242,7 @@ func finalize(account accounts.Account, opts Options) accounts.Account {
 	}
 	normalized := accounts.CreateAccount(account)
 	if prefix := strings.TrimSpace(opts.Label); prefix != "" {
-		normalized.Label = prefix + " · " + strutil.First(normalized.AuthStatus.UserNickname, normalized.AuthStatus.UserID, normalized.ID)
+		normalized.Label = prefix + " · " + strutil.First(accounts.SanitizeIdentityValue(normalized.AuthStatus.UserNickname), accounts.SanitizeIdentityValue(normalized.AuthStatus.UserID), normalized.ID)
 	}
 	return normalized
 }

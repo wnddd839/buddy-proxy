@@ -28,7 +28,7 @@ func TestAccountsJSONWithoutProfileRemainsCompatible(t *testing.T) {
 		t.Fatalf("legacy load = %+v", store.Accounts)
 	}
 	sum := SummarizeAccount(store.Accounts[0])
-	if sum.ProfileFetchedAt != 0 || sum.AccountType != "" || sum.EnterpriseName != "" || sum.AvatarURL != "" {
+	if sum.ProfileFetchedAt != 0 || sum.AccountType != "" || sum.EnterpriseName != "" || sum.HasAvatar {
 		t.Fatalf("legacy summary leaked profile fields: %+v", sum)
 	}
 }
@@ -47,7 +47,7 @@ func TestApplyProfilePersistsUpdatesAndExposesSummary(t *testing.T) {
 	fresh := profile.Profile{
 		FetchedAt: 111,
 		Identity: profile.Identity{
-			UID: "u-1", Nickname: "昵称", AvatarURL: "https://cdn.example/a.png?token=AVATAR-SIGNED#frag",
+			UID: "u-1", Nickname: "昵称", HasAvatar: true,
 			Type: "enterprise", AccountType: "enterprise",
 			EnterpriseID: "ent-1", EnterpriseName: "企业一", DepartmentFullName: "研发部",
 			PhoneMasked: "138****0000", EmailMasked: "a***@b.com",
@@ -60,7 +60,7 @@ func TestApplyProfilePersistsUpdatesAndExposesSummary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApplyProfile: %v", err)
 	}
-	if saved.Profile == nil || saved.Profile.FetchedAt != 111 || saved.Profile.UID != "u-1" || saved.Profile.PhoneMasked != "138****0000" || saved.Profile.EmailMasked != "a***@b.com" || saved.Profile.AvatarURL != "https://cdn.example/a.png" || !saved.Profile.HasAvatar {
+	if saved.Profile == nil || saved.Profile.FetchedAt != 111 || saved.Profile.UID != "u-1" || saved.Profile.PhoneMasked != "138****0000" || saved.Profile.EmailMasked != "a***@b.com" || !saved.Profile.HasAvatar {
 		t.Fatalf("saved profile = %+v", saved.Profile)
 	}
 	if saved.AuthStatus.UserID != "u-1" || saved.AuthStatus.UserNickname != "昵称" {
@@ -73,7 +73,7 @@ func TestApplyProfilePersistsUpdatesAndExposesSummary(t *testing.T) {
 		t.Errorf("custom label overwritten: %q", saved.Label)
 	}
 	sum := SummarizeAccount(saved)
-	if sum.ProfileFetchedAt != 111 || sum.AccountType != "enterprise" || sum.EnterpriseName != "企业一" || sum.AvatarURL != "https://cdn.example/a.png" || sum.Nickname != "昵称" || !sum.IsEnterprise {
+	if sum.ProfileFetchedAt != 111 || sum.AccountType != "enterprise" || sum.EnterpriseName != "企业一" || !sum.HasAvatar || sum.Nickname != "昵称" || !sum.IsEnterprise {
 		t.Fatalf("summary = %+v", sum)
 	}
 
