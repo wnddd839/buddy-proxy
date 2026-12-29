@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +44,18 @@ type Client struct {
 	// base 是直连用的 Transport，各出口按需 Clone（连接池互不干扰）。
 	base    *http.Transport
 	clients sync.Map // 出口 URL → *http.Client
+
+	// wire 是 WireProfile 配置快照（见 wire.go）；零值 = legacy。
+	wire wireSettings
+	// gzipDisabled 是运行期记忆：命中上游 gzip 解析失败后自动回退明文，避免每请求吃一次 400。
+	gzipDisabled atomic.Bool
+	// wireState 保存同号同轮发送时间与 prompt_cache_key 归属（进程内）。
+	wireState struct {
+		mu        sync.Mutex
+		sendTimes map[string]int64
+		pckOwner  map[string]string
+		convOwner map[string]string
+	}
 }
 
 // For returns the client for an account binding. Invalid bindings fail closed.
@@ -114,6 +127,12 @@ func NewClient(cfg config.Config) *Client {
 		ResponseHeaderTimeout: headerTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+	if cfg.WireHTTP2Disabled {
+		// 低成本 Phase 2 预备：ALPN 仅 http/1.1，并关闭自动 h2。
+		transport.ForceAttemptHTTP2 = false
+		transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+		transport.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
+	}
 	return &Client{
 		HTTP: &http.Client{
 			Timeout:   0,
@@ -125,6 +144,7 @@ func NewClient(cfg config.Config) *Client {
 		Log:                        slog.Default(),
 		StallTimeout:               cfg.StallTimeout,
 		StallTimeoutAfterFirstByte: cfg.StallTimeoutAfterFirstByte,
+		wire:                       wireSettingsFromConfig(cfg, time.Now().UnixMilli()),
 	}
 }
 
@@ -192,6 +212,19 @@ type ChatOptions struct {
 	// 传 nil 时不做任何统计 —— 生产默认就是 nil 之外的值由 gateway 填，
 	// 但测试与其它调用方可以不管。
 	IOReport *MessagesIO
+
+	// WireIDs 非 nil 时覆盖 workbuddy-cli 的确定性 ID（fixture/网关注入用）。
+	WireIDs *WireIDs
+	// ExtraVars 是客户端显式携带的 extra_vars；workbuddy-cli 只补缺不覆盖。
+	ExtraVars map[string]any
+	// PromptCacheKey 是客户端显式携带的 prompt_cache_key；默认不透传（文档 §3.4）。
+	PromptCacheKey string
+	// ExtraFields 是客户端原始请求 body 中保留的其余字段；workbuddy-cli 合并时只补缺。
+	ExtraFields map[string]any
+	// ModelDisplayName 是模型目录中的展示名，用于 GL growthEvent.requestModelName。
+	ModelDisplayName string
+	// DeviceToken 是外部提供的真实 X-Device-Token；为空时不发送、永不伪造。
+	DeviceToken string
 }
 
 type Event struct {
@@ -727,6 +760,10 @@ func randomUUID() string {
 }
 
 func (c *Client) BuildProtocolDirectHeaders(opts ChatOptions) (http.Header, RequestTrace) {
+	if c.effectiveWireProfile(opts) == config.WireProfileWorkBuddyCLI {
+		ids := c.resolveWireIDs(opts, time.Now())
+		return c.buildWorkBuddyCLIHeaders(opts, ids)
+	}
 	requestID := strutil.RandomHex(16)
 	messageID := strutil.RandomHex(16)
 	conversationID := strings.TrimSpace(opts.ConversationID)
@@ -1115,6 +1152,12 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 	if model == "" {
 		model = "auto"
 	}
+	wireProfile := c.effectiveWireProfile(opts)
+	var wireIDs WireIDs
+	if wireProfile == config.WireProfileWorkBuddyCLI {
+		// 用入站原始消息派生 ID/步序/轮次；重试（相同 opts）复用同一组 ID。
+		wireIDs = c.resolveWireIDs(opts, started)
+	}
 	// CodeBuddy protocol_direct 拒绝非流式 chat（11101）。始终上游流式；
 	// 需要 JSON 的调用方仍通过 readSSE 聚合成 Turn。
 	messages := EnsureUpstreamMessagesWithReplay(opts.Messages, opts.KeepSystem, opts.Strip, opts.StripReport, opts.ReasoningReplay)
@@ -1186,7 +1229,9 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 	if opts.MaxCompletionTokens > 0 {
 		// 上游协议只保证识别 max_tokens；保留同值的新字段以兼容其他网关。
 		body["max_tokens"] = opts.MaxCompletionTokens
-		body["max_completion_tokens"] = opts.MaxCompletionTokens
+		if wireProfile != config.WireProfileWorkBuddyCLI {
+			body["max_completion_tokens"] = opts.MaxCompletionTokens
+		}
 	}
 	if opts.Tools != nil {
 		// 客户端可能送来「裸属性字典」形状的 parameters（顶层直接是属性名、
@@ -1204,32 +1249,102 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 		body["tool_choice"] = choice
 	}
 	ApplyReasoningFields(body, opts)
-	payload, err := json.Marshal(body)
+	var payload []byte
+	var err error
+	if wireProfile == config.WireProfileWorkBuddyCLI {
+		// 保留调用方显式 extra_vars 与其它未归一字段（只补缺，不覆盖）。
+		if len(opts.ExtraVars) > 0 {
+			body["extra_vars"] = cloneAnyMap(opts.ExtraVars)
+		}
+		for k, v := range opts.ExtraFields {
+			if strings.TrimSpace(k) == "" {
+				continue
+			}
+			if _, exists := body[k]; !exists {
+				body[k] = v
+			}
+		}
+		if opts.PromptCacheKey != "" && c.wire.promptCacheKeyPassthrough {
+			if key := c.outboundPromptCacheKey(opts.UserID, opts.PromptCacheKey); key != "" {
+				body["prompt_cache_key"] = key
+			}
+		}
+		decorateWorkBuddyCLIBody(body, opts, wireIDs, RegionOf(opts), c.wire.growthEvent)
+		payload, err = marshalJSONNoEscape(body)
+	} else {
+		payload, err = json.Marshal(body)
+	}
 	if err != nil {
 		return Result{}, err
 	}
 	endpoint := ResolveProtocolDirectEndpoint(opts)
 	domain := ResolveProtocolDirectDomain(opts)
 	region := RegionOf(opts)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return Result{}, err
-	}
-	headers, trace := c.BuildProtocolDirectHeaders(opts)
-	req.Header = headers
 
 	if opts.IOReport != nil {
 		effort, _ := body["reasoning_effort"].(string)
 		opts.IOReport.UpstreamReasoningEfforts = append(opts.IOReport.UpstreamReasoningEfforts, effort)
 	}
-	resp, err := c.For(opts.Proxy).Do(req)
+	send := func(data []byte, gzipEncoding bool) (*http.Response, RequestTrace, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
+		if reqErr != nil {
+			return nil, RequestTrace{}, reqErr
+		}
+		var headers http.Header
+		var trace RequestTrace
+		if wireProfile == config.WireProfileWorkBuddyCLI {
+			headers, trace = c.buildWorkBuddyCLIHeaders(opts, wireIDs)
+			if gzipEncoding {
+				headers.Set("Content-Encoding", "gzip")
+			}
+		} else {
+			headers, trace = c.BuildProtocolDirectHeaders(opts)
+		}
+		req.Header = headers
+		resp, doErr := c.For(opts.Proxy).Do(req)
+		return resp, trace, doErr
+	}
+	useGzip := false
+	wirePayload := payload
+	if wireProfile == config.WireProfileWorkBuddyCLI && len(payload) > 0 && !c.wire.gzipDisabled && !c.gzipDisabled.Load() {
+		if compressed, gzErr := gzipCompress(payload); gzErr == nil {
+			wirePayload = compressed
+			useGzip = true
+		} else if logger := c.Log; logger != nil {
+			logger.Warn("workbuddy request body gzip failed; sending plaintext", "error", gzErr.Error())
+		}
+	}
+	resp, trace, err := send(wirePayload, useGzip)
 	if err != nil {
 		return Result{}, fmt.Errorf("CodeBuddy chat completion transport error: %w [region=%s site=%s endpoint=%s domain=%s model=%s]", err, region, config.NormalizeSite(opts.Site), endpoint, domain, model)
+	}
+	var preReadBody []byte
+	preRead := false
+	if useGzip && (resp.StatusCode == http.StatusUnsupportedMediaType || resp.StatusCode == http.StatusBadRequest) {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		if isGzipParseFailure(resp.StatusCode, raw) {
+			// 记住开关，后续请求直接走明文；仅重试一次。
+			c.gzipDisabled.Store(true)
+			if logger := c.Log; logger != nil {
+				logger.Warn("workbuddy upstream rejected gzip body; retrying plaintext", "status", resp.StatusCode, "endpoint", endpoint)
+			}
+			resp, trace, err = send(payload, false)
+			if err != nil {
+				return Result{}, fmt.Errorf("CodeBuddy chat completion transport error: %w [region=%s site=%s endpoint=%s domain=%s model=%s]", err, region, config.NormalizeSite(opts.Site), endpoint, domain, model)
+			}
+		} else {
+			preReadBody = raw
+			preRead = true
+		}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		raw := preReadBody
+		if !preRead {
+			raw, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		}
 		msg := extractErrorMessage(raw, resp.StatusCode)
 		c.logUpstreamFailure(msg, resp.StatusCode, body, opts, endpoint, domain, region, model)
 		return Result{}, &ChatError{

@@ -201,3 +201,181 @@ func TestApplyProfileRollsBackOnPersistFailure(t *testing.T) {
 		t.Fatalf("memory not rolled back: %+v", store.Accounts[0].Profile)
 	}
 }
+
+func TestMaskPIIIdentifierPhoneRules(t *testing.T) {
+	for _, plain := range []string{"2024-01-01", "20240101", "12345678", "123456789", "1234567890123", "2024/01/01"} {
+		if IsPIIIdentifier(plain) {
+			t.Errorf("IsPIIIdentifier(%q) should be false", plain)
+		}
+		if got := MaskPIIIdentifier(plain); got != plain {
+			t.Errorf("MaskPIIIdentifier(%q) = %q want unchanged", plain, got)
+		}
+	}
+	for _, phone := range []string{"13800138000", "+86 138-0013-8000", "+1 415-555-0100"} {
+		if !IsPIIIdentifier(phone) {
+			t.Errorf("IsPIIIdentifier(%q) should be true", phone)
+		}
+		masked := MaskPIIIdentifier(phone)
+		if masked == phone || !strings.Contains(masked, "****") || strings.Contains(masked, "38000") {
+			t.Errorf("MaskPIIIdentifier(%q) = %q", phone, masked)
+		}
+	}
+	if got := MaskPIIIdentifier("13800138000"); got != "138****8000" {
+		t.Fatalf("CN mobile mask = %q", got)
+	}
+	if got := MaskPIIIdentifier("+86 138-0013-8000"); got != "138****8000" {
+		t.Fatalf("intl CN mask = %q", got)
+	}
+	// Non-PII custom labels/dates/numeric nicknames stay intact in summaries.
+	acc := CreateAccount(Account{Label: "2024-01-01", Site: "global", BearerToken: "tok", AuthStatus: AuthStatus{UserID: "123456789", UserName: "12345678"}})
+	sum := SummarizeAccount(acc)
+	if sum.Label != "2024-01-01" || sum.UserID != "123456789" || sum.UserName != "12345678" {
+		t.Fatalf("non-PII values masked: %+v", sum)
+	}
+}
+
+func TestRecordIdentityDriftUnknownFieldsFallbackToIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "accounts.json")
+	pool := NewPool(path)
+	defer pool.Close()
+	acc, _, err := pool.Upsert(CreateAccount(Account{Site: "global", BearerToken: "tok"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fields := range [][]string{nil, {}, {"bogus", " "}} {
+		got, _, err := pool.RecordIdentityDrift(acc.ID, fields, "mismatch")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.IdentityGuard.DriftFields) != 1 || got.IdentityGuard.DriftFields[0] != "identity" {
+			t.Fatalf("fields %v -> %v want [identity]", fields, got.IdentityGuard.DriftFields)
+		}
+	}
+}
+
+func TestRecordIdentityDriftPersistFailureKeepsDriftInMemory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "accounts.json")
+	pool := NewPool(path)
+	drifted, _, err := pool.Upsert(CreateAccount(Account{Label: "d", Site: "global", BearerToken: "tok-d"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthy, _, err := pool.Upsert(CreateAccount(Account{Label: "h", Site: "global", BearerToken: "tok-h"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origWrite := poolWriteFile
+	poolWriteFile = func(string, []byte, os.FileMode) error { return errors.New("disk full") }
+	defer func() {
+		_ = pool.Close()
+		poolWriteFile = origWrite
+	}()
+	got, _, err := pool.RecordIdentityDrift(drifted.ID, []string{"uid"}, "uid mismatch")
+	if err == nil {
+		t.Fatal("expected persist error")
+	}
+	if got.ID != drifted.ID || got.IdentityGuard.DriftAt == 0 || len(got.IdentityGuard.DriftFields) != 1 || got.IdentityGuard.DriftFields[0] != "uid" {
+		t.Fatalf("returned account lost drift marker: %+v", got.IdentityGuard)
+	}
+	store, readErr := pool.Read()
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	found := false
+	for _, a := range store.Accounts {
+		if a.ID == drifted.ID {
+			found = true
+			if a.IdentityGuard.DriftAt == 0 || len(a.IdentityGuard.DriftFields) != 1 || a.IdentityGuard.DriftFields[0] != "uid" {
+				t.Fatalf("in-memory drift rolled back: %+v", a.IdentityGuard)
+			}
+		}
+		if a.ID == healthy.ID && a.IdentityGuard.DriftAt != 0 {
+			t.Fatalf("healthy account marked drift: %+v", a.IdentityGuard)
+		}
+	}
+	if !found {
+		t.Fatal("drifted account missing from memory")
+	}
+	// Automatic selection must skip the drifted account; explicit select still works.
+	sel, selErr := pool.Select(SelectOptions{Site: "global", Model: "m"})
+	if selErr != nil || sel.Account.ID != healthy.ID {
+		t.Fatalf("auto select chose %+v err=%v", sel.Account, selErr)
+	}
+	exp, expErr := pool.Select(SelectOptions{AccountID: drifted.ID, Site: "global", Model: "m"})
+	if expErr != nil || exp.Account.ID != drifted.ID {
+		t.Fatalf("explicit select = %+v err=%v", exp.Account, expErr)
+	}
+}
+
+func TestSanitizeIdentitiesDryRunAndConfirm(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "accounts.json")
+	pool := NewPool(path)
+	defer pool.Close()
+	uid := "11111111-2222-3333-4444-555555555555"
+	acc, _, err := pool.Upsert(CreateAccount(Account{
+		Label: "user@example.com", Site: "global", BearerToken: "tok",
+		AuthStatus: AuthStatus{UserID: "user@example.com", UserName: "13800138000", UserNickname: "13800138000"},
+		Profile:    &profile.Profile{FetchedAt: 1, Identity: profile.Identity{UID: uid, Nickname: "干净昵称"}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	noProfile, _, err := pool.Upsert(CreateAccount(Account{
+		Label: "clean", Site: "global", BearerToken: "tok2",
+		AuthStatus: AuthStatus{UserID: "user2@example.com"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keep, _, err := pool.Upsert(CreateAccount(Account{Label: "自定义标签", Site: "global", BearerToken: "tok3", AuthStatus: AuthStatus{UserID: "u-normal"}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(path)
+	dry, _, err := pool.SanitizeIdentities(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dry.DryRun || dry.Updated != 1 || dry.Skipped != 1 || dry.NeedsProfile != 1 || len(dry.Changes) != 1 || dry.Changes[0].AccountID != acc.ID {
+		t.Fatalf("dry result = %+v", dry)
+	}
+	afterDry, _ := os.ReadFile(path)
+	if string(before) != string(afterDry) {
+		t.Fatal("dry run modified accounts.json")
+	}
+	writes := 0
+	origWrite := poolWriteFile
+	poolWriteFile = func(name string, data []byte, perm os.FileMode) error { writes++; return origWrite(name, data, perm) }
+	defer func() { poolWriteFile = origWrite }()
+	res, _, err := pool.SanitizeIdentities(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poolWriteFile = origWrite
+	if res.DryRun || res.Updated != 1 || res.Skipped != 1 || writes != 1 {
+		t.Fatalf("confirm result=%+v writes=%d", res, writes)
+	}
+	raw, _ := os.ReadFile(path)
+	for _, forbidden := range []string{"user@example.com", "13800138000"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("accounts.json still contains %q: %s", forbidden, raw)
+		}
+	}
+	store, _ := pool.Read()
+	for _, a := range store.Accounts {
+		switch a.ID {
+		case acc.ID:
+			if a.AuthStatus.UserID != uid || a.AuthStatus.UserName != "干净昵称" || a.AuthStatus.UserNickname != "干净昵称" || a.Label != "u***@example.com" {
+				t.Fatalf("sanitized account = %+v label=%q", a.AuthStatus, a.Label)
+			}
+		case noProfile.ID:
+			if a.AuthStatus.UserID != "user2@example.com" {
+				t.Fatalf("no-profile account should be skipped unchanged: %+v", a.AuthStatus)
+			}
+		case keep.ID:
+			if a.Label != "自定义标签" || a.AuthStatus.UserID != "u-normal" {
+				t.Fatalf("non-PII account changed: %+v label=%q", a.AuthStatus, a.Label)
+			}
+		}
+	}
+}

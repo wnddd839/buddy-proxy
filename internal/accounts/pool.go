@@ -851,7 +851,7 @@ var allowedIdentityDriftFields = []string{"uid", "type", "enterpriseId", "depart
 
 func normalizeIdentityGuard(g IdentityGuard) IdentityGuard {
 	out := IdentityGuard{VerifiedAt: g.VerifiedAt, DriftAt: g.DriftAt, LastError: strutil.Truncate(g.LastError, 300)}
-	if g.DriftAt > 0 && len(g.DriftFields) > 0 {
+	if g.DriftAt > 0 {
 		seen := map[string]bool{}
 		for _, f := range g.DriftFields {
 			seen[strings.TrimSpace(f)] = true
@@ -860,6 +860,9 @@ func normalizeIdentityGuard(g IdentityGuard) IdentityGuard {
 			if seen[name] {
 				out.DriftFields = append(out.DriftFields, name)
 			}
+		}
+		if len(out.DriftFields) == 0 {
+			out.DriftFields = []string{"identity"}
 		}
 	}
 	return out
@@ -2009,7 +2012,7 @@ func (p *Pool) RecordIdentityDrift(id string, fields []string, lastErr string) (
 			LastError:   lastErr,
 		})
 		if len(guard.DriftFields) == 0 {
-			guard.DriftFields = []string{"uid"}
+			guard.DriftFields = []string{"identity"}
 		}
 		updated := previous
 		updated.IdentityGuard = guard
@@ -2020,16 +2023,21 @@ func (p *Pool) RecordIdentityDrift(id string, fields []string, lastErr string) (
 		snap := cloneStore(p.mem)
 		p.mu.Unlock()
 		if err := p.persist(false); err != nil {
+			// Drift marking is security-critical: never roll it back from memory
+			// just because the disk write failed. Keep routing fail-closed and let
+			// the background flush retry; callers still receive the drifted account.
 			p.kickFlush()
-			p.mu.Lock()
-			for j := range p.mem.Accounts {
-				if p.mem.Accounts[j].ID == id && p.mem.Accounts[j].UpdatedAt == updated.UpdatedAt && p.mem.Accounts[j].IdentityGuard.DriftAt == updated.IdentityGuard.DriftAt {
-					p.mem.Accounts[j] = previous
+			var returned Account
+			for _, item := range snap.Accounts {
+				if item.ID == id {
+					returned = item
 					break
 				}
 			}
-			p.mu.Unlock()
-			return Account{}, Store{}, err
+			if returned.ID == "" {
+				returned = cloneAccount(updated)
+			}
+			return returned, snap, err
 		}
 		for _, item := range snap.Accounts {
 			if item.ID == id {

@@ -1242,10 +1242,14 @@ func (s *Service) refreshSelected(ctx context.Context, selection accounts.Select
 	}
 	selection.Account = saved
 	s.Log.Info("codebuddy oauth credential refreshed", "accountId", saved.ID, "site", saved.Site)
-	if verified, _, verifyErr := s.VerifyRefreshedIdentity(ctx, saved); verifyErr != nil {
+	verified, _, verifyErr := s.VerifyRefreshedIdentity(ctx, saved)
+	if verifyErr != nil {
 		s.Log.Warn("codebuddy identity verification failed after token refresh", "accountId", saved.ID, "error", verifyErr.Error())
-	} else {
+	}
+	if verified.ID != "" {
 		selection.Account = verified
+	} else {
+		selection.Account = saved
 	}
 	return selection, nil
 }

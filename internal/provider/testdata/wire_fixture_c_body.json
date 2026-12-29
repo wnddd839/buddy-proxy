@@ -1,0 +1,17 @@
+{
+  "cache_retention": "long",
+  "extra_vars": {
+    "callerKey": "kept",
+    "harnessMetadata": "{\"schemaVersion\":1,\"harnessVersion\":\"2.185.0\",\"stepIndex\":0,\"contextWindowId\":\"019a0c2c-7d38-726b-9ebe-de85c35113a7\",\"agent\":{\"depth\":0}}",
+    "initiator": "user",
+    "interactionType": "prompt",
+    "growthEvent": "[{\"eventCode\":\"chat_request_send\",\"id\":\"019a0c2c-7d38-7a10-8f2a-000000000011\",\"extra\":{\"inputLength\":5,\"requestModelId\":\"gpt-5.5\",\"requestModelName\":\"GPT-5.5\",\"mode\":\"craft\",\"command\":\"\"}}]"
+  },
+  "messages": [
+    {"role": "system", "content": "You are a helpful assistant."},
+    {"role": "user", "content": "跑一下测试"}
+  ],
+  "model": "gpt-5.5",
+  "stream": true,
+  "stream_options": {"include_usage": true}
+}

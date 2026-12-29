@@ -380,3 +380,23 @@ func TestRefreshOAuthProfileBestEffortSetsVerifiedAt(t *testing.T) {
 		t.Fatalf("failed login profile fetch mutated account: %+v", got)
 	}
 }
+
+func TestVerifyRefreshedIdentityKeepsDriftWhenRecordFails(t *testing.T) {
+	svc := newIdentityTestService(t)
+	uid := "11111111-2222-3333-4444-555555555555"
+	other := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	acc := accounts.Account{
+		ID: "missing-account", Site: "global", BearerToken: "tok",
+		Profile: &profile.Profile{FetchedAt: 1, Identity: profile.Identity{UID: uid, Nickname: "old"}},
+	}
+	svc.Provider.HTTP = &http.Client{Transport: identityRT(func(r *http.Request) (*http.Response, error) {
+		return identityJSONResp(200, `{"code":0,"data":{"accounts":[{"uid":"`+other+`","nickname":"evil"}]}}`), nil
+	})}
+	got, _, err := svc.VerifyRefreshedIdentity(context.Background(), acc)
+	if got.IdentityGuard.DriftAt == 0 || len(got.IdentityGuard.DriftFields) == 0 || got.IdentityGuard.DriftFields[0] != "uid" {
+		t.Fatalf("drift marker lost when record failed: %+v err=%v", got.IdentityGuard, err)
+	}
+	if got.Profile == nil || got.Profile.UID != uid || got.Profile.Nickname != "old" {
+		t.Fatalf("profile overwritten: %+v", got.Profile)
+	}
+}

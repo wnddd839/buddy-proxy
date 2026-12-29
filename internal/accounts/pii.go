@@ -31,28 +31,44 @@ func isEmailLike(v string) bool {
 	return true
 }
 
+// isPhoneLike accepts only CN mobile numbers (11 digits, 1[3-9]xxxxxxxxx)
+// or international numbers with a leading + and 8-15 digits (spaces/hyphens
+// allowed). Dates, QQ numbers and other plain numeric strings are not phones.
 func isPhoneLike(v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return false
+	}
+	plus := strings.HasPrefix(v, "+")
 	digits := make([]byte, 0, len(v))
 	for i := 0; i < len(v); i++ {
 		ch := v[i]
 		switch {
 		case ch >= '0' && ch <= '9':
 			digits = append(digits, ch)
-		case ch == ' ' || ch == '-' || ch == '+' || ch == '(' || ch == ')':
+		case ch == ' ' || ch == '-':
 			// allowed separators
+		case ch == '+' && i == 0:
+			// leading international prefix
 		default:
 			return false
 		}
 	}
-	if len(digits) < 7 || len(digits) > 15 {
+	if plus {
+		return len(digits) >= 8 && len(digits) <= 15
+	}
+	return isCNMobile(string(digits))
+}
+
+func isCNMobile(digits string) bool {
+	if len(digits) != 11 || digits[0] != '1' {
 		return false
 	}
-	// Require a leading digit after separators; reject values with no digits.
-	return true
+	return digits[1] >= '3' && digits[1] <= '9'
 }
 
 // MaskPIIIdentifier masks email/phone-shaped values for display while
-// leaving identifiers such as WorkBuddy UUIDs untouched.
+// leaving identifiers such as WorkBuddy UUIDs and dates untouched.
 func MaskPIIIdentifier(value string) string {
 	v := strings.TrimSpace(value)
 	if v == "" {
@@ -73,11 +89,15 @@ func MaskPIIIdentifier(value string) string {
 				digits = append(digits, v[i])
 			}
 		}
-		if len(digits) >= 7 {
-			if len(digits) >= 11 {
-				return string(digits[:3]) + "****" + string(digits[len(digits)-4:])
-			}
-			return string(digits[:2]) + "****" + string(digits[len(digits)-2:])
+		d := string(digits)
+		if strings.HasPrefix(d, "86") && isCNMobile(d[2:]) {
+			d = d[2:]
+		}
+		if len(d) >= 11 {
+			return d[:3] + "****" + d[len(d)-4:]
+		}
+		if len(d) >= 7 {
+			return d[:2] + "****" + d[len(d)-4:]
 		}
 		return "***"
 	}

@@ -1,0 +1,18 @@
+{
+  "cache_retention": "long",
+  "extra_vars": {
+    "harnessMetadata": "{\"schemaVersion\":1,\"harnessVersion\":\"2.185.0\",\"stepIndex\":0,\"contextWindowId\":\"019a0c2c-7d38-709f-8808-f68b5f38f7c0\",\"agent\":{\"depth\":0}}",
+    "initiator": "user",
+    "interactionType": "prompt"
+  },
+  "max_tokens": 4096,
+  "messages": [
+    {"role": "system", "content": "You are a helpful assistant."},
+    {"role": "user", "content": "hello"}
+  ],
+  "model": "deepseek-v4.1-flash",
+  "reasoning_effort": "high",
+  "reasoning_summary": "auto",
+  "stream": true,
+  "stream_options": {"include_usage": true}
+}

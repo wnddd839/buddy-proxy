@@ -135,17 +135,18 @@ func (s *Service) VerifyRefreshedIdentity(ctx context.Context, account accounts.
 	fetched, err := s.FetchAccountProfile(verifyCtx, account)
 	if err != nil {
 		if isProfileIdentityMismatch(err) {
-			saved, store, derr := s.Pool.RecordIdentityDrift(account.ID, []string{"uid"}, "uid does not match bound identity")
-			if derr != nil {
-				if s.Log != nil {
-					s.Log.Warn("codebuddy identity drift record failed", "accountId", account.ID, "error", derr.Error())
-				}
-				return account, accounts.Store{}, nil
+			fields := []string{"uid"}
+			saved, store, derr := s.Pool.RecordIdentityDrift(account.ID, fields, "uid does not match bound identity")
+			if saved.ID == "" {
+				saved = markAccountIdentityDrift(account, fields, "uid does not match bound identity")
+			}
+			if derr != nil && s.Log != nil {
+				s.Log.Warn("codebuddy identity drift persist failed; keeping in-memory drift", "accountId", account.ID, "error", derr.Error())
 			}
 			if s.Log != nil {
 				s.Log.Warn("codebuddy identity drift detected after token refresh", "accountId", account.ID, "fields", "uid")
 			}
-			return saved, store, nil
+			return saved, store, derr
 		}
 		if s.Log != nil {
 			s.Log.Warn("codebuddy identity check skipped after token refresh", "accountId", account.ID, "error", sanitizeProfileError(err))
@@ -154,26 +155,29 @@ func (s *Service) VerifyRefreshedIdentity(ctx context.Context, account accounts.
 	}
 	if fields := identityDriftFields(account, fetched); len(fields) > 0 {
 		saved, store, derr := s.Pool.RecordIdentityDrift(account.ID, fields, "identity mismatch after token refresh")
-		if derr != nil {
-			if s.Log != nil {
-				s.Log.Warn("codebuddy identity drift record failed", "accountId", account.ID, "error", derr.Error())
-			}
-			return account, accounts.Store{}, nil
+		if saved.ID == "" {
+			saved = markAccountIdentityDrift(account, fields, "identity mismatch after token refresh")
+		}
+		if derr != nil && s.Log != nil {
+			s.Log.Warn("codebuddy identity drift persist failed; keeping in-memory drift", "accountId", account.ID, "error", derr.Error())
 		}
 		if s.Log != nil {
-			s.Log.Warn("codebuddy identity drift detected after token refresh", "accountId", account.ID, "fields", strings.Join(fields, ","))
+			s.Log.Warn("codebuddy identity drift detected after token refresh", "accountId", account.ID, "fields", joinDriftFields(fields))
 		}
-		return saved, store, nil
+		return saved, store, derr
 	}
 	saved, store, aerr := s.Pool.ApplyProfile(account.ID, fetched)
 	if aerr != nil {
 		if errors.Is(aerr, accounts.ErrProfileIdentityMismatch) {
-			if drifted, dstore, derr := s.Pool.RecordIdentityDrift(account.ID, []string{"uid"}, "uid does not match bound identity"); derr == nil {
-				if s.Log != nil {
-					s.Log.Warn("codebuddy identity drift detected after token refresh", "accountId", account.ID, "fields", "uid")
-				}
-				return drifted, dstore, nil
+			fields := []string{"uid"}
+			drifted, dstore, derr := s.Pool.RecordIdentityDrift(account.ID, fields, "uid does not match bound identity")
+			if drifted.ID == "" {
+				drifted = markAccountIdentityDrift(account, fields, "uid does not match bound identity")
 			}
+			if s.Log != nil {
+				s.Log.Warn("codebuddy identity drift detected after token refresh", "accountId", account.ID, "fields", "uid")
+			}
+			return drifted, dstore, derr
 		}
 		if s.Log != nil {
 			s.Log.Warn("codebuddy identity profile update failed after token refresh", "accountId", account.ID, "error", aerr.Error())
@@ -195,9 +199,15 @@ func (s *Service) refreshOAuthProfileBestEffort(ctx context.Context, account acc
 	fetched, err := s.FetchAccountProfile(pctx, account)
 	if err != nil {
 		if isProfileIdentityMismatch(err) {
-			if saved, _, derr := s.Pool.RecordIdentityDrift(account.ID, []string{"uid"}, "uid does not match bound identity"); derr == nil {
-				account = saved
+			fields := []string{"uid"}
+			saved, _, derr := s.Pool.RecordIdentityDrift(account.ID, fields, "uid does not match bound identity")
+			if saved.ID == "" {
+				saved = markAccountIdentityDrift(account, fields, "uid does not match bound identity")
 			}
+			if derr != nil && s.Log != nil {
+				s.Log.Warn("codebuddy identity drift persist failed; keeping in-memory drift", "accountId", account.ID, "error", derr.Error())
+			}
+			account = saved
 		}
 		if s.Log != nil {
 			s.Log.Warn("codebuddy profile fetch after login skipped", "accountId", account.ID, "error", sanitizeProfileError(err))
@@ -212,6 +222,22 @@ func (s *Service) refreshOAuthProfileBestEffort(ctx context.Context, account acc
 		return account
 	}
 	return saved
+}
+
+// markAccountIdentityDrift returns a local copy marked as drifted when the
+// pool could not persist (or already returned) the drift marker.
+func markAccountIdentityDrift(account accounts.Account, fields []string, lastErr string) accounts.Account {
+	out := accounts.CloneAccount(account)
+	if len(fields) == 0 {
+		fields = []string{"identity"}
+	}
+	out.IdentityGuard.DriftAt = time.Now().UnixMilli()
+	out.IdentityGuard.DriftFields = append([]string(nil), fields...)
+	if len(fields) == 0 {
+		out.IdentityGuard.DriftFields = []string{"identity"}
+	}
+	out.IdentityGuard.LastError = lastErr
+	return out
 }
 
 func joinDriftFields(fields []string) string {

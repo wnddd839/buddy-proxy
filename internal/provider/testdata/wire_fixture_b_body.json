@@ -1,0 +1,16 @@
+{
+  "cache_retention": "long",
+  "extra_vars": {
+    "harnessMetadata": "{\"schemaVersion\":1,\"harnessVersion\":\"2.185.0\",\"stepIndex\":1,\"previous\":{\"conversationMessageId\":\"019a0c2c7d387a108f2a0000000023\"},\"contextWindowId\":\"019a0c2c-7d38-7aca-a1f4-16835ece12f3\",\"agent\":{\"depth\":0}}",
+    "initiator": "agent",
+    "interactionType": "prompt"
+  },
+  "messages": [
+    {"role": "user", "content": "hi"},
+    {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+  ],
+  "model": "glm-5.3",
+  "stream": true,
+  "stream_options": {"include_usage": true}
+}

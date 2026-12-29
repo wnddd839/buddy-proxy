@@ -793,6 +793,15 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			"concurrency": s.Svc.ConcurrencyStatus(),
 		})
 		return
+	case path == "/direct-admin/api/wire-profile" && r.Method == http.MethodGet:
+		// 只读诊断：只返回当前 WireProfile 与可能发送的头名列表，绝不返回任何头值/凭据。
+		profile := config.NormalizeWireProfile(s.Svc.Config().WireProfile)
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{
+			"ok":          true,
+			"wireProfile": profile,
+			"headerNames": provider.WireHeaderNames(profile),
+		})
+		return
 	case path == "/direct-admin/api/usage" && r.Method == http.MethodGet:
 		rangeName := strings.TrimSpace(r.URL.Query().Get("range"))
 		// Page size default 20; usagejournal.normalizePageSize caps at 100.
@@ -1113,6 +1122,9 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		return
 	case path == "/direct-admin/api/codebuddy/accounts/backfill-profiles" && r.Method == http.MethodPost:
 		s.handleAccountsBackfillProfiles(w, r)
+		return
+	case path == "/direct-admin/api/codebuddy/accounts/sanitize-identities" && r.Method == http.MethodPost:
+		s.handleAccountsSanitizeIdentities(w, r)
 		return
 	// Batch check-in for enabled accounts. Defaults to the active pool site so the
 	// button follows CODEBUDDY_SITE; optional body {"site":"domestic"} overrides it.
@@ -1704,13 +1716,15 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		if verified, verifyStore, verifyErr := s.Svc.VerifyRefreshedIdentity(r.Context(), saved); verifyErr != nil {
+		verified, verifyStore, verifyErr := s.Svc.VerifyRefreshedIdentity(r.Context(), saved)
+		if verifyErr != nil {
 			s.Svc.Log.Warn("codebuddy identity verification failed after admin refresh", "accountId", saved.ID, "error", verifyErr.Error())
-		} else {
+		}
+		if verified.ID != "" {
 			saved = verified
-			if len(verifyStore.Accounts) > 0 {
-				store = verifyStore
-			}
+		}
+		if len(verifyStore.Accounts) > 0 {
+			store = verifyStore
 		}
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
 			"ok":       true,

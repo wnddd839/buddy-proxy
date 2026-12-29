@@ -1,0 +1,144 @@
+package accounts
+
+import (
+	"strings"
+	"time"
+)
+
+// IdentitySanitizeChange lists the fields touched for one account.
+type IdentitySanitizeChange struct {
+	AccountID string   `json:"accountId"`
+	Fields    []string `json:"fields"`
+}
+
+// IdentitySanitizeResult is the aggregate response for identity cleanup.
+type IdentitySanitizeResult struct {
+	OK           bool                     `json:"ok"`
+	DryRun       bool                     `json:"dryRun"`
+	Scanned      int                      `json:"scanned"`
+	Updated      int                      `json:"updated"`
+	Skipped      int                      `json:"skipped"`
+	NeedsProfile int                      `json:"needsProfile,omitempty"`
+	Changes      []IdentitySanitizeChange `json:"changes"`
+}
+
+// SanitizeAccountIdentities removes raw email/phone values from an account's
+// identity and display fields without touching its credentials or Profile.
+// Accounts whose PII userId has no Profile.UID are skipped (needsProfile) so
+// de-duplication never receives an empty identity.
+func SanitizeAccountIdentities(account Account) (Account, []string, bool) {
+	out := cloneAccount(account)
+	profileUID := ""
+	profileNickname := ""
+	if out.Profile != nil {
+		profileUID = strings.TrimSpace(out.Profile.UID)
+		profileNickname = strings.TrimSpace(out.Profile.Nickname)
+	}
+	if IsPIIIdentifier(out.AuthStatus.UserID) {
+		if profileUID == "" || IsPIIIdentifier(profileUID) {
+			return account, nil, true
+		}
+		out.AuthStatus.UserID = profileUID
+	}
+	var fields []string
+	if IsPIIIdentifier(account.AuthStatus.UserID) {
+		fields = append(fields, "authStatus.userId")
+	}
+	usableNickname := ""
+	if profileNickname != "" && !IsPIIIdentifier(profileNickname) {
+		usableNickname = profileNickname
+	}
+	if IsPIIIdentifier(out.AuthStatus.UserName) {
+		out.AuthStatus.UserName = usableNickname
+		fields = append(fields, "authStatus.userName")
+	}
+	if IsPIIIdentifier(out.AuthStatus.UserNickname) {
+		out.AuthStatus.UserNickname = usableNickname
+		fields = append(fields, "authStatus.userNickname")
+	}
+	if IsPIIIdentifier(out.Label) {
+		out.Label = MaskPIIIdentifier(out.Label)
+		fields = append(fields, "label")
+	}
+	if out.Profile != nil {
+		if IsPIIIdentifier(out.Profile.Nickname) {
+			out.Profile.Nickname = MaskPIIIdentifier(out.Profile.Nickname)
+			fields = append(fields, "profile.nickname")
+		}
+		for i := range out.Profile.Identities {
+			if IsPIIIdentifier(out.Profile.Identities[i].Nickname) {
+				out.Profile.Identities[i].Nickname = MaskPIIIdentifier(out.Profile.Identities[i].Nickname)
+				fields = append(fields, "profile.identities.nickname")
+			}
+		}
+		for i := range out.Profile.Accounts {
+			if IsPIIIdentifier(out.Profile.Accounts[i].Nickname) {
+				out.Profile.Accounts[i].Nickname = MaskPIIIdentifier(out.Profile.Accounts[i].Nickname)
+				fields = append(fields, "profile.identities.nickname")
+			}
+		}
+	}
+	if len(fields) == 0 {
+		return account, nil, false
+	}
+	return out, dedupeFields(fields), false
+}
+
+func dedupeFields(fields []string) []string {
+	seen := make(map[string]bool, len(fields))
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if !seen[f] {
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// SanitizeIdentities scans the pool and optionally persists all identity
+// cleanups in a single write. dryRun leaves memory and disk untouched.
+func (p *Pool) SanitizeIdentities(dryRun bool) (IdentitySanitizeResult, Store, error) {
+	result := IdentitySanitizeResult{OK: true, DryRun: dryRun, Changes: []IdentitySanitizeChange{}}
+	if p == nil {
+		return result, EmptyStore(), ErrAccountNotFound
+	}
+	p.mu.Lock()
+	if err := p.ensureLoadedLocked(); err != nil {
+		p.mu.Unlock()
+		return result, Store{}, err
+	}
+	now := time.Now().UnixMilli()
+	for i := range p.mem.Accounts {
+		result.Scanned++
+		cleaned, fields, needsProfile := SanitizeAccountIdentities(p.mem.Accounts[i])
+		if needsProfile {
+			result.Skipped++
+			result.NeedsProfile++
+			continue
+		}
+		if len(fields) == 0 {
+			continue
+		}
+		result.Updated++
+		result.Changes = append(result.Changes, IdentitySanitizeChange{AccountID: p.mem.Accounts[i].ID, Fields: fields})
+		if !dryRun {
+			cleaned.UpdatedAt = now
+			p.mem.Accounts[i] = cleaned
+		}
+	}
+	if dryRun || result.Updated == 0 {
+		out := cloneStore(p.mem)
+		p.mu.Unlock()
+		return result, out, nil
+	}
+	p.mem = NormalizeStore(p.mem)
+	p.gen++
+	snap := cloneStore(p.mem)
+	p.mu.Unlock()
+	if err := p.persist(false); err != nil {
+		p.kickFlush()
+		return result, snap, err
+	}
+	return result, snap, nil
+}
