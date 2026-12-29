@@ -37,7 +37,8 @@ func (s *Server) writeResponsesError(w http.ResponseWriter, status int, code, me
 
 func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request, keySite string) {
 	var req openai.ResponsesRequest
-	if err := httputil.ReadJSONLimited(r, &req, s.maxJSONBodyBytes); err != nil {
+	rawBody, err := httputil.ReadJSONRawLimited(r, s.maxJSONBodyBytes)
+	if err != nil {
 		if errors.Is(err, httputil.ErrBodyTooLarge) {
 			s.writeResponsesError(w, http.StatusRequestEntityTooLarge, "request_too_large", s.bodyTooLargeMessage())
 			return
@@ -45,6 +46,11 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request, keySite
 		s.writeResponsesError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON body")
 		return
 	}
+	if err := decodeJSONUseNumber(rawBody, &req); err != nil {
+		s.writeResponsesError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON body")
+		return
+	}
+	extraVars, extraFields, _ := extractPassthroughFields(rawBody, responsesBodyKnownKeys)
 	if strings.TrimSpace(req.Model) == "" {
 		s.writeResponsesError(w, http.StatusBadRequest, "invalid_request", "model is required")
 		return
@@ -94,6 +100,9 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request, keySite
 		TopP:                req.TopP,
 		MaxCompletionTokens: req.MaxTokens(),
 		ReasoningEffort:     req.ReasoningEffort(),
+		ExtraVars:           extraVars,
+		ExtraFields:         extraFields,
+		PromptCacheKey:      req.PromptCacheKey,
 		SessionKey:          sessionKey,
 		SessionKeySource:    sessionKeySource,
 		ClientHint:          sessionpin.ClientHint(r.Header),

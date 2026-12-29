@@ -484,10 +484,15 @@ type CompleteOptions struct {
 	ReasoningEffort     string
 	Reasoning           map[string]any
 	Thinking            map[string]any
-	ExcludeIDs          []string
-	OnDelta             func(string)
-	OnThinkingDelta     func(string)
-	OnEvent             func(provider.Event)
+	// ExtraVars/ExtraFields/PromptCacheKey are passed through to the provider
+	// only when WireProfile=workbuddy-cli.
+	ExtraVars       map[string]any
+	ExtraFields     map[string]any
+	PromptCacheKey  string
+	ExcludeIDs      []string
+	OnDelta         func(string)
+	OnThinkingDelta func(string)
+	OnEvent         func(provider.Event)
 	// DeliverToolDeltas 透传给 provider：调用方真的会转发 tool_call_delta 时为 true。
 	DeliverToolDeltas bool
 	RefreshRetry      bool
@@ -588,6 +593,9 @@ func (s *Service) chatOptionsFromAccount(account accounts.Account, opts Complete
 		ReasoningEffort:     opts.ReasoningEffort,
 		Reasoning:           opts.Reasoning,
 		Thinking:            opts.Thinking,
+		ExtraVars:           opts.ExtraVars,
+		ExtraFields:         opts.ExtraFields,
+		PromptCacheKey:      opts.PromptCacheKey,
 		BearerToken:         account.BearerToken,
 		UserID:              accounts.AccountEffectiveUserID(account),
 		BaseURL:             baseURL,

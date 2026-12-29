@@ -437,7 +437,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 		Thinking            map[string]any   `json:"thinking"`
 		PromptCacheKey      string           `json:"prompt_cache_key"`
 	}
-	if err := httputil.ReadJSONLimited(r, &body, s.maxJSONBodyBytes); err != nil {
+	rawBody, err := httputil.ReadJSONRawLimited(r, s.maxJSONBodyBytes)
+	if err != nil {
 		if errors.Is(err, httputil.ErrBodyTooLarge) {
 			httputil.WriteJSON(w, http.StatusRequestEntityTooLarge, openai.NewError(s.bodyTooLargeMessage(), "invalid_request_error"))
 			return
@@ -445,6 +446,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 		httputil.WriteJSON(w, http.StatusBadRequest, openai.NewError("Invalid JSON body", "invalid_request_error"))
 		return
 	}
+	if err := decodeJSONUseNumber(rawBody, &body); err != nil {
+		httputil.WriteJSON(w, http.StatusBadRequest, openai.NewError("Invalid JSON body", "invalid_request_error"))
+		return
+	}
+	extraVars, extraFields, rawPromptCacheKey := extractPassthroughFields(rawBody, chatBodyKnownKeys)
+	promptCacheKey := strutil.First(body.PromptCacheKey, rawPromptCacheKey)
 	tools, searchRequested, err := openai.ChatSearchTools(body.Tools, body.WebSearchOptions != nil, body.ToolChoice)
 	if err != nil {
 		httputil.WriteJSON(w, http.StatusBadRequest, openai.NewError(err.Error(), "invalid_request_error"))
@@ -473,7 +480,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 	}
 	// 会话键必须在任何 system 改写之前算好：strip 档会剥掉身份句，
 	// 若在剥离后再算，不同客户端的空 system 会撞成同一个键。
-	sessionKey, sessionKeySource := sessionpin.Key(r.Header, body.PromptCacheKey, body.Messages)
+	sessionKey, sessionKeySource := sessionpin.Key(r.Header, promptCacheKey, body.Messages)
 	completeOpts := gateway.CompleteOptions{
 		AccountID:           requestBinding(r).AccountID,
 		FixedAccount:        requestBinding(r).AccountID != "",
@@ -487,6 +494,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 		ReasoningEffort:     reasoningEffort,
 		Reasoning:           body.Reasoning,
 		Thinking:            body.Thinking,
+		ExtraVars:           extraVars,
+		ExtraFields:         extraFields,
+		PromptCacheKey:      promptCacheKey,
 		SessionKey:          sessionKey,
 		SessionKeySource:    sessionKeySource,
 		ClientHint:          sessionpin.ClientHint(r.Header),
