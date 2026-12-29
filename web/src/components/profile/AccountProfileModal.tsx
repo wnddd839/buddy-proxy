@@ -261,9 +261,15 @@ export function AccountProfileModal({
           setErrorKind('refresh');
           showToast(driftMsg, 'error');
         } else {
-          setError(`刷新用户资料失败：${msg}`);
+          const friendly =
+            errorCode === 'profile_empty'
+              ? 'WorkBuddy 未返回有效资料，已保留上次缓存'
+              : errorCode === 'refresh_in_progress'
+                ? '该账号资料正在刷新，请稍后重试'
+                : msg;
+          setError(`刷新用户资料失败：${friendly}`);
           setErrorKind('refresh');
-          showToast(`刷新用户资料失败：${msg}`, 'error');
+          showToast(`刷新用户资料失败：${friendly}`, 'error');
         }
       } finally {
         if (refreshFlightRef.current?.epoch === epoch) refreshFlightRef.current = null;

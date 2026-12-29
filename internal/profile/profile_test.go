@@ -279,8 +279,9 @@ func TestParseErrorsAndNoSensitiveLeakInErrors(t *testing.T) {
 	}{
 		{"malformed", `not-json`, CodeInvalidResponse},
 		{"envelope-code", `{"code":12151,"msg":"secret-msg-body","data":null}`, CodeUpstreamError},
-		{"no-identities", `{"code":0,"data":{"accounts":[]}}`, CodeInvalidResponse},
-		{"all-skipped", `{"code":0,"data":{"accounts":[{"uid":""},{"uid":"u-1","enterpriseId":"","type":"enterprise"}]}}`, CodeInvalidResponse},
+		{"no-identities", `{"code":0,"data":{"accounts":[]}}`, CodeProfileEmpty},
+		{"data-null", `{"code":0,"data":null}`, CodeProfileEmpty},
+		{"all-skipped", `{"code":0,"data":{"accounts":[{"uid":""},{"uid":"u-1","enterpriseId":"","type":"enterprise"}]}}`, CodeProfileEmpty},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

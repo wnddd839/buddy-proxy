@@ -994,3 +994,12 @@ describe('用户画像强化 Round 1 修复', () => {
     expect(sanitizeIdentityDriftFields(['a/b', '<script>', ''])).toEqual([]);
   });
 });
+
+describe('profile Round 3 error mapping and guard contracts', () => {
+  it('刷新失败按错误码展示中文提示，不泄露上游原文', () => {
+    expect(profileModal).toContain("'profile_empty'");
+    expect(profileModal).toContain('WorkBuddy 未返回有效资料，已保留上次缓存');
+    expect(profileModal).toContain("'refresh_in_progress'");
+    expect(profileModal).toContain('该账号资料正在刷新，请稍后重试');
+  });
+});

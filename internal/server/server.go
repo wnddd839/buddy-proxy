@@ -67,6 +67,12 @@ type Server struct {
 	// oauthMu 串行化管理台 OAuth 的 start/poll/launch/callback，避免旧会话的
 	// 在途轮询或旧回调覆盖/污染新会话。
 	oauthMu sync.Mutex
+	// profileRefreshMu 记录每个账号在途的手工资料刷新，避免多标签页/并发请求
+	// 重复抓取上游并重复评估身份漂移。
+	profileRefreshMu       sync.Mutex
+	profileRefreshInFlight map[string]struct{}
+	// backfillMu 保证同一时间只有一个全局画像回填任务。
+	backfillMu sync.Mutex
 }
 
 func New(cfg config.Config, svc *gateway.Service) *Server {

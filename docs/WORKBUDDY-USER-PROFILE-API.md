@@ -570,6 +570,7 @@
 - 身份冲突返回 409：`{ok:false, code:"identity_mismatch", error, accountId, fields:[...], account, profile}`；`fields` 只含技术字段名，不含原值；账号同时记录 `identityGuard` 漂移且暂停自动选号，不覆盖本地画像。
 - `POST .../profile/backfill-profiles` 返回 `{ok, scanned, updated, failed, skipped}`；`POST .../sanitize-identities` 默认 dry-run，`{confirm:true}` 才落盘，返回 `{ok, dryRun, scanned, updated, skipped, changes}`。
 - 超时：默认 9s（可被调用方 context 缩短）；429/5xx/超时只读 GET 最多重试 1 次；CN 主端点 `/v2/plugin/accounts`，404/405/501/空 accounts 回退 `/v2/plugin/account`；不跟随 HTTP 重定向；非 loopback 拒绝明文 http；账号有绑定代理时优先账号代理。
+- 并发保护：同一账号手工刷新在途时再次请求返回 409 `code=refresh_in_progress`；全局 backfill 在途时再次触发返回 409 `code=backfill_in_progress`。
 
 ### 9.2 Profile JSON（扁平契约）
 
@@ -589,7 +590,7 @@
 ### 9.4 已知未实现/后续项
 
 - 第 4.3 节建议的嵌套 `schemaVersion/site/contact/links/avatar/status/stale/identityVerified/identityDrift[]` 结构尚未采用；当前为扁平兼容结构（前端已按扁平契约白名单）。
-- `profile_empty` 独立错误码尚未与 `invalid_response` 区分；`/console/account` 备2 降级链未启用。
+- `profile_empty` 已独立区分（空 data / accounts[] / 无可用身份 → 502 code=`profile_empty`，保留旧画像）；`/console/account` 备2 降级链未启用。
 - 前端 DOM/真实浏览器自动化测试（jsdom/RTL）仍缺，现有测试以外层纯函数 + SSR/源码契约断言为主。
 - backfill 并发/进度、Profile 独立持久化、Flush 读盘合并、429 退避与登录/刷新身份核对异步化属后续性能轮次。
 

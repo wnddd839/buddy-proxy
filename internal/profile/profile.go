@@ -30,6 +30,7 @@ const (
 	CodeUpstreamHTTP     = "upstream_http_error"
 	CodeUpstreamError    = "upstream_error"
 	CodeInvalidResponse  = "invalid_response"
+	CodeProfileEmpty     = "profile_empty"
 )
 
 // Error is a sanitized profile fetch error. It never embeds the raw upstream
@@ -779,7 +780,7 @@ func parseRoot(root any, req FetchRequest, domestic bool) (Profile, error) {
 		}
 	}
 	if len(identities) == 0 {
-		return Profile{}, &Error{Code: CodeInvalidResponse, Message: "WorkBuddy profile API returned no usable identity"}
+		return Profile{}, &Error{Code: CodeProfileEmpty, Message: "WorkBuddy profile API returned no usable identity"}
 	}
 	sortIdentities(identities)
 	prior := req.Prior
@@ -946,7 +947,10 @@ func extractRows(root any) ([]map[string]any, error) {
 			}
 		}
 		var payload any = v
-		if data, ok := v["data"]; ok && data != nil {
+		if data, ok := v["data"]; ok {
+			if data == nil {
+				return nil, &Error{Code: CodeProfileEmpty, Message: "WorkBuddy profile API returned an empty profile"}
+			}
 			payload = data
 		}
 		switch p := payload.(type) {
@@ -975,7 +979,7 @@ func mapsFromArray(arr []any) ([]map[string]any, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, &Error{Code: CodeInvalidResponse, Message: "WorkBuddy profile API returned no identity rows"}
+		return nil, &Error{Code: CodeProfileEmpty, Message: "WorkBuddy profile API returned an empty profile"}
 	}
 	return out, nil
 }

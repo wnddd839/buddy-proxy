@@ -32,6 +32,31 @@ func (s *Server) findAccountForProfile(id string) (accounts.Account, accounts.St
 	return selected, accounts.Store{}, nil
 }
 
+func (s *Server) beginProfileRefresh(id string) bool {
+	if s == nil || strings.TrimSpace(id) == "" {
+		return false
+	}
+	s.profileRefreshMu.Lock()
+	defer s.profileRefreshMu.Unlock()
+	if s.profileRefreshInFlight == nil {
+		s.profileRefreshInFlight = make(map[string]struct{})
+	}
+	if _, exists := s.profileRefreshInFlight[id]; exists {
+		return false
+	}
+	s.profileRefreshInFlight[id] = struct{}{}
+	return true
+}
+
+func (s *Server) endProfileRefresh(id string) {
+	if s == nil {
+		return
+	}
+	s.profileRefreshMu.Lock()
+	delete(s.profileRefreshInFlight, id)
+	s.profileRefreshMu.Unlock()
+}
+
 // handleAccountProfileGet returns the cached sanitized profile and never
 // calls the upstream WorkBuddy API.
 func (s *Server) handleAccountProfileGet(w http.ResponseWriter, r *http.Request, id string) {
@@ -74,6 +99,17 @@ func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Requ
 		})
 		return
 	}
+	if !s.beginProfileRefresh(selected.ID) {
+		httputil.WriteJSON(w, http.StatusConflict, map[string]any{
+			"ok":        false,
+			"error":     "profile refresh already in progress",
+			"code":      "refresh_in_progress",
+			"accountId": selected.ID,
+			"profile":   selected.Profile,
+		})
+		return
+	}
+	defer s.endProfileRefresh(selected.ID)
 	fetched, err := s.Svc.FetchAccountProfile(r.Context(), selected)
 	if err != nil {
 		if isProfileUIDMismatch(err) {

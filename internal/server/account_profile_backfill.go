@@ -22,6 +22,11 @@ func (s *Server) handleAccountsBackfillProfiles(w http.ResponseWriter, r *http.R
 		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "account pool unavailable"})
 		return
 	}
+	if !s.backfillMu.TryLock() {
+		httputil.WriteJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "profile backfill already running", "code": "backfill_in_progress"})
+		return
+	}
+	defer s.backfillMu.Unlock()
 	var body struct {
 		Limit int `json:"limit"`
 	}
@@ -30,7 +35,7 @@ func (s *Server) handleAccountsBackfillProfiles(w http.ResponseWriter, r *http.R
 		return
 	}
 	if body.Limit < 0 {
-		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "limit 必须为正整数"})
+		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "limit 不能为负数（0 表示全部账号）"})
 		return
 	}
 	store, err := s.Svc.Pool.Read()
