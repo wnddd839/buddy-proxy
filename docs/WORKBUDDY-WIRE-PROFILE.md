@@ -1033,6 +1033,6 @@ Phase 2 只做头/体/ID 对齐，**不**默认引入 uTLS 或重写传输；出
 
 ### 8.4 运行观测（2026-12-29 追加）
 
-- `GET /direct-admin/api/wire-profile` 除 profile/headerNames 外返回 `protoStats`（chat 出站 `resp.Proto` + TLS `NegotiatedProtocol` 计数，来自 provider 进程内观测，不存头/凭据）。
+- `GET /direct-admin/api/wire-profile` 除 profile/headerNames 外返回 `protoStats`（chat 出站 `resp.Proto` + TLS `NegotiatedProtocol` 计数，来自 provider 进程内观测，不存头/凭据）与 `wireHttp2Disabled`（当前 `CODEBUDDY_WIRE_HTTP2=0` 开关状态）。
 - 生产 legacy 实测：global chat 200 后 `protoStats` 为 `{"HTTP/2.0|alpn=h2": 1}`，说明当前出口链实际协商 HTTP/2。
 - `CODEBUDDY_WIRE_HTTP2=0` 可关闭 ForceAttemptHTTP2/ALPN（现有开关，仅 http/1.1）用于 A/B；切换前仍建议单账号/区域 canary 并观察 11128/10085/12153 与 protoStats。

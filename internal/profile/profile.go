@@ -654,7 +654,7 @@ func fetchOnce(ctx context.Context, client *http.Client, req FetchRequest, base,
 		if attempt == 1 || ctx.Err() != nil || !retryableProfileError(err) {
 			return nil, err
 		}
-		delay := 100 * time.Millisecond
+		delay := 100*time.Millisecond + time.Duration(time.Now().UnixNano()%int64(100*time.Millisecond))
 		if pe, ok := err.(*Error); ok {
 			if pe.HTTPStatus == http.StatusTooManyRequests && pe.RetryAfter > maxRetryAfter {
 				// Respect a long Retry-After instead of blocking the admin request.

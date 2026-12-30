@@ -569,7 +569,7 @@
 - `POST /direct-admin/api/codebuddy/accounts/{id}/profile/refresh`：抓取并合并；成功返回 `{ok:true, accountId, profile, account, accounts}`；抓取失败保留旧缓存并用 `warning` 标注。上游较旧快照不会覆盖本地（`stale:true, updated:false`）。
 - 身份冲突返回 409：`{ok:false, code:"identity_mismatch", error, accountId, fields:[...], account, profile}`；`fields` 只含技术字段名，不含原值；账号同时记录 `identityGuard` 漂移且暂停自动选号，不覆盖本地画像。
 - `POST .../profile/backfill-profiles` 返回 `{ok, attempted, updated, failed, skipped}`；默认并发 2（可选 `concurrency` 1–4），单账号超时 6s，整体上限 2min；在途时返回 409 `backfill_in_progress`；`POST .../sanitize-identities` 默认 dry-run，`{confirm:true}` 才落盘，返回 `{ok, dryRun, scanned, updated, skipped, changes}`。
-- 超时：默认 9s（可被调用方 context 缩短）；响应体上限 1MB、最多解析 256 行身份；429 尊重 `Retry-After`（>1s 直接返回不重试，<=1s 等待后重试），5xx/网络错误重试前退避 100ms；4xx/5xx 在读取 body 前先分类返回；CN 主端点 `/v2/plugin/accounts`，404/405/501/空 accounts 回退 `/v2/plugin/account`；不跟随 HTTP 重定向；非 loopback 拒绝明文 http；账号有绑定代理时优先账号代理。
+- 超时：默认 9s（可被调用方 context 缩短）；响应体上限 1MB、最多解析 256 行身份；429 尊重 `Retry-After`（>1s 直接返回不重试，<=1s 等待后重试），5xx/网络错误重试前退避 100ms + 抖动（0–100ms）；4xx/5xx 在读取 body 前先分类返回；CN 主端点 `/v2/plugin/accounts`，404/405/501/空 accounts 回退 `/v2/plugin/account`；不跟随 HTTP 重定向；非 loopback 拒绝明文 http；账号有绑定代理时优先账号代理。
 - 并发保护：同一账号手工刷新在途时再次请求返回 409 `code=refresh_in_progress`；全局 backfill 在途时再次触发返回 409 `code=backfill_in_progress`。
 
 ### 9.2 Profile JSON（扁平契约）

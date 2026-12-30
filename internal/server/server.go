@@ -826,6 +826,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			"wireProfile":       effective,
 			"effectiveProfile":  effective,
 			"configuredProfile": configured,
+			"wireHttp2Disabled": cfg.WireHTTP2Disabled,
 			"headerNames":       provider.WireHeaderNames(effective),
 			"protoStats":        protoStats,
 		})
