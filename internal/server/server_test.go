@@ -885,6 +885,15 @@ type imageUpstream struct {
 }
 
 func (t *imageUpstream) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodGet || req.Body == nil {
+		return &http.Response{
+			StatusCode: http.StatusNotFound,
+			Status:     http.StatusText(http.StatusNotFound),
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":"not found"}`)),
+			Request:    req,
+		}, nil
+	}
 	raw, _ := io.ReadAll(req.Body)
 	t.mu.Lock()
 	t.paths = append(t.paths, req.URL.Path)

@@ -26,6 +26,9 @@ func (s *Service) ImageFromPool(ctx context.Context, opts ImageOptions) (ImageRe
 	}
 	site := s.requestSite(CompleteOptions{Site: opts.Site})
 	product := s.ActiveProduct()
+	if m := strings.TrimSpace(opts.Model); m != "" && !strings.EqualFold(m, "auto") {
+		s.ensureModelCatalogLoaded(ctx, site, product)
+	}
 	upstreamModel := s.resolveUpstreamModelFor(site, product, opts.Model)
 	// 出图接口不接受“免费聊天模型名”来豁免积分保护：图片计费口径独立，
 	// 客户端可控 body.model 若指向免费聊天模型会绕过 quota floor/耗尽保护。

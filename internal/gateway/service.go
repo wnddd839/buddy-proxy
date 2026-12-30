@@ -140,12 +140,14 @@ type Service struct {
 	efforts   map[string]provider.EffortProfile
 	// modelAliases 是「站点 → 公开模型 ID → 上游真实模型 ID」映射，
 	// 由编目刷新时写入；请求路径只读它，不在热路径触发编目拉取。
-	modelAliasesMu sync.RWMutex
-	modelAliases   map[string]map[string]string
-	modelFree      map[string]map[string]bool
-	modelFreeAt    map[string]int64
-	modelMissAt    map[string]int64
-	Pins           *sessionpin.Table
+	modelAliasesMu     sync.RWMutex
+	modelAliases       map[string]map[string]string
+	modelFree          map[string]map[string]bool
+	modelPaid          map[string]map[string]bool
+	modelFreeAt        map[string]int64
+	modelMissAt        map[string]int64
+	modelInitAttemptAt map[string]int64
+	Pins               *sessionpin.Table
 	// Conversations 让钉住的会话在账号不变时复用上游 X-Conversation-ID。
 	Conversations *sessionpin.ConversationTable
 	Journal       *usagejournal.Journal
@@ -874,11 +876,17 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 	}
 	site := s.requestSite(opts)
 	product := s.ActiveProduct()
-	// 带 -free 的规范公开名可能不是上游真实 ID：必须先兜底刷新编目/别名，
-	// 再解析公开名→上游真实 ID；否则冷启动/切换后首次请求会把公开名原样发上游报 11102。
+	// 冷启动或切换产品后目录尚未初始化时，先同步拉一次编目以建立公开名→真实上游 ID 映射
+	// （含付费模型如 hy4.1-flash → hy4.1-flash-paid 与 -free 模型）；随后校验 -free 限免状态。
+	if m := strings.TrimSpace(opts.Model); m != "" && !strings.EqualFold(m, "auto") {
+		s.ensureModelCatalogLoaded(ctx, site, product)
+	}
 	freeModel := s.isFreeModelFor(site, product, opts.Model)
 	if strings.HasSuffix(strings.TrimSpace(opts.Model), "-free") {
 		freeModel = s.modelIsFreeWithRefresh(ctx, site, product, opts.Model)
+		if !freeModel && s.isRevokedFreeModelFor(site, product, opts.Model) {
+			return CompleteResult{}, fmt.Errorf("模型 %s 已结束限免或转为收费，已拒绝按付费模型发送", strings.TrimSpace(opts.Model))
+		}
 	}
 	opts.UpstreamModel = s.resolveUpstreamModelFor(site, product, opts.Model)
 	pinKey := SessionPinKey(opts.SessionKey, site)
@@ -1861,8 +1869,10 @@ func (s *Service) invalidateModelsCache() {
 	s.modelAliasesMu.Lock()
 	s.modelAliases = map[string]map[string]string{}
 	s.modelFree = map[string]map[string]bool{}
+	s.modelPaid = map[string]map[string]bool{}
 	s.modelFreeAt = map[string]int64{}
 	s.modelMissAt = map[string]int64{}
+	s.modelInitAttemptAt = map[string]int64{}
 	s.modelAliasesMu.Unlock()
 }
 

@@ -94,6 +94,9 @@ func (s *Service) TestAccountChat(ctx context.Context, account accounts.Account,
 	reqCtx, cancel := withChatTestTimeout(ctx)
 	defer cancel()
 
+	if m := strings.TrimSpace(model); m != "" && !strings.EqualFold(m, "auto") {
+		s.ensureModelCatalogLoaded(reqCtx, site, s.ActiveProduct())
+	}
 	upstreamModel := s.resolveUpstreamModel(site, model)
 	chatOpts := s.chatOptionsFromAccount(account, CompleteOptions{
 		Model:         model,

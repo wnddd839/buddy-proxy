@@ -36,6 +36,7 @@ func (s *Service) storeModelAliasesFor(site, product string, list []models.Model
 	scope := modelCatalogScope(site, product)
 	aliases := models.ModelAliases(list)
 	free := make(map[string]bool, len(list))
+	paidUpstreams := make(map[string]bool, len(list))
 	for _, m := range list {
 		publicID := strings.TrimSpace(m.ID)
 		if publicID == "" {
@@ -43,6 +44,15 @@ func (s *Service) storeModelAliasesFor(site, product string, list []models.Model
 		}
 		if publicID != "" {
 			free[publicID] = m.IsFree()
+		}
+		if m.Free != nil && !*m.Free {
+			up := strings.TrimSpace(m.UpstreamID)
+			if up == "" {
+				up = publicID
+			}
+			if up != "" {
+				paidUpstreams[up] = true
+			}
 		}
 	}
 	s.modelAliasesMu.Lock()
@@ -52,22 +62,33 @@ func (s *Service) storeModelAliasesFor(site, product string, list []models.Model
 	if s.modelFree == nil {
 		s.modelFree = map[string]map[string]bool{}
 	}
+	if s.modelPaid == nil {
+		s.modelPaid = map[string]map[string]bool{}
+	}
 	if s.modelFreeAt == nil {
 		s.modelFreeAt = map[string]int64{}
 	}
 	// 合并而不是覆盖别名表：一次暂时/局部编目（例如桌面 /v3/config 失败回落）
-	// 不应把仍可用的公开名→上游 ID 映射整表抹掉；新编目覆盖同 ID 映射。
+	// 不应把仍可用的公开名→上游 ID 映射整表抹掉；但若新编目明确将该上游模型
+	// 归类为收费，必须删除旧的 -free 别名，防止限免结束后继续静默路由到收费模型。
 	mergedAliases := aliases
 	if prev := s.modelAliases[scope]; len(prev) > 0 {
 		mergedAliases = maps.Clone(prev)
+		for k, v := range prev {
+			if _, inNew := aliases[k]; !inNew && strings.HasSuffix(k, "-free") && (paidUpstreams[v] || paidUpstreams[strings.TrimSuffix(k, "-free")]) {
+				delete(mergedAliases, k)
+			}
+		}
 		for k, v := range aliases {
 			mergedAliases[k] = v
 		}
 	}
 	s.modelAliases[scope] = mergedAliases
-	// 免费表仍整体替换（配合 5min TTL fail-closed），避免已结束的限免继续豁免。
+	// 免费表与收费上游表整体替换（配合 5min TTL fail-closed），避免已结束的限免继续豁免或误路由。
 	s.modelFree[scope] = free
+	s.modelPaid[scope] = paidUpstreams
 	s.modelFreeAt[scope] = time.Now().UnixNano()
+	delete(s.modelInitAttemptAt, scope)
 	s.modelAliasesMu.Unlock()
 }
 
@@ -118,6 +139,60 @@ func (s *Service) freeStatusFresh(site, product string) bool {
 	at := s.modelFreeAt[scope]
 	s.modelAliasesMu.RUnlock()
 	return at > 0 && time.Since(time.Unix(0, at)) <= modelFreeTTL
+}
+
+// ensureModelCatalogLoaded 在指定站点+产品的编目尚未初始化时执行一次有界同步加载，
+// 确保冷启动或切换产品后的首次聊天/出图请求都能拿到公开名→上游真实 ID 映射
+// （例如 hy4.1-flash → hy4.1-flash-paid、deepseek-v4.1-flash → -sg）。
+// 加载失败或无凭证时退避 30s，避免异常上游持续拖慢正常请求。
+func (s *Service) ensureModelCatalogLoaded(ctx context.Context, site, product string) {
+	if s == nil {
+		return
+	}
+	scope := modelCatalogScope(site, product)
+	s.modelAliasesMu.RLock()
+	loaded := s.modelFreeAt[scope] > 0
+	lastAttempt := s.modelInitAttemptAt[scope]
+	s.modelAliasesMu.RUnlock()
+	if loaded {
+		return
+	}
+	if lastAttempt > 0 && time.Since(time.Unix(0, lastAttempt)) < 30*time.Second {
+		return
+	}
+	refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_, _ = s.ListModelsForSite(refreshCtx, site, false)
+	s.modelAliasesMu.Lock()
+	if s.modelFreeAt[scope] == 0 {
+		if s.modelInitAttemptAt == nil {
+			s.modelInitAttemptAt = map[string]int64{}
+		}
+		s.modelInitAttemptAt[scope] = time.Now().UnixNano()
+	}
+	s.modelAliasesMu.Unlock()
+}
+
+// isRevokedFreeModelFor 判断带 -free 后缀的公开模型是否在新鲜编目中已明确转为收费。
+// 仅当编目新鲜且对应上游模型已明确标注非免费时返回 true，不误伤局部缺失或未知定价。
+func (s *Service) isRevokedFreeModelFor(site, product, model string) bool {
+	model = strings.TrimSpace(model)
+	if s == nil || !strings.HasSuffix(model, "-free") {
+		return false
+	}
+	scope := modelCatalogScope(site, product)
+	s.modelAliasesMu.RLock()
+	at := s.modelFreeAt[scope]
+	fresh := at > 0 && time.Since(time.Unix(0, at)) <= modelFreeTTL
+	if !fresh || s.modelFree[scope][model] {
+		s.modelAliasesMu.RUnlock()
+		return false
+	}
+	paid := s.modelPaid[scope]
+	base := strings.TrimSuffix(model, "-free")
+	revoked := paid[model] || paid[base]
+	s.modelAliasesMu.RUnlock()
+	return revoked
 }
 
 // modelIsFreeWithRefresh 是请求热路径的免费判定与编目兜底刷新：

@@ -128,6 +128,16 @@ func (t *scriptedChatTransport) RoundTrip(req *http.Request) (*http.Response, er
 			Request:    req,
 		}, nil
 	}
+	if req.Method == http.MethodGet {
+		t.mu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusNotFound,
+			Status:     http.StatusText(http.StatusNotFound),
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":"not found"}`)),
+			Request:    req,
+		}, nil
+	}
 	t.chatCalls = append(t.chatCalls, token)
 	// Guard: this is a catch-all branch; GET probes (models lister, OAuth poll)
 	// arrive here with a nil Body and io.ReadAll(nil) panics.
