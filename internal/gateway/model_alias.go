@@ -46,12 +46,11 @@ func (s *Service) storeModelAliasesFor(site, product string, list []models.Model
 			free[publicID] = m.IsFree()
 		}
 		if m.Free != nil && !*m.Free {
-			up := strings.TrimSpace(m.UpstreamID)
-			if up == "" {
-				up = publicID
-			}
-			if up != "" {
+			if up := strings.ToLower(strings.TrimSpace(m.UpstreamID)); up != "" {
 				paidUpstreams[up] = true
+			}
+			if publicID != "" {
+				paidUpstreams[strings.ToLower(publicID)] = true
 			}
 		}
 	}
@@ -75,7 +74,8 @@ func (s *Service) storeModelAliasesFor(site, product string, list []models.Model
 	if prev := s.modelAliases[scope]; len(prev) > 0 {
 		mergedAliases = maps.Clone(prev)
 		for k, v := range prev {
-			if _, inNew := aliases[k]; !inNew && strings.HasSuffix(k, "-free") && (paidUpstreams[v] || paidUpstreams[strings.TrimSuffix(k, "-free")]) {
+			if _, inNew := aliases[k]; !inNew && strings.HasSuffix(k, "-free") &&
+				(paidUpstreams[strings.ToLower(v)] || paidUpstreams[strings.ToLower(strings.TrimSuffix(k, "-free"))]) {
 				delete(mergedAliases, k)
 			}
 		}
@@ -189,8 +189,8 @@ func (s *Service) isRevokedFreeModelFor(site, product, model string) bool {
 		return false
 	}
 	paid := s.modelPaid[scope]
-	base := strings.TrimSuffix(model, "-free")
-	revoked := paid[model] || paid[base]
+	base := strings.ToLower(strings.TrimSuffix(model, "-free"))
+	revoked := paid[strings.ToLower(model)] || paid[base]
 	s.modelAliasesMu.RUnlock()
 	return revoked
 }

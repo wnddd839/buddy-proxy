@@ -550,4 +550,40 @@ func TestRevokedFreeModelPrunesAliasAndRejectsRequest(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("paid model foo should still work: %v", err)
 	}
+
+	// 5) 多变体（foo-free + foo-paid 均转为收费）归并后仅留 foo → foo-paid 时，
+	//    旧 foo-free 别名同样被清且 CompleteFromPool / TestAccountChat 均拒发。
+	tr.mu.Lock()
+	tr.catalogJSON = `{"models":[{"id":"bar-free","name":"Bar","credits":"x0.00"},{"id":"bar-paid","name":"Bar","credits":"x0.03"}]}`
+	tr.chatBodies = nil
+	tr.mu.Unlock()
+	if _, err := svc.ListModelsForSite(context.Background(), "domestic", true); err != nil {
+		t.Fatal(err)
+	}
+	tr.mu.Lock()
+	tr.catalogJSON = `{"models":[{"id":"bar-free","name":"Bar","credits":"x0.03"},{"id":"bar-paid","name":"Bar","credits":"x0.03"}]}`
+	tr.chatBodies = nil
+	tr.mu.Unlock()
+	if _, err := svc.ListModelsForSite(context.Background(), "domestic", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CompleteFromPool(context.Background(), CompleteOptions{
+		Model:    "bar-free",
+		Messages: []map[string]any{{"role": "user", "content": "hi"}},
+	}); err == nil {
+		t.Fatal("multi-variant revoked bar-free must be rejected")
+	}
+	store, err := svc.Pool.Read()
+	if err != nil || len(store.Accounts) == 0 {
+		t.Fatalf("read pool: %v", err)
+	}
+	if res := svc.TestAccountChat(context.Background(), store.Accounts[0], "bar-free"); res.OK {
+		t.Fatalf("TestAccountChat must reject revoked bar-free, got %+v", res)
+	}
+	tr.mu.Lock()
+	gotBodies = len(tr.chatBodies)
+	tr.mu.Unlock()
+	if gotBodies != 0 {
+		t.Fatalf("revoked bar-free must not hit upstream in chat or chattest, got %d requests", gotBodies)
+	}
 }
