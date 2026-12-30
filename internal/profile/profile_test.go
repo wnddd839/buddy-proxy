@@ -410,7 +410,7 @@ func TestResolveBaseURLRules(t *testing.T) {
 		{"cn-workbuddy-base", FetchRequest{Site: "domestic", BaseURL: "https://www.workbuddy.cn"}, "https://www.workbuddy.cn"},
 		{"gl-workbuddy-base", FetchRequest{Site: "global", BaseURL: "https://www.workbuddy.ai"}, "https://www.workbuddy.ai"},
 		{"cn-tencent-base", FetchRequest{Site: "domestic", BaseURL: "https://copilot.tencent.com/v2"}, "https://copilot.tencent.com/v2"},
-		{"cn-tencentbuddy-domain", FetchRequest{Site: "domestic", Domain: "wb.tencentbuddy.com"}, "https://wb.tencentbuddy.com"},
+		{"cn-tencentbuddy-domain-rejected", FetchRequest{Site: "domestic", Domain: "wb.tencentbuddy.com"}, "https://www.codebuddy.cn"},
 		{"api-endpoint-host", FetchRequest{Site: "global", APIEndpoint: "https://www.workbuddy.ai/v2/chat/completions"}, "https://www.workbuddy.ai"},
 		{"api-endpoint-cn", FetchRequest{Site: "domestic", APIEndpoint: "https://www.workbuddy.cn/v2/chat/completions"}, "https://www.workbuddy.cn"},
 		{"api-endpoint-cn-codebuddy", FetchRequest{Site: "domestic", APIEndpoint: "https://www.codebuddy.cn/v2/chat/completions"}, "https://www.codebuddy.cn"},

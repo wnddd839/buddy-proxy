@@ -124,6 +124,55 @@ func TestFileSyncErrorPreservesOldFile(t *testing.T) {
 	}
 }
 
+func TestFileSyncsParentDirAfterRename(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "dir-sync.json")
+	if err := Write(path, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := syncDir
+	called := 0
+	syncDir = func(got string) error {
+		called++
+		if got != dir {
+			t.Fatalf("syncDir(%q) want %q", got, dir)
+		}
+		if cur, err := os.ReadFile(path); err != nil || string(cur) != "new" {
+			t.Fatalf("target not renamed before dir sync: %q err=%v", cur, err)
+		}
+		if temps := tempEntries(t, dir, path); len(temps) != 0 {
+			t.Fatalf("temp leftovers before dir sync: %v", temps)
+		}
+		return orig(got)
+	}
+	t.Cleanup(func() { syncDir = orig })
+
+	if err := Write(path, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if called != 1 {
+		t.Fatalf("syncDir called %d times, want 1", called)
+	}
+}
+
+func TestFileDirSyncErrorIsReturned(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "dir-sync-err.json")
+	orig := syncDir
+	syncDir = func(string) error { return errors.New("dir sync failed") }
+	t.Cleanup(func() { syncDir = orig })
+	if err := Write(path, []byte("new"), 0o600); err == nil {
+		t.Fatal("expected directory sync error")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "new" {
+		t.Fatalf("renamed file must remain after dir sync failure: %q err=%v", got, err)
+	}
+	if temps := tempEntries(t, dir, path); len(temps) != 0 {
+		t.Fatalf("temp leftovers: %v", temps)
+	}
+}
+
 func TestFileEmptyPath(t *testing.T) {
 	if err := Write("", []byte("x"), 0o600); err == nil {
 		t.Fatal("expected error for empty path")

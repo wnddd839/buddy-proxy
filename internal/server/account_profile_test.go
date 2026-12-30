@@ -397,7 +397,7 @@ func TestAdminProfileRefreshCNEndpointAndMultiIdentity(t *testing.T) {
 		mu.Lock()
 		paths = append(paths, r.URL.Path)
 		mu.Unlock()
-		if r.URL.Host != "www.codebuddy.cn" || r.Header.Get("X-Enterprise-Id") != "ent-cn" || r.Header.Get("X-Tenant-Id") != "ent-cn" || r.Header.Get("X-Domain") != "www.codebuddy.cn" {
+		if r.URL.Host != "www.workbuddy.cn" || r.Header.Get("X-Enterprise-Id") != "ent-cn" || r.Header.Get("X-Tenant-Id") != "ent-cn" || r.Header.Get("X-Domain") != "www.workbuddy.cn" {
 			t.Errorf("CN request host=%s headers=%v", r.URL.Host, r.Header)
 		}
 		return profileResponse(200, `{"code":0,"data":{"accounts":[{"uid":"u-cn","nickname":"国内","avatarUrl":"https://cdn.example/cn.png?token=CN-AVATAR-TOKEN","enterpriseId":"ent-cn","enterprise":{"name":"国内企业"},"type":"enterprise","phoneNumber":"13800130000"},{"uid":"u-cn","nickname":"国内个人","enterpriseId":"personal","type":"personal","lastLogin":5}]}}`), nil

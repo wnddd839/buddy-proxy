@@ -5,6 +5,11 @@
 
 ---
 
+## 未发布 · 账号池持久化与错误映射加固
+
+- **账号池 sidecar 持久化文档**：补充 `accounts.json.bak`（上一版硬链接轮转，`0600`）、`.deleted.json`、`.identity-drift.json`、`.fetched-at.json`、`.corrupt*` 隔离文件的权限、恢复、升级/降级、磁盘占用与降级行为说明（见 `docs/guides/configuration.md` 与 `docs/architecture/overview.md`）。
+- **管理接口错误脱敏**：DELETE / SetEnabled 及账号池读写路径不再把所有错误映射为 404 或回显原始 `err.Error()`；按语义映射 404/400/409/503/500，`ErrPoolClosed`/`ErrStoreCorrupt`/`ErrIdentityGuardDegraded` 返回 503 通用文案，内部路径与 sidecar 文件名不再泄漏到客户端、聊天错误或日志字段；401/403/409 业务码与 `Retry-After` 保持不变。
+
 ## v0.9.1 · 2026-12-05 · 签到统计、同站备用链与上游思考档位
 
 - **签到统计（[#83](https://github.com/wnddd839/buddy-proxy/issues/83)）**：管理台状态接口在普通刷新和强制刷新时都返回签到结果、48 小时签到次数与下次签到时间。自动签到统计只计入启用了已保存签到规则的账号；确认已签到时统一显示「今日已签到」。

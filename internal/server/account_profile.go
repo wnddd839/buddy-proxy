@@ -93,11 +93,7 @@ func (s *Server) endProfileRefresh(id string) {
 func (s *Server) handleAccountProfileGet(w http.ResponseWriter, r *http.Request, id string) {
 	selected, _, err := s.findAccountForProfile(id)
 	if err != nil {
-		if errors.Is(err, accounts.ErrAccountNotFound) {
-			httputil.WriteJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
-			return
-		}
-		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "failed to read account pool"})
+		s.writeAccountError(w, "codebuddy account profile read", err)
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
@@ -113,11 +109,7 @@ func (s *Server) handleAccountProfileGet(w http.ResponseWriter, r *http.Request,
 func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Request, id string) {
 	selected, _, err := s.findAccountForProfile(id)
 	if err != nil {
-		if errors.Is(err, accounts.ErrAccountNotFound) {
-			httputil.WriteJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
-			return
-		}
-		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "failed to read account pool"})
+		s.writeAccountError(w, "codebuddy account profile refresh read", err)
 		return
 	}
 	if !accounts.HasCredentials(selected) {

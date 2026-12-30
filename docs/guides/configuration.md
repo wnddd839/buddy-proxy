@@ -68,7 +68,22 @@ CODEBUDDY_PROXY_API_KEYS=cbp_fixed:account=<账号池中的id>
 | `CODEBUDDY_PROXY_ENV_FILE` | 自动探测 | 强制指定 env 文件路径。未设时：已有 `.env` 则用它，否则 `~/.codebuddy/proxy.env` |
 | `CODEBUDDY_PROXY_QUOTA_FLOOR_CREDITS` | `0` | 选号门槛：缓存余额低于该值的账号不参与选号，`0` = 不启用。数据源与配额耗尽同一口径（缓存的 billing credits）。管理台「选号门槛」可热更新，无需重启 |
 
-账号文件以 `0600` 权限写入。备份与迁移只需复制这个 JSON。
+账号文件以 `0600` 权限写入，父目录尝试 `0700`。持久化会按需要生成以下同目录文件（均 `0600`，除非另行说明；升级/降级无需迁移，旧版本会忽略这些 sidecar）：
+
+| 文件 | 作用 | 恢复 / 降级行为 |
+|------|------|----------------|
+| `proxy-accounts.json` | 账号池主文件；写入走 temp + rename 原子替换 | 损坏（非法 JSON、`accounts` 缺失/null、账号凭据全丢）时 fail-closed，不会用后续写入覆盖 |
+| `proxy-accounts.json.bak` | 上一版主文件的 last-good 备份；稳态写入用硬链接轮转（O(1)、不复制正文），首次加载/写入时若不存在则创建独立副本 | 主文件损坏时停进程、把 `.bak` 复制回主文件后重启即可；加载不会改写已有备份 |
+| `proxy-accounts.json.deleted.json` | 删除墓碑（已删账号 ID 列表，排序后写入）；防止主文件写失败或重启后已删账号复活 | 主文件写入成功且墓碑合并后清空；损坏时隔离为 `.corrupt` 并禁用磁盘合并（fail-closed），需人工处理 |
+| `proxy-accounts.json.identity-drift.json` | 身份漂移安全标记；持久化 `IdentityGuard` 漂移/校验时间 | 写入失败或损坏时自动选号 fail-closed（返回 503），显式按账号操作/管理台仍可用；修复 sidecar 后重启恢复 |
+| `proxy-accounts.json.fetched-at.json` | 画像 `fetchedAt` 覆盖值，避免旧快照在重启后覆盖新画像 | 损坏时隔离为 `.corrupt` 并忽略，不阻断主流程 |
+| `proxy-accounts.json<sidecar>.corrupt` / `...corrupt-<unixnano>` | 损坏 sidecar 的隔离文件（时间戳后缀避免覆盖旧证据） | 诊断用，确认无需保留后可手动删除；不参与读取 |
+
+**磁盘占用**：稳态约为主文件 2 份（主文件 + 硬链接轮转出的 `.bak`）再加墓碑/漂移/画像时间戳 sidecar；轮转不做整文件拷贝，写入不产生额外 O(n) 副本。损坏隔离文件会保留到人工清理。
+
+**升级/降级**：没有格式版本升级步骤；sidecar 向量由当前版本按需创建。降级到不识别 sidecar 的旧版本时，仅主文件被读写，旧版本可能忽略墓碑/漂移提示，建议降级前先停进程并完成修复写回。
+
+**错误与降级**：管理接口对账号池/存储错误使用固定脱敏文案（不暴露绝对路径、`.bak`/sidecar 文件名）：`ErrPoolClosed`、`ErrStoreCorrupt`、`ErrIdentityGuardDegraded` → `503`；账号不存在 → `404`；无凭据 → `400`；禁用/冷却/额度低于下限/画像冲突 → `409`；其他内部错误 → `500 internal server error`（详情只写服务端日志）。`accounts.json` 损坏时请从 `.bak` 恢复，或删除主文件后重新登录导入（未识别账号不会被静默丢弃）。备份与迁移复制主文件即可，sidecar 为可重建的安全/诊断状态。
 
 建议一进程一份 `proxy-accounts.json`。请求回写（Flush）会按 id 吸收磁盘上新增的账号，避免整表覆盖抹掉外部加号；Delete / Upsert 仍直接写盘。双实例同时删/加仍可能打架。无凭据账号仍会被 Normalize 丢掉。加号优先走管理台。
 

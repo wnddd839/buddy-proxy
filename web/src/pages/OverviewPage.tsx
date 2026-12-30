@@ -12,11 +12,8 @@ import type {
   StatusPayload,
   UsageViewPayload,
 } from '@/types/api';
-import {
-  computeAccountStates,
-  computeCreditLevel,
-  type ConcurrencySummary,
-} from '@/lib/domain';
+import { type ConcurrencySummary } from '@/lib/domain';
+import { poolCreditsFallbackLabel, summarizePoolAccountCounts } from '@/lib/profile';
 import {
   formatCompactNumber,
   formatHitRate,
@@ -111,38 +108,19 @@ export function OverviewPage({
   );
 
   const poolSummary = useMemo(() => {
-    let healthy = 0;
-    let attention = 0;
-    let enabled = 0;
-    let remaining = 0;
-    let unlimited = false;
-    let withSnapshot = 0;
-
-    for (const a of siteAccounts) {
-      if (!a.enabled) continue;
-      enabled++;
-      const states = computeAccountStates(a);
-      const usage = usageByAccount[a.id];
-      const creditLvl = usage?.credits ? computeCreditLevel(usage) : 'good';
-      const hasIssue =
-        !(a.loggedIn && a.hasCredentials) ||
-        a.tokenExpired ||
-        !!a.lastError ||
-        states.length > 0 ||
-        creditLvl !== 'good';
-      if (hasIssue) attention++;
-      else healthy++;
-
-      if (usage?.credits) {
-        withSnapshot++;
-        if (usage.credits.unlimited) unlimited = true;
-        else if (usage.credits.remaining != null) remaining += Number(usage.credits.remaining);
-      } else if (a.quotaRemaining != null) {
-        withSnapshot++;
-        remaining += Number(a.quotaRemaining);
-      }
-    }
-    return { healthy, attention, enabled, remaining, unlimited, withSnapshot };
+    // 与 PoolPage / 侧边栏共用同一口径：企业账号不因消费者 quota=0 计入问题、
+    // 漂移账号计入问题，企业 credits 不混入消费者剩余积分。
+    const counts = summarizePoolAccountCounts(siteAccounts, usageByAccount);
+    return {
+      healthy: counts.ok,
+      attention: counts.issue,
+      enabled: counts.enabled,
+      remaining: counts.remaining,
+      unlimited: counts.unlimited,
+      withSnapshot: counts.withSnapshot,
+      enterprise: counts.enterprise,
+      personalEnabled: counts.personalEnabled,
+    };
   }, [siteAccounts, usageByAccount]);
 
   const stats = status?.stats || {};
@@ -193,7 +171,7 @@ export function OverviewPage({
         : '缓存 —';
 
   return (
-    <div id="tab-overview" className="ds-page-enter space-y-6">
+    <div id="tab-overview" role="tabpanel" aria-labelledby="nav-tab-overview" className="ds-page-enter space-y-6">
       <PageHeader
         title="统计总览"
         subtitle={`${rangeLabel}代理流量、缓存效率与实时运行态势 · 号池维护已整合至左侧「账号池」。`}
@@ -227,7 +205,7 @@ export function OverviewPage({
       <ScopeNote>
         口径：请求/失败数与 Token 消耗来自落盘统计，随上方所选区间变化；取不到落盘数据时
         回退到进程内累计（重启清零）。「1h 峰值」取各分钟桶峰值的最大值，不是最近 1 分钟；
-        「限流」是限流事件次数，不是账号数；Credits 为当前站点有余额快照账号的合计，无快照账号不计入。
+        「限流」是限流事件次数，不是账号数；Credits 为当前站点有余额快照账号的合计（仅统计消费者账号，企业积分与无快照账号不计入）。
             </ScopeNote>
 
       {/* 静默失效命中：旧面板放在首屏，移植后不能只剩一个入口。
@@ -374,7 +352,7 @@ export function OverviewPage({
                   ? '不限量'
                   : poolSummary.withSnapshot > 0
                     ? `${formatCompactNumber(Math.round(poolSummary.remaining))} 分`
-                    : '—'}
+                    : poolCreditsFallbackLabel(poolSummary)}
               </span>
             )}
           </div>

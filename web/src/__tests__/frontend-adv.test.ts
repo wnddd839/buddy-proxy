@@ -346,7 +346,7 @@ describe('frontend adversarial fix source contracts', () => {
     expect(app).toContain('usageSeqRef.current[accountId] = seq');
     expect(app).toContain('const isLatest = () => usageSeqRef.current[accountId] === seq;');
     expect(app).toContain('superseded: true');
-    expect(app).toContain('if (result.ok && !result.superseded) await refreshStatus(false);');
+    expect(app).toContain('if (result.ok && !result.superseded) await refreshStatusAfterUsage();');
     expect(apiTypes).toContain('superseded?: boolean');
     expect(apiTypes).toContain('stale?: boolean');
     expect(apiTypes).toContain('updated?: boolean');

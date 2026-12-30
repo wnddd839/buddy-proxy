@@ -607,7 +607,7 @@ export function ModelsPage({
               : '配置加载中…';
 
   return (
-    <div id="tab-models" className="ds-page-enter space-y-5">
+    <div id="tab-models" role="tabpanel" aria-labelledby="nav-tab-models" className="ds-page-enter space-y-5">
       <PageHeader
         title="模型编目与跨区路由"
         subtitle="点击模型卡片即可复制 ID，实时标注当前号池可用/冷却/额度不足账号数；下方按方向配置跨区改写与备用链。"

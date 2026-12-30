@@ -16,6 +16,7 @@ import type {
 import {
   bareModelId,
   beijingMinuteOfDay,
+  formatCompactNumber,
   formatNextCheckin,
   formatResetAt,
   normalizeSite,
@@ -59,19 +60,32 @@ export function summarizeConcurrency(c?: ConcurrencyPayload | null): Concurrency
   }
   const accountsKnown = Array.isArray(c.accounts);
   const views = accountsKnown ? (c.accounts as ConcurrencyAccountView[]) : [];
-  const globalInFlight = c.globalInFlight || 0;
+  const nonNegativeInt = (raw: unknown): number => {
+    const n =
+      typeof raw === 'number'
+        ? raw
+        : typeof raw === 'string' && raw.trim() !== ''
+          ? Number(raw)
+          : NaN;
+    return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+  };
+  const globalInFlight = nonNegativeInt(c.globalInFlight);
   let peakInFlight = 0;
   let rateLimits = 0;
-  const byAccount: Record<string, ConcurrencyAccountView> = {};
+  // 空原型避免 accountId 为 __proto__/constructor 时污染原型或静默丢失。
+  const byAccount: Record<string, ConcurrencyAccountView> = Object.create(null);
 
   for (const a of views) {
     if (!a) continue;
-    byAccount[a.accountId] = a;
-    if ((a.peakInFlight || 0) > peakInFlight) peakInFlight = a.peakInFlight;
-    rateLimits += a.rateLimits60 || 0;
+    const inFlight = nonNegativeInt(a.inFlight);
+    const peak = nonNegativeInt(a.peakInFlight);
+    const limited = nonNegativeInt(a.rateLimits60);
+    byAccount[a.accountId] = { ...a, inFlight, peakInFlight: peak, rateLimits60: limited };
+    if (peak > peakInFlight) peakInFlight = peak;
+    rateLimits += limited;
   }
   if (!Array.isArray(c.accounts)) {
-    rateLimits = typeof c.rateLimits === 'number' ? c.rateLimits : 0;
+    rateLimits = nonNegativeInt(c.rateLimits);
   }
 
   return { globalInFlight, peakInFlight, rateLimits, byAccount, known: true, accountsKnown };
@@ -180,8 +194,11 @@ export interface ExpirySummary {
 
 function formatPackageNumber(value?: number | null): string {
   if (value == null) return '未知';
-  if (Number(value) === -1) return '不限量';
-  return String(value);
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '未知';
+  if (n === -1) return '不限量';
+  if (Math.abs(n) >= 1e12) return formatCompactNumber(n);
+  return String(n);
 }
 
 /** 计算单个账号的积分包到期明细（不修改入参原数组） */
@@ -189,8 +206,11 @@ export function computeExpirySummary(
   usage?: AccountUsageItem | null,
   now = Date.now(),
 ): ExpirySummary {
-  const packages = ((usage?.credits?.packages) || []).slice().sort((a, b) => {
-    return (a.expiresAt || Infinity) - (b.expiresAt || Infinity);
+  const rawPackages = usage?.credits?.packages;
+  const packages = (Array.isArray(rawPackages) ? rawPackages.slice() : []).sort((a, b) => {
+    const ax = Number.isFinite(Number(a?.expiresAt)) && Number(a?.expiresAt) > 0 ? Number(a.expiresAt) : Infinity;
+    const bx = Number.isFinite(Number(b?.expiresAt)) && Number(b?.expiresAt) > 0 ? Number(b.expiresAt) : Infinity;
+    return ax - bx;
   });
 
   let expiringCount7d = 0;
@@ -199,7 +219,9 @@ export function computeExpirySummary(
   const day = 86_400_000;
 
   const rows: ExpiryPackageRow[] = packages.map((p) => {
-    const expiry = Number(p.expiresAt) || 0;
+    // 极端 expiresAt（NaN/Infinity/非数字）按「到期未知」处理，不能显示成有效或 Infinity。
+    const rawExpiry = Number(p.expiresAt);
+    const expiry = Number.isFinite(rawExpiry) && rawExpiry > 0 ? rawExpiry : 0;
     const left = Number(p.remaining);
     if (Number.isFinite(left) && left > 0) remainingTotal += left;
     const delta = expiry - now;
@@ -244,7 +266,10 @@ export function computeExpirySummary(
     remainingTotal,
     expiringCount7d,
     expiringAmount7d,
-    checkedAt: usage?.quota?.checkedAt || null,
+    checkedAt:
+      usage?.quota?.checkedAt != null && Number.isFinite(Number(usage.quota.checkedAt))
+        ? Number(usage.quota.checkedAt)
+        : null,
     rows,
   };
 }
@@ -281,9 +306,12 @@ export function computeAccountStates(a: AccountSummary, now = Date.now()): Accou
 export function computeCreditLevel(usage?: AccountUsageItem | null): 'good' | 'warn' | 'bad' {
   const c = usage?.credits;
   let level: 'good' | 'warn' | 'bad' = 'good';
-  if (c && !c.unlimited && Number(c.total) > 0) {
-    const ratio = Number(c.remaining) / Number(c.total);
-    if (ratio <= 0.05 || Number(c.remaining) <= 0) level = 'bad';
+  const total = Number(c?.total);
+  const remaining = Number(c?.remaining);
+  // 非有限/负总量不参与健康判定，避免 NaN 比值或 Infinity 把账号误判。
+  if (c && !c.unlimited && Number.isFinite(total) && total > 0 && Number.isFinite(remaining)) {
+    const ratio = remaining / total;
+    if (ratio <= 0.05 || remaining <= 0) level = 'bad';
     else if (ratio <= 0.2) level = 'warn';
   }
   if (usage?.notify?.level === 'bad') level = 'bad';
@@ -732,7 +760,7 @@ export function normalizeModelName(model?: string): string {
 }
 
 export function parseHHMMToMinutes(hhmm?: string): number | null {
-  if (!hhmm) return null;
+  if (!hhmm || typeof hhmm !== 'string') return null;
   const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(hhmm.trim());
   if (!m) return null;
   return Number(m[1]) * 60 + Number(m[2]);

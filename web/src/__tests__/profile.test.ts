@@ -471,7 +471,7 @@ describe('用户画像入口与 Modal 可访问性', () => {
     expect(pool).toContain("import { AccountProfileModal } from '@/components/profile/AccountProfileModal'");
     expect(pool).toContain('openAccountProfileModal');
     expect(pool).toContain('用户画像');
-    expect(pool).toMatch(/aria-label={`用户画像 ${a.label || a.id}`}/);
+    expect(pool).toContain('aria-label={`用户画像 ${accountAriaName(a)}`}');
     expect(pool).toContain('onClick={() => openAccountProfileModal(a)}');
     expect(pool).toContain('<AccountProfileModal');
     expect(pool).toContain('usage={profileModalAccount ? usageByAccount[profileModalAccount.id] : undefined}');
@@ -963,7 +963,7 @@ describe('用户画像强化 Round 1 修复', () => {
     expect(app).toContain('return { ok: true }');
     expect(app).toContain('return { ok: false, error: msg }');
     expect(app).toContain('const result = await fetchAccountUsage(id, silent)');
-    expect(app).toContain('if (result.ok && !result.superseded) await refreshStatus(false);');
+    expect(app).toContain('if (result.ok && !result.superseded) await refreshStatusAfterUsage();');
     expect(app).toContain('return result;');
     expect(app).not.toContain("showToast(`查余额失败：${msg}`, 'error')");
     expect(pool).toContain("creditDisplay.kind === 'error'");

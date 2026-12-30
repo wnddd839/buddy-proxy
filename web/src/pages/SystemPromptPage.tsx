@@ -574,7 +574,7 @@ export function SystemPromptPage({ active, onModeSynced }: SystemPromptPageProps
   const toIdx = totalHist == null ? null : Math.min(historyPage * historyPageSize, totalHist);
 
   return (
-    <div id="tab-system-prompt" className="ds-page-enter space-y-5">
+    <div id="tab-system-prompt" role="tabpanel" aria-labelledby="nav-tab-system-prompt" className="ds-page-enter space-y-5">
       <PageHeader
         title="System Prompt 开发者面板"
         subtitle="四档模式热切换与实时观测；仅记录 SHA-256 前 8 位指纹与字节数，绝不落盘原文，历史按天保留 7 天。"

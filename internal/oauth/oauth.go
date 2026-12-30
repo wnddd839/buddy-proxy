@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/accounts"
@@ -31,6 +32,7 @@ type Client struct {
 
 	mu              sync.Mutex
 	lastPluginState string
+	productProvider atomic.Pointer[func() string]
 }
 
 func NewClient(httpClient *http.Client) *Client {
@@ -38,6 +40,58 @@ func NewClient(httpClient *http.Client) *Client {
 		httpClient = http.DefaultClient
 	}
 	return &Client{HTTP: httpClient}
+}
+
+// SetDefaultProductProvider wires the owning gateway's active product so
+// callers that do not pass RefreshOptions.Product (e.g. admin handlers) still
+// validate endpoints against the correct product's official domains.
+func (c *Client) SetDefaultProductProvider(fn func() string) {
+	if c == nil {
+		return
+	}
+	if fn == nil {
+		c.productProvider.Store(nil)
+		return
+	}
+	f := fn
+	c.productProvider.Store(&f)
+}
+
+func (c *Client) resolvedProduct(explicit string) string {
+	if strings.TrimSpace(explicit) != "" {
+		return config.NormalizeProduct(explicit)
+	}
+	if c != nil {
+		if fn := c.productProvider.Load(); fn != nil && *fn != nil {
+			return config.NormalizeProduct((*fn)())
+		}
+	}
+	return config.NormalizeProduct("")
+}
+
+func sanitizeTokenDomain(token *TokenData, site, product string) {
+	if token == nil {
+		return
+	}
+	domain := provider.SanitizeDomain(token.Domain, site)
+	if domain != "" && provider.SanitizeBaseURL("https://"+domain, site, product) != "" {
+		token.Domain = domain
+		return
+	}
+	token.Domain = ""
+}
+
+// noRedirectClient returns a shallow copy that refuses to follow 3xx. All
+// OAuth flows carry state/tokens and must not forward them to another host.
+func noRedirectClient(client *http.Client) *http.Client {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	copy := *client
+	copy.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &copy
 }
 
 func ResolvePluginBaseURL(site string) string {
@@ -117,7 +171,7 @@ func (c *Client) requestAuthState(ctx context.Context, baseURL, nonce string) (s
 		return "", "", err
 	}
 	req.Header = buildStartHeaders(baseURL)
-	resp, err := c.HTTP.Do(req)
+	resp, err := noRedirectClient(c.HTTP).Do(req)
 	if err != nil {
 		return "", "", fmt.Errorf("CodeBuddy auth/state request failed")
 	}
@@ -151,7 +205,7 @@ func (c *Client) Poll(ctx context.Context, site, authState string) (PollResult, 
 		return PollResult{}, err
 	}
 	req.Header = buildPollHeaders(baseURL)
-	resp, err := c.HTTP.Do(req)
+	resp, err := noRedirectClient(c.HTTP).Do(req)
 	if err != nil {
 		return PollResult{Status: "error", Message: "token poll request failed"}, nil
 	}
@@ -168,6 +222,7 @@ func (c *Client) Poll(ctx context.Context, site, authState string) (PollResult, 
 		}, nil
 	}
 	if token := extractTokenData(payload); token != nil {
+		sanitizeTokenDomain(token, site, "codebuddy")
 		return PollResult{Status: "success", Message: "authenticated", TokenData: token}, nil
 	}
 	msg := "unknown auth status"
@@ -183,6 +238,7 @@ func (c *Client) Poll(ctx context.Context, site, authState string) (PollResult, 
 
 type RefreshOptions struct {
 	Site            string
+	Product         string
 	BaseURL         string
 	AccessToken     string
 	RefreshToken    string
@@ -197,8 +253,13 @@ func (c *Client) Refresh(ctx context.Context, opts RefreshOptions) (*TokenData, 
 	if refreshToken == "" {
 		return nil, fmt.Errorf("CodeBuddy credential has no refresh token")
 	}
-	baseURL := provider.NormalizeBaseURL(strutil.First(opts.BaseURL, ResolvePluginBaseURL(opts.Site)))
-	endpoint := strings.TrimRight(strings.TrimSpace(opts.RefreshEndpoint), "/")
+	site := config.NormalizeSite(opts.Site)
+	product := c.resolvedProduct(opts.Product)
+	baseURL := provider.NormalizeBaseURL(config.ProductPortalBaseURL(site, product))
+	if candidate := provider.SanitizeBaseURL(opts.BaseURL, site, product); candidate != "" {
+		baseURL = provider.NormalizeBaseURL(candidate)
+	}
+	endpoint := provider.SanitizeAPIEndpoint(opts.RefreshEndpoint, site, product)
 	if endpoint == "" {
 		endpoint = baseURL + pluginAuthTokenRefreshPath
 		if strings.HasSuffix(baseURL, "/v2") {
@@ -211,23 +272,17 @@ func (c *Client) Refresh(ctx context.Context, opts RefreshOptions) (*TokenData, 
 	}
 	req.Header = buildRefreshHeaders(endpoint, opts.AccessToken, refreshToken)
 	httpClient := c.HTTP
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
 	if opts.HTTPClient != nil {
 		httpClient = opts.HTTPClient
 	}
-	clientCopy := *httpClient
-	clientCopy.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-	resp, err := clientCopy.Do(req)
+	resp, err := noRedirectClient(httpClient).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("CodeBuddy token refresh request failed")
 	}
 	defer resp.Body.Close()
 	payload, _ := readJSON(resp.Body)
 	token := extractTokenData(payload)
+	sanitizeTokenDomain(token, site, product)
 	code, _ := payload["code"].(float64)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("CodeBuddy token refresh failed with HTTP %d", resp.StatusCode)
@@ -296,7 +351,7 @@ func AccountFromTokenData(token *TokenData, site, label string) accounts.Account
 		BearerToken:    bearer,
 		RefreshToken:   strings.TrimSpace(token.RefreshToken),
 		TokenExpiresAt: expiresAt,
-		Domain:         strings.TrimSpace(token.Domain),
+		Domain:         provider.SanitizeDomain(strings.TrimSpace(token.Domain), site),
 		AuthStatus: accounts.AuthStatus{
 			LoggedIn:     new(loggedIn),
 			UserID:       userID,

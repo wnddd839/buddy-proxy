@@ -49,7 +49,12 @@ const TOK_BUCKET_LABEL: Record<string, string> = {
 };
 
 export function tokBucketLabel(bucket: string): string {
-  const key = String(bucket ?? '');
+  const key =
+    typeof bucket === 'string'
+      ? bucket
+      : typeof bucket === 'number' && Number.isFinite(bucket)
+        ? String(bucket)
+        : '';
   return Object.prototype.hasOwnProperty.call(TOK_BUCKET_LABEL, key)
     ? TOK_BUCKET_LABEL[key]
     : key;
@@ -243,7 +248,7 @@ export function UsagePage({ active }: UsagePageProps) {
   };
 
   return (
-    <div id="tab-usage" className="ds-page-enter space-y-5">
+    <div id="tab-usage" role="tabpanel" aria-labelledby="nav-tab-usage" className="ds-page-enter space-y-5">
       <PageHeader
         title="Token 用量与缓存明细"
         subtitle="持久化保存最近约 400 条请求追踪与 90 日按日汇总（proxy-usage.json）；对比各模型 prompt 缓存命中效率与 Credits 消耗。"
@@ -415,7 +420,7 @@ export function UsagePage({ active }: UsagePageProps) {
                     const pct = rate > 0 ? Math.min(100, rate) : 0;
                     return (
                       <tr key={row.model}>
-                        <td className="py-2 px-3.5 ds-mono text-[var(--fg)] truncate max-w-[160px]" title={row.model}>
+                        <td className="py-2 px-3.5 ds-mono text-[var(--fg)] min-w-0 break-all max-w-[220px]" title={row.model}>
                           {row.model}
                         </td>
                         <td className="py-2 px-2.5 ds-mono text-[var(--fg-2)]">{row.requests}</td>
@@ -567,11 +572,11 @@ export function UsagePage({ active }: UsagePageProps) {
                           '—'
                         )}
                       </td>
-                      <td className="py-2.5 px-3 text-[var(--fg-2)]">
+                      <td className="py-2.5 px-3 text-[var(--fg-2)] min-w-0 break-all">
                         {row.sessionLabel || shortId(row.sessionKey)}
                       </td>
-                      <td className="py-2.5 px-3 ds-mono text-[var(--fg)]">{row.model || '—'}</td>
-                      <td className="py-2.5 px-3">{renderSystemCell(row)}</td>
+                      <td className="py-2.5 px-3 ds-mono text-[var(--fg)] min-w-0 break-all">{row.model || '—'}</td>
+                      <td className="py-2.5 px-3 min-w-0 break-all">{renderSystemCell(row)}</td>
                       <td
                         className="py-2.5 px-3 ds-mono text-[var(--fg)]"
                         title={`Prompt ${row.promptTokens || 0} + Completion ${row.completionTokens || 0}`}
@@ -579,9 +584,9 @@ export function UsagePage({ active }: UsagePageProps) {
                         {formatCompactNumber(totalTok)}
                       </td>
                       <td className="py-2.5 px-3 ds-mono text-[var(--fg-2)]">{hit}</td>
-                      <td className="py-2.5 px-3">{renderUpstreamModelCell(row)}</td>
+                      <td className="py-2.5 px-3 min-w-0 break-all">{renderUpstreamModelCell(row)}</td>
                       <td
-                        className="py-2.5 px-3 ds-mono text-[var(--fg-2)]"
+                        className="py-2.5 px-3 ds-mono text-[var(--fg-2)] min-w-0 break-all"
                         title={`客户端：${row.reasoningEffort || '未传档位'}；思考 Token：${row.reasoningTokens ?? '—'}`}
                       >
                         {efforts?.length ? efforts.join(' → ') : '—'}
@@ -593,7 +598,7 @@ export function UsagePage({ active }: UsagePageProps) {
                       <td className="py-2.5 px-3 ds-mono text-[var(--fg-2)] whitespace-nowrap">
                         {row.durationMs != null ? `${row.durationMs}ms` : '—'}
                       </td>
-                      <td className="py-2.5 px-3 text-[var(--fg)]">{account || '—'}</td>
+                      <td className="py-2.5 px-3 text-[var(--fg)] min-w-0 break-all">{account || '—'}</td>
                       <td className="py-2.5 px-3 whitespace-nowrap">
                         {row.ok ? (
                           <StatusBadge tone="ok">OK</StatusBadge>

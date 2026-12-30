@@ -297,8 +297,8 @@ describe('CheckinPage 时间轴分组/键盘/触屏', () => {
 describe('PoolPage 紧凑表操作', () => {
   it('行操作带账号上下文 aria-label、禁用防重入并声明 aria-busy', () => {
     expect(pool).toContain('aria-label="账号池紧凑表"');
-    expect(pool).toContain('aria-label={`签到 ${a.label || a.id}`}');
-    expect(pool).toContain('aria-label={`删除账号 ${a.label || a.id}`}');
+    expect(pool).toContain('aria-label={`签到 ${accountAriaName(a)}`}');
+    expect(pool).toContain('aria-label={`删除账号 ${accountAriaName(a)}`}');
     expect(pool).toContain('disabled={!!busyAction}');
     expect(pool).toContain('busyActionRef');
   });

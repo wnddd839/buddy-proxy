@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AccountSummary,
   AccountUsageFetchResult,
   AccountUsageItem,
   CheckinConfigPayload,
@@ -20,14 +21,19 @@ import type { InvariantsPayload } from '@/types/invariants';
 import { apiRequest } from '@/lib/api';
 import {
   annotateModelList,
-  computeAccountStates,
-  computeCreditLevel,
   extractConcurrencyPayload,
   mergeModelLists,
   parseQuotaFloorResponse,
   summarizeConcurrency,
 } from '@/lib/domain';
 import { normalizeProduct, normalizeSite } from '@/lib/format';
+import {
+  applyAccountProfilePatch,
+  isAccountProfilePatchSupersededByServer,
+  shouldApplyAccountProfilePatch,
+  summarizePoolAccountCounts,
+  type AccountProfilePatch,
+} from '@/lib/profile';
 import { useTheme } from '@/hooks/useTheme';
 import { useUiScale } from '@/hooks/useUiScale';
 import { ToastProvider, useToast } from '@/hooks/useToast';
@@ -85,7 +91,11 @@ function ConsoleApp() {
   const { scale: uiScale, setScale: setUiScale } = useUiScale();
   const { showToast } = useToast();
 
-  const initialRoute = useMemo(() => resolveHashToTab(window.location.hash), []);
+  // SSR 保护：服务端渲染没有 window，首屏路由回退到默认总览，绝不在渲染期抛 ReferenceError。
+  const initialRoute = useMemo(
+    () => resolveHashToTab(typeof window !== 'undefined' && window.location ? window.location.hash : ''),
+    [],
+  );
   const [activeTab, setActiveTab] = useState<TabId>(initialRoute.tab);
   const [poolInitialModal, setPoolInitialModal] = useState<
     'oauth' | 'import' | 'strategy' | null
@@ -100,6 +110,11 @@ function ConsoleApp() {
   const [switchingProduct, setSwitchingProduct] = useState(false);
 
   const [usageByAccount, setUsageByAccount] = useState<Record<string, AccountUsageItem>>({});
+  // 画像刷新返回的账号摘要补丁提升到 App 层：侧边栏/Overview/Pool 共用同一份账号视图，
+  // 刷新成功后立即全局一致，无需额外请求，也不会出现短暂时序跳变。
+  const [accountProfilePatches, setAccountProfilePatches] = useState<
+    Record<string, AccountProfilePatch>
+  >({});
   const [concurrencyRaw, setConcurrencyRaw] = useState<ConcurrencyPayload | null>(null);
   const [concurrencyError, setConcurrencyError] = useState('');
   const concurrencySeqRef = useRef(0);
@@ -156,6 +171,7 @@ function ConsoleApp() {
   const quotaFloorSeqRef = useRef(0);
 
   const uiRevision = useMemo(() => {
+    if (typeof document === 'undefined') return '';
     const meta = document.querySelector('meta[name="cbp-ui-revision"]');
     return meta?.getAttribute('content') || '';
   }, []);
@@ -204,7 +220,7 @@ function ConsoleApp() {
   const selectTab = useCallback((tab: TabId, pushHash = true) => {
     setActiveTab(tab);
     const targetHash = CHAPTER_HASHES[tab];
-    if (pushHash && window.location.hash !== targetHash) {
+    if (pushHash && typeof window !== 'undefined' && window.location.hash !== targetHash) {
       window.history.pushState(null, '', targetHash);
     }
   }, []);
@@ -361,6 +377,21 @@ function ConsoleApp() {
     },
     [applyStatusPayload, refreshConcurrency, refreshEgress, showToast],
   );
+
+  // 单次余额查询后只需要更新账号/额度快照：不再顺带拉并发、出口池、静默体检
+  // （这些数据与单账号余额无关，之前一次点击会放大成 5 个请求）。
+  const refreshStatusAfterUsage = useCallback(async () => {
+    const seq = ++statusSeqRef.current;
+    try {
+      const data = await apiRequest<StatusPayload>('/direct-admin/api/status');
+      if (seq !== statusSeqRef.current || switchingBusyRef.current) return null;
+      applyStatusPayload(data);
+      return data;
+    } catch {
+      // 余额查询本身已成功；状态补拉失败不弹错，保留已写入的 usage 快照，等待下轮轮询/手动刷新。
+      return null;
+    }
+  }, [applyStatusPayload]);
 
   const refreshModels = useCallback(async (scope?: 'domestic' | 'global' | 'both') => {
     const target = scope || activeSiteRef.current || 'global';
@@ -527,6 +558,58 @@ function ConsoleApp() {
   const allAccounts = status?.accounts?.accounts || [];
   const accountIdsKey = useMemo(() => allAccounts.map((a) => a.id).sort().join('|'), [allAccounts]);
 
+  const effectiveAccounts = useMemo(
+    () => allAccounts.map((a) => applyAccountProfilePatch(a, accountProfilePatches[a.id])),
+    [allAccounts, accountProfilePatches],
+  );
+  const effectiveStatus = useMemo<StatusPayload | null>(() => {
+    if (!status || !status.accounts) return status;
+    const primary = status.accounts.primary;
+    return {
+      ...status,
+      accounts: {
+        ...status.accounts,
+        accounts: effectiveAccounts,
+        primary: primary
+          ? applyAccountProfilePatch(primary, accountProfilePatches[primary.id])
+          : primary,
+      },
+    };
+  }, [status, effectiveAccounts, accountProfilePatches]);
+
+  const handleAccountProfileUpdated = useCallback(
+    (updated: AccountSummary, patch: AccountProfilePatch) => {
+      setAccountProfilePatches((prev) => ({
+        ...prev,
+        [updated.id]: { ...(prev[updated.id] || {}), ...patch },
+      }));
+    },
+    [],
+  );
+
+  // 对账：服务端快照已追平（updatedAt >= 补丁时间）或账号已消失时清理补丁，避免旧补丁永久滞留。
+  useEffect(() => {
+    const liveAccounts = status?.accounts?.accounts || [];
+    setAccountProfilePatches((prev) => {
+      const entries = Object.entries(prev);
+      if (!entries.length) return prev;
+      let changed = false;
+      const next = { ...prev };
+      for (const [id, patch] of entries) {
+        const live = liveAccounts.find((a) => a.id === id);
+        if (
+          !live ||
+          isAccountProfilePatchSupersededByServer(live, patch) ||
+          !shouldApplyAccountProfilePatch(live, patch)
+        ) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [status, accountProfilePatches]);
+
   // 账号新增/导入后，后端会自动给国内账号写入默认启用的签到规则；账号集合变化时
   // 重新拉一次签到配置，让签到页拿到最新规则（不显示虚假的「未保存」状态）。
   useEffect(() => {
@@ -558,23 +641,20 @@ function ConsoleApp() {
     return { healthOk: ok, healthText: text, healthTitle: up.message || text };
   }, [status, statusError]);
 
-  // 侧边栏「需要关注」角标计数
-  const attentionCount = useMemo(() => {
-    return allAccounts
-      .filter((a) => a.enabled && normalizeSite(a.site) === poolSite)
-      .filter((a) => {
-        if (!(a.loggedIn && a.hasCredentials) || a.tokenExpired || a.lastError) return true;
-        if (computeAccountStates(a).length > 0) return true;
-        const u = usageByAccount[a.id];
-        if (u?.credits && computeCreditLevel(u) !== 'good') return true;
-        return false;
-      }).length;
-  }, [allAccounts, poolSite, usageByAccount]);
+  const siteAccounts = useMemo(
+    () => effectiveAccounts.filter((a) => normalizeSite(a.site) === poolSite),
+    [effectiveAccounts, poolSite],
+  );
 
-  const siteAccountsCount = allAccounts.filter((a) => normalizeSite(a.site) === poolSite).length;
-  const siteEnabledCount = allAccounts.filter(
-    (a) => a.enabled && normalizeSite(a.site) === poolSite,
-  ).length;
+  // 侧边栏「需要关注」角标计数：必须与 PoolPage / Overview 使用同一套口径
+  // （企业账号忽略消费者配额、企业积分不判坏、身份漂移计入问题账号）。
+  const attentionCount = useMemo(
+    () => summarizePoolAccountCounts(siteAccounts, usageByAccount).issue,
+    [siteAccounts, usageByAccount],
+  );
+
+  const siteAccountsCount = siteAccounts.length;
+  const siteEnabledCount = siteAccounts.filter((a) => a.enabled).length;
   const version = status?.version || status?.build?.version || 'dev';
 
   return (
@@ -618,7 +698,7 @@ function ConsoleApp() {
           <OverviewPage
             active={activeTab === 'tab-overview'}
             refreshTick={refreshTick}
-            status={status}
+            status={effectiveStatus}
             activeSite={poolSite}
             usageByAccount={usageByAccount}
             concurrency={concurrency}
@@ -637,7 +717,10 @@ function ConsoleApp() {
 
         {activeTab === 'tab-pool' && (
           <PoolPage
-            status={status}
+            status={effectiveStatus}
+            accountProfilePatches={accountProfilePatches}
+            profilePatchesApplied
+            onAccountProfileUpdated={handleAccountProfileUpdated}
             activeSite={poolSite}
             usageByAccount={usageByAccount}
             concurrency={concurrency}
@@ -659,7 +742,7 @@ function ConsoleApp() {
             }}
             onFetchAccountUsage={async (id, silent) => {
               const result = await fetchAccountUsage(id, silent);
-              if (result.ok && !result.superseded) await refreshStatus(false);
+              if (result.ok && !result.superseded) await refreshStatusAfterUsage();
               return result;
             }}
             onNavigate={(t) => selectTab(t, true)}
@@ -673,7 +756,7 @@ function ConsoleApp() {
 
         {activeTab === 'tab-checkin' && (
           <CheckinPage
-            accounts={allAccounts}
+            accounts={effectiveAccounts}
             config={checkinConfig}
             loadError={checkinLoadError}
             onConfigSaved={(next) => setCheckinConfig(next)}
@@ -686,7 +769,7 @@ function ConsoleApp() {
         {activeTab === 'tab-client' && (
           <ClientPage
             config={clientConfig}
-            accounts={allAccounts}
+            accounts={effectiveAccounts}
             onRefresh={refreshClientConfig}
             onConfigUpdated={(next) => setClientConfig(next)}
           />
@@ -694,7 +777,7 @@ function ConsoleApp() {
 
         {activeTab === 'tab-models' && (
           <ModelsPage
-            accounts={allAccounts}
+            accounts={effectiveAccounts}
             quotaFloorSaved={quotaFloorSaved || 0}
             models={modelsList}
             modelsRaw={modelsRaw}

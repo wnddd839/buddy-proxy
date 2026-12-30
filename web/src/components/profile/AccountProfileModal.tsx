@@ -41,6 +41,7 @@ import {
   isEnterpriseUsage,
   loginMethodLabel,
   mergeAccountProfileUpdate,
+  mergeProfileDerivedEnterpriseFields,
   maskedText,
   parseProfileResponse,
   PROFILE_PRIVACY_NOTE,
@@ -78,13 +79,21 @@ const PROFILE_STALE_NOTICE_FALLBACK = '已有更新缓存，本次刷新已跳�
 /**
  * 头像：不再加载外部图片（原头像 URL 去 query 后实测 403），
  * 统一回退显示名首字母；hasAvatar 仅用于标注上游头像是否存在。
+ * aria-label 对超长名字截断，避免 10k 字符全名进入可访问性树。
  */
+export function profileAvatarAriaLabel(name: string, hasAvatar?: boolean): string {
+  const raw = String(name ?? '').trim() || '未命名用户';
+  const chars = Array.from(raw);
+  const shortName = chars.length > 40 ? `${chars.slice(0, 40).join('')}…` : raw;
+  return `${shortName}的头像（回退首字母${hasAvatar ? '，上游有头像但不加载外部图片' : ''}）`;
+}
+
 export function ProfileAvatar({ name, hasAvatar }: { name: string; hasAvatar?: boolean }) {
   const initial = profileAvatarInitial(name);
   return (
     <div
       role="img"
-      aria-label={`${name}的头像（回退首字母${hasAvatar ? '，上游有头像但不加载外部图片' : ''}）`}
+      aria-label={profileAvatarAriaLabel(name, hasAvatar)}
       data-has-avatar={hasAvatar ? 'true' : 'false'}
       className="w-14 h-14 rounded-full border border-[var(--border)] bg-[var(--surface-2)] text-[var(--fg-2)] ds-heading text-lg flex items-center justify-center shrink-0 select-none"
     >
@@ -243,6 +252,9 @@ export function AccountProfileModal({
             identityDriftFields: [],
             identityVerifiedAt: Date.now(),
           };
+        }
+        if (nextAccount && next) {
+          nextAccount = mergeProfileDerivedEnterpriseFields(nextAccount, next);
         }
         if (nextAccount) {
           setAccountOverride(nextAccount);

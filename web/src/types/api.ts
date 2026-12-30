@@ -59,6 +59,8 @@ export interface AccountSummary {
   accountType?: string;
   /** 兼容旧字段/画像类型；企业判定见 isEnterpriseAccount。 */
   type?: string;
+  /** 内嵌画像标记（部分旧状态/补丁会带 profile 对象；企业判定兼容）。 */
+  profile?: { isEnterprise?: boolean; accountType?: string; type?: string } | null;
   enterpriseName?: string;
   /** 仅表示上游存在头像；图片不再由前端外部加载，统一首字母回退。 */
   hasAvatar?: boolean;

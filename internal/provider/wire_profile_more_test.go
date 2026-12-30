@@ -799,7 +799,11 @@ func TestWorkBuddyCLIGzipFallbackAndDisable(t *testing.T) {
 		{"415 json generic", "{\"error\":\"unsupported media type\"}", false},
 		{"415 gzip parse failed", "{\"code\":11101,\"message\":\"gzip parse failed\"}", true},
 		{"415 content-encoding unsupported", "unsupported content-encoding", true},
-		{"415 invalid encoding header", "invalid encoding header", true},
+		{"415 content-encoding invalid header", "invalid content-encoding header", true},
+		{"415 generic encoding unsupported", "{\"error\":\"unsupported encoding\"}", false},
+		{"415 generic invalid encoding", "invalid encoding header", false},
+		{"415 charset encoding", "unsupported charset encoding", false},
+		{"415 compressed body", "compressed body unsupported", true},
 	} {
 		if got := isGzipParseFailure(415, []byte(tc.body)); got != tc.want {
 			t.Fatalf("%s: got=%v want=%v", tc.name, got, tc.want)

@@ -113,6 +113,15 @@ func TestSanitizeIdentitiesMaskingIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Simulate a legacy/directly-injected raw profile that bypassed the
+	// profile-layer PII filter; SanitizeIdentities must still mask it.
+	pool.mu.Lock()
+	for i := range pool.mem.Accounts {
+		if pool.mem.Accounts[i].ID == c.ID && pool.mem.Accounts[i].Profile != nil {
+			pool.mem.Accounts[i].Profile.Nickname = "bob@example.com"
+		}
+	}
+	pool.mu.Unlock()
 	first, _, err := pool.SanitizeIdentities(false)
 	if err != nil {
 		t.Fatal(err)

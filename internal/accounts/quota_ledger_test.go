@@ -226,6 +226,7 @@ func TestApplyQuotaStateResetsLocalSpent(t *testing.T) {
 func TestQuotaConcurrentSelectMarkReadFlush(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "accounts.json")
 	p := NewPool(path)
+	t.Cleanup(func() { _ = p.Close() })
 	p.SetQuotaFloor(0)
 	now := time.Now().UnixMilli()
 	for i := range 4 {
@@ -320,6 +321,7 @@ func TestQuotaSpentSinceCheckLifecycle(t *testing.T) {
 
 	// 1. 重启 readDisk + NormalizeStore 必须保留 QuotaSpentSinceCheck。
 	reloaded := NewPool(path)
+	t.Cleanup(func() { _ = reloaded.Close() })
 	store, err := reloaded.Read()
 	if err != nil {
 		t.Fatalf("reloaded Read: %v", err)
@@ -379,6 +381,7 @@ func TestQuotaSpentSinceCheckLifecycle(t *testing.T) {
 func TestQuotaNonFiniteAndInFlightProbeGuard(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "accounts.json")
 	p := NewPool(path)
+	t.Cleanup(func() { _ = p.Close() })
 	p.SetQuotaFloor(20)
 	now := time.Now().UnixMilli()
 	if _, _, err := p.Upsert(CreateAccount(Account{

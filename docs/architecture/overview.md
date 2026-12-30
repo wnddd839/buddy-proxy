@@ -115,7 +115,9 @@ server ──► gateway ──► accounts pool + oauth refresh
 
 - `Select` / `MarkResult` 只改内存并标 dirty，由后台 goroutine 合并落盘
 - OAuth / Upsert / Delete / Replace / SetEnabled 同步刷盘（凭据不可丢）
-- 文件权限 `0600`，写入走 temp + rename 原子替换
+- 文件权限 `0600`（父目录尝试 `0700`），写入走 temp + rename 原子替换
+- 同目录 sidecar：`accounts.json.bak`（上一版 last-good，硬链接 O(1) 轮转）、`.deleted.json`（删除墓碑，崩溃后不复活）、`.identity-drift.json`（身份漂移安全标记，写失败/损坏时自动选号 fail-closed 返回 503）、`.fetched-at.json`（画像 fetchedAt 覆盖）、`*.corrupt` / `*.corrupt-<ts>`（损坏 sidecar 隔离）。sidecar 损坏会被隔离并触发对应降级；主文件损坏时 fail-closed，不会覆盖，从 `.bak` 恢复
+- 管理接口对账号池/存储错误统一脱敏映射：不存在 404、无凭据 400、禁用/冷却/额度/画像冲突 409、池关闭/主文件损坏/身份守卫生成降级 503、其他内部错误 500 通用文案；原始错误只写服务端日志，不返回绝对路径或 sidecar 文件名
 - `Pool.Close` / `Service.Close` / `Server.Shutdown` 强制 flush
 - 内存为权威；Flush 按 id 吸收磁盘新增账号。仍建议一进程一文件（双实例同时删/加可能打架）
 

@@ -272,7 +272,7 @@ export function ClientPage({
   }, [accounts]);
 
   return (
-    <div id="tab-client" className="ds-page-enter space-y-5">
+    <div id="tab-client" role="tabpanel" aria-labelledby="nav-tab-client" className="ds-page-enter space-y-5">
       <PageHeader
         title="客户端接入与 API Key"
         subtitle="标准 OpenAI /v1 协议入口；右侧自动带入当前监听地址生成各主流客户端配置，绝不暴露上游 OAuth Token。"

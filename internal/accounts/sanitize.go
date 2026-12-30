@@ -4,6 +4,8 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"github.com/wnddd839/codebuddy-proxy/internal/profile"
 )
 
 // IdentitySanitizeChange lists the fields touched for one account.
@@ -59,32 +61,57 @@ func SanitizeAccountIdentities(account Account) (Account, []string, bool) {
 		out.AuthStatus.UserNickname = usableNickname
 		fields = append(fields, "authStatus.userNickname")
 	}
-	if IsPIIIdentifier(out.Label) && !isAlreadyMaskedIdentifier(out.Label) {
-		out.Label = MaskPIIIdentifier(out.Label)
-		fields = append(fields, "label")
+	if IsPIIIdentifier(out.Label) {
+		if masked := MaskPIIIdentifier(out.Label); masked != out.Label {
+			out.Label = masked
+			fields = append(fields, "label")
+		}
+	}
+	if IsPIIIdentifier(out.DisplayName) {
+		out.DisplayName = ""
+		fields = append(fields, "displayName")
+	}
+	if IsPIIIdentifier(out.EnterpriseUserName) {
+		out.EnterpriseUserName = ""
+		fields = append(fields, "enterpriseUserName")
 	}
 	if out.Profile != nil {
-		if IsPIIIdentifier(out.Profile.Nickname) && !isAlreadyMaskedIdentifier(out.Profile.Nickname) {
-			out.Profile.Nickname = MaskPIIIdentifier(out.Profile.Nickname)
-			fields = append(fields, "profile.nickname")
-		}
+		fields = append(fields, sanitizeProfileIdentityFields(&out.Profile.Identity, "profile")...)
 		for i := range out.Profile.Identities {
-			if IsPIIIdentifier(out.Profile.Identities[i].Nickname) && !isAlreadyMaskedIdentifier(out.Profile.Identities[i].Nickname) {
-				out.Profile.Identities[i].Nickname = MaskPIIIdentifier(out.Profile.Identities[i].Nickname)
-				fields = append(fields, "profile.identities.nickname")
-			}
+			fields = append(fields, sanitizeProfileIdentityFields(&out.Profile.Identities[i], "profile.identities")...)
 		}
 		for i := range out.Profile.Accounts {
-			if IsPIIIdentifier(out.Profile.Accounts[i].Nickname) && !isAlreadyMaskedIdentifier(out.Profile.Accounts[i].Nickname) {
-				out.Profile.Accounts[i].Nickname = MaskPIIIdentifier(out.Profile.Accounts[i].Nickname)
-				fields = append(fields, "profile.identities.nickname")
-			}
+			fields = append(fields, sanitizeProfileIdentityFields(&out.Profile.Accounts[i], "profile.identities")...)
 		}
 	}
 	if len(fields) == 0 {
 		return account, nil, needsProfile
 	}
 	return out, dedupeFields(fields), needsProfile
+}
+
+// sanitizeProfileIdentityFields masks raw PII in legacy persisted profile
+// identity display fields. This is the accounts-package backstop for profiles
+// that were written before the profile layer enforced PII filtering.
+func sanitizeProfileIdentityFields(id *profile.Identity, prefix string) []string {
+	if id == nil {
+		return nil
+	}
+	var fields []string
+	mask := func(value *string, field string) {
+		if !IsPIIIdentifier(*value) {
+			return
+		}
+		masked := MaskPIIIdentifier(*value)
+		if masked != *value {
+			*value = masked
+			fields = append(fields, prefix+"."+field)
+		}
+	}
+	mask(&id.Nickname, "nickname")
+	mask(&id.DisplayName, "displayName")
+	mask(&id.EnterpriseUserName, "enterpriseUserName")
+	return fields
 }
 
 func dedupeFields(fields []string) []string {
@@ -123,6 +150,10 @@ func (p *Pool) SanitizeIdentities(dryRun bool) (IdentitySanitizeResult, Store, e
 		return result, EmptyStore(), ErrAccountNotFound
 	}
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return result, Store{}, ErrPoolClosed
+	}
 	if err := p.ensureLoadedLocked(); err != nil {
 		p.mu.Unlock()
 		return result, Store{}, err
