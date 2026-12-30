@@ -38,6 +38,7 @@ const (
 type Error struct {
 	Code       string
 	HTTPStatus int
+	RetryAfter time.Duration
 	Message    string
 }
 
@@ -49,10 +50,14 @@ func (e *Error) Error() string {
 }
 
 const (
-	maxResponseBytes = 4 << 20
+	maxResponseBytes = 1 << 20
 	defaultTimeout   = 9 * time.Second
 	// maxProfileIdentities bounds the identities list returned to callers.
 	maxProfileIdentities = 64
+	// maxProfileRows bounds parsing work for hostile/oversized account lists.
+	maxProfileRows = 256
+	// maxRetryAfter caps how long a 429 Retry-After may delay an admin refresh.
+	maxRetryAfter = time.Second
 )
 
 // Identity is the safe, sanitized projection of one WorkBuddy identity.
@@ -649,8 +654,60 @@ func fetchOnce(ctx context.Context, client *http.Client, req FetchRequest, base,
 		if attempt == 1 || ctx.Err() != nil || !retryableProfileError(err) {
 			return nil, err
 		}
+		delay := 100 * time.Millisecond
+		if pe, ok := err.(*Error); ok {
+			if pe.HTTPStatus == http.StatusTooManyRequests && pe.RetryAfter > maxRetryAfter {
+				// Respect a long Retry-After instead of blocking the admin request.
+				return nil, err
+			}
+			if pe.RetryAfter > 0 {
+				delay = pe.RetryAfter
+			}
+		}
+		if !waitRetry(ctx, delay) {
+			return nil, err
+		}
 	}
 	return nil, lastErr
+}
+
+func waitRetry(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		return true
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func parseRetryAfter(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(raw); err == nil {
+		if seconds <= 0 {
+			return 0
+		}
+		if seconds > 3600 {
+			seconds = 3600
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	if when, err := http.ParseTime(raw); err == nil {
+		if d := time.Until(when); d > 0 {
+			if d > 3600*time.Second {
+				d = 3600 * time.Second
+			}
+			return d
+		}
+	}
+	return 0
 }
 
 func retryableProfileError(err error) bool {
@@ -730,6 +787,16 @@ func fetchOnceAttempt(ctx context.Context, client *http.Client, req FetchRequest
 		return nil, &Error{Code: CodeInvalidResponse, Message: "WorkBuddy profile request failed"}
 	}
 	defer resp.Body.Close()
+	// Classify non-2xx before reading the body so a hostile/oversized error
+	// response cannot consume memory or hide retryable status information.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &Error{
+			Code:       CodeUpstreamHTTP,
+			HTTPStatus: resp.StatusCode,
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+			Message:    fmt.Sprintf("WorkBuddy profile API returned HTTP %d", resp.StatusCode),
+		}
+	}
 	limited := io.LimitReader(resp.Body, maxResponseBytes+1)
 	body, readErr := io.ReadAll(limited)
 	if readErr != nil {
@@ -737,13 +804,6 @@ func fetchOnceAttempt(ctx context.Context, client *http.Client, req FetchRequest
 	}
 	if len(body) > maxResponseBytes {
 		return nil, &Error{Code: CodeInvalidResponse, Message: "WorkBuddy profile response too large"}
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		code := CodeUpstreamHTTP
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			code = CodeUpstreamHTTP
-		}
-		return nil, &Error{Code: code, HTTPStatus: resp.StatusCode, Message: fmt.Sprintf("WorkBuddy profile API returned HTTP %d", resp.StatusCode)}
 	}
 	return body, nil
 }
@@ -794,6 +854,9 @@ func parseRoot(root any, req FetchRequest, domestic bool) (Profile, error) {
 	rows, err := extractRows(root)
 	if err != nil {
 		return Profile{}, err
+	}
+	if len(rows) > maxProfileRows {
+		return Profile{}, &Error{Code: CodeInvalidResponse, Message: "WorkBuddy profile response contains too many identities"}
 	}
 	identities := make([]Identity, 0, len(rows))
 	seenIdentities := make(map[string]bool, len(rows))
