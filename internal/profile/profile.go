@@ -59,6 +59,8 @@ const (
 type Identity struct {
 	UID                      string `json:"uid,omitempty"`
 	Nickname                 string `json:"nickname,omitempty"`
+	DisplayName              string `json:"displayName,omitempty"`
+	EnterpriseUserName       string `json:"enterpriseUserName,omitempty"`
 	HasAvatar                bool   `json:"hasAvatar"`
 	Type                     string `json:"type,omitempty"`
 	AccountType              string `json:"accountType,omitempty"`
@@ -96,6 +98,11 @@ type Identity struct {
 type Profile struct {
 	FetchedAt int64 `json:"fetchedAt"`
 	Identity
+	// PreferredName/PreferredNameSource are computed at the API response
+	// layer from local display names and the profile nickname; they are not
+	// persisted to accounts.json.
+	PreferredName       string `json:"preferredName,omitempty"`
+	PreferredNameSource string `json:"preferredNameSource,omitempty"`
 	// Identities is the normalized, sorted list of identities returned by
 	// the upstream account list. Accounts mirrors it for compatibility with
 	// older callers and is omitted from JSON.
@@ -255,6 +262,8 @@ func MergeIdentity(old, fresh Identity) Identity {
 	}
 	mergeString(&out.UID, fresh.UID, "uid")
 	mergeString(&out.Nickname, fresh.Nickname, "nickname")
+	mergeString(&out.DisplayName, fresh.DisplayName, "displayName")
+	mergeString(&out.EnterpriseUserName, fresh.EnterpriseUserName, "enterpriseUserName")
 	mergeString(&out.Type, fresh.Type, "type")
 	mergeString(&out.AccountType, fresh.AccountType, "accountType")
 	mergeString(&out.EnterpriseID, fresh.EnterpriseID, "enterpriseId")
@@ -1030,6 +1039,25 @@ func parseIdentity(row map[string]any) Identity {
 		if text := strings.TrimSpace(asText(rawNick)); text != "" && !isPIIIdentifier(text) {
 			id.present["nickname"] = true
 			id.Nickname = truncate(text, 512)
+		}
+	}
+	safeDisplay := func(v any) string {
+		text := strings.TrimSpace(asText(v))
+		if text == "" || isPIIIdentifier(text) {
+			return ""
+		}
+		return truncate(text, 100)
+	}
+	if rawDN, ok := lookup(row, []string{"displayName"}); ok && rawDN != nil {
+		if text := safeDisplay(rawDN); text != "" {
+			id.present["displayName"] = true
+			id.DisplayName = text
+		}
+	}
+	if rawEN, ok := lookup(row, []string{"enterpriseUserName"}); ok && rawEN != nil {
+		if text := safeDisplay(rawEN); text != "" {
+			id.present["enterpriseUserName"] = true
+			id.EnterpriseUserName = text
 		}
 	}
 	if rawAvatar, ok := lookup(row, []string{"avatarUrl"}, []string{"avatar"}); ok && rawAvatar != nil {

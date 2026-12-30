@@ -10,7 +10,7 @@ import (
 // meaningful change to the embedded console bundle so operators can tell
 // the rebuilt binary carries the new UI (independent of the release tag
 // injected via ldflags).
-const UIRevision = "2026.12.29-adversarial-fix-r5"
+const UIRevision = "2026.12.29-preferred-name-r6"
 
 //go:embed dist/index.html
 var embeddedConsoleHTML string

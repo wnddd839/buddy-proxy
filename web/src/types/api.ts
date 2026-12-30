@@ -571,6 +571,7 @@ export interface AccountProfile {
   uid?: string;
   nickname?: string;
   preferredName?: string;
+  preferredNameSource?: string;
   /** 上游头像存在性标记；前端不加载外部图片，统一首字母回退。 */
   hasAvatar?: boolean;
   phoneMasked?: string;

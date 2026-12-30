@@ -11,6 +11,37 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/profile"
 )
 
+// profileForResponse overlays the response-only preferredName fields on a
+// cloned profile. Priority: local displayName → local enterpriseUserName →
+// profile displayName → profile enterpriseUserName → nickname. PII-shaped
+// values are never used as display names.
+func profileForResponse(account accounts.Account) *profile.Profile {
+	if account.Profile == nil {
+		return nil
+	}
+	p := profile.Clone(account.Profile)
+	if p == nil {
+		return nil
+	}
+	candidates := []struct{ value, source string }{
+		{account.DisplayName, "displayName"},
+		{account.EnterpriseUserName, "enterpriseUserName"},
+		{p.DisplayName, "displayName"},
+		{p.EnterpriseUserName, "enterpriseUserName"},
+		{p.Nickname, "nickname"},
+	}
+	for _, c := range candidates {
+		v := strings.TrimSpace(c.value)
+		if v == "" || accounts.IsPIIIdentifier(v) {
+			continue
+		}
+		p.PreferredName = v
+		p.PreferredNameSource = c.source
+		break
+	}
+	return p
+}
+
 func (s *Server) findAccountForProfile(id string) (accounts.Account, accounts.Store, error) {
 	var selected accounts.Account
 	found := false
@@ -72,7 +103,7 @@ func (s *Server) handleAccountProfileGet(w http.ResponseWriter, r *http.Request,
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"accountId": selected.ID,
-		"profile":   selected.Profile,
+		"profile":   profileForResponse(selected),
 	})
 }
 
@@ -95,7 +126,7 @@ func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Requ
 			"error":     "account has no credentials",
 			"code":      profile.CodeNoCredentials,
 			"accountId": selected.ID,
-			"profile":   selected.Profile,
+			"profile":   profileForResponse(selected),
 		})
 		return
 	}
@@ -105,7 +136,7 @@ func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Requ
 			"error":     "profile refresh already in progress",
 			"code":      "refresh_in_progress",
 			"accountId": selected.ID,
-			"profile":   selected.Profile,
+			"profile":   profileForResponse(selected),
 		})
 		return
 	}
@@ -144,7 +175,7 @@ func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Requ
 				"updated":   false,
 				"warning":   "cached profile is newer; refresh skipped",
 				"accountId": saved.ID,
-				"profile":   saved.Profile,
+				"profile":   profileForResponse(saved),
 				"account":   accounts.SummarizeAccount(saved),
 				"accounts":  s.summarizeStore(store, s.Svc.Pool.Path()),
 			})
@@ -168,7 +199,7 @@ func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Requ
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"accountId": saved.ID,
-		"profile":   saved.Profile,
+		"profile":   profileForResponse(saved),
 		"account":   accounts.SummarizeAccount(saved),
 		"accounts":  s.summarizeStore(store, s.Svc.Pool.Path()),
 	})
@@ -190,7 +221,7 @@ func (s *Server) writeProfileIdentityDrift(w http.ResponseWriter, selected, upda
 		"code":      profile.CodeIdentityMismatch,
 		"accountId": selected.ID,
 		"fields":    append([]string(nil), fields...),
-		"profile":   selected.Profile,
+		"profile":   profileForResponse(selected),
 		"account":   accounts.SummarizeAccount(updated),
 	})
 }
@@ -242,7 +273,7 @@ func (s *Server) writeProfileRefreshError(w http.ResponseWriter, selected accoun
 		"error":     message,
 		"code":      code,
 		"accountId": selected.ID,
-		"profile":   selected.Profile,
+		"profile":   profileForResponse(selected),
 	}
 	if upstreamStatus > 0 {
 		payload["upstreamStatus"] = upstreamStatus

@@ -261,13 +261,15 @@ describe('用户画像脱敏与隐私', () => {
     expect(maskedText(0)).toBe('未提供');
   });
 
-  it('显示名优先 account.label，其次 profile.nickname、preferredName、账号昵称', () => {
+  it('显示名优先 account.label，其次 profile.preferredName、nickname、账号昵称', () => {
     expect(
       profileDisplayName({ nickname: '资料昵称', preferredName: '首选名' }, '账号备注', '账号昵称'),
     ).toBe('账号备注');
     expect(profileDisplayName({ nickname: '资料昵称', preferredName: '首选名' }, '', '账号昵称')).toBe(
-      '资料昵称',
+      '首选名',
     );
+    expect(profileDisplayName({ preferredName: '' }, '', '账号昵称')).toBe('账号昵称');
+    expect(profileDisplayName({ nickname: '资料昵称' }, '', '账号昵称')).toBe('资料昵称');
     expect(profileDisplayName({ preferredName: '首选名' }, '', '账号昵称')).toBe('首选名');
     expect(profileDisplayName({}, '', '账号昵称')).toBe('账号昵称');
     expect(profileDisplayName(null, '', '')).toBe('未命名用户');

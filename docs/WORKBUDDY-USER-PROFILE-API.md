@@ -574,8 +574,9 @@
 
 ### 9.2 Profile JSON（扁平契约）
 
-- 顶层：`fetchedAt`（毫秒）+ `Identity` 字段 + `identities[]`；`accounts` 不输出（兼容镜像仅在内存）。
-- `Identity`：`uid, nickname, type, accountType, enterpriseId, enterpriseName, departmentFullName, idp, ssoDomain, deployStatus, loginMethod, wecomStatus, lastLogin, phoneMasked, emailMasked, isCreator, isAdmin, pluginEnabled, areaInfoComplete, isCurrentOneIdEnterprise, isCurrentOneIdPersonal, isFirstLogin, logOutEnable, hasAvatar, hasWechat, hasMP, hasOneID, hasSSO, hasIDP, isEnterprise, current`。
+- 顶层：`fetchedAt`（毫秒）+ `Identity` 字段 + `preferredName, preferredNameSource`（响应层计算，不落盘）+ `identities[]`；`accounts` 不输出（兼容镜像仅在内存）。
+- `Identity`：`uid, nickname, displayName, enterpriseUserName, type, accountType, enterpriseId, enterpriseName, departmentFullName, idp, ssoDomain, deployStatus, loginMethod, wecomStatus, lastLogin, phoneMasked, emailMasked, isCreator, isAdmin, pluginEnabled, areaInfoComplete, isCurrentOneIdEnterprise, isCurrentOneIdPersonal, isFirstLogin, logOutEnable, hasAvatar, hasWechat, hasMP, hasOneID, hasSSO, hasIDP, isEnterprise, current`。
+- 显示名：本地导入的 `displayName/enterpriseUserName` 保存在账号字段（去空白、≤100 字符、PII 丢弃、刷新不覆盖）；响应层 `preferredName` 优先级：`account.displayName → account.enterpriseUserName → profile.displayName → profile.enterpriseUserName → nickname`，并返回 `preferredNameSource`；`preferredName` 仅响应层计算，不写入账号/画像持久化。
 - 脱敏/丢弃：`phoneNumber/email` 只存掩码；`uin/uniqueUserId/oneidAccountId/wechatOpenId/mpOpenId/avatarUrl/token` 不落盘不返回；`hasAvatar` 仅布尔；PII 形状的 `nickname` 被丢弃；`identities` 按身份键去重，最多 64 行。
 - 归一化：`type/accountType` 小写；`loginMethod ∈ phone|wechat|qq|email|unknown`；`wecomStatus ∈ linked|unlinked|unknown`（`non_wecom → unlinked`）；`lastLogin` 保留上游原值字符串（前端将布尔/短数字标记显示为是/否，时间戳按时间展示）；未知枚举值前端原样显示。
 - 合并：显式空串清除 `idp/ssoDomain/hasAvatar/hasWechat/hasMP/hasOneID/hasSSO/hasIDP`；键缺失/null 视为未知保留旧值；非空 `uid/type/enterpriseId/departmentFullName/idp` 冲突按身份漂移处理。

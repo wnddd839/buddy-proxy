@@ -211,6 +211,16 @@ func toAccount(item map[string]any, opts Options) (accounts.Account, bool) {
 		expires = int64(exp) * 1000
 	}
 
+	displayName := strutil.First(
+		str(account, "displayName", "display_name"),
+		str(item, "displayName", "display_name"),
+		str(auth, "displayName", "display_name"),
+	)
+	enterpriseUserName := strutil.First(
+		str(account, "enterpriseUserName", "enterprise_user_name"),
+		str(item, "enterpriseUserName", "enterprise_user_name"),
+		str(auth, "enterpriseUserName", "enterprise_user_name"),
+	)
 	loggedIn := true
 	raw := accounts.Account{
 		Label:              accounts.MaskPIIIdentifier(str(item, "label")),
@@ -226,6 +236,8 @@ func toAccount(item map[string]any, opts Options) (accounts.Account, bool) {
 		EnterpriseID:       strutil.First(strNum(account, "enterpriseId", "enterprise_id"), strNum(item, "enterpriseId", "enterprise_id")),
 		TenantID:           strutil.First(strNum(account, "tenantId", "tenant_id"), strNum(item, "tenantId", "tenant_id")),
 		DepartmentFullName: strutil.First(str(account, "departmentFullName", "department_full_name"), str(item, "departmentFullName", "department_full_name")),
+		DisplayName:        displayName,
+		EnterpriseUserName: enterpriseUserName,
 		AuthStatus: accounts.AuthStatus{
 			LoggedIn:     &loggedIn,
 			UserID:       uid,

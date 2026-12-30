@@ -1,6 +1,9 @@
 package accounts
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+)
 
 // IsPIIIdentifier reports whether value looks like an email address or a
 // phone number (including legacy JWT-derived identifiers). These values must
@@ -112,6 +115,26 @@ func SanitizeIdentityValue(value string) string {
 		return ""
 	}
 	return v
+}
+
+// SanitizeDisplayName normalizes a local/desktop display name. It rejects
+// PII-shaped values and control characters and bounds the stored length.
+func SanitizeDisplayName(value string) string {
+	v := strings.TrimSpace(value)
+	if v == "" || IsPIIIdentifier(v) {
+		return ""
+	}
+	out := make([]rune, 0, len(v))
+	for _, r := range v {
+		if unicode.IsControl(r) {
+			return ""
+		}
+		out = append(out, r)
+		if len(out) >= 100 {
+			break
+		}
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // AccountHeaderUserID returns the only value safe to send as upstream

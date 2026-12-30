@@ -146,7 +146,11 @@ type Account struct {
 	EnterpriseID        string `json:"enterpriseId,omitempty"`
 	TenantID            string `json:"tenantId,omitempty"`
 	DepartmentFullName  string `json:"departmentFullName,omitempty"`
-	Transport           string `json:"transport"`
+	// DisplayName / EnterpriseUserName are optional local display names from
+	// imported desktop credentials; they are never used as identity keys.
+	DisplayName        string `json:"displayName,omitempty"`
+	EnterpriseUserName string `json:"enterpriseUserName,omitempty"`
+	Transport          string `json:"transport"`
 	// Proxy 是该账号的专用出口（空 = 直连）。形如 socks5h://user:pass@host:port。
 	// 绑死后不随请求漂移：同号换 IP 比同 IP 多号更容易触发风控。
 	Proxy          string     `json:"proxy,omitempty"`
@@ -841,6 +845,8 @@ func NormalizeAccount(raw Account, now int64) Account {
 		EnterpriseID:         enterpriseID,
 		TenantID:             tenantID,
 		DepartmentFullName:   departmentFullName,
+		DisplayName:          SanitizeDisplayName(raw.DisplayName),
+		EnterpriseUserName:   SanitizeDisplayName(raw.EnterpriseUserName),
 		Transport:            transport,
 		Proxy:                proxy,
 		AuthType:             authType,

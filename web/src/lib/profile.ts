@@ -414,10 +414,10 @@ export function profileDisplayName(
 ): string {
   const label = String(accountLabel ?? '').trim();
   if (label) return label;
-  const nickname = typeof profile?.nickname === 'string' ? profile.nickname.trim() : '';
-  if (nickname) return nickname;
   const preferred = typeof profile?.preferredName === 'string' ? profile.preferredName.trim() : '';
   if (preferred) return preferred;
+  const nickname = typeof profile?.nickname === 'string' ? profile.nickname.trim() : '';
+  if (nickname) return nickname;
   const fb = String(accountNickname ?? '').trim();
   return fb || '未命名用户';
 }
