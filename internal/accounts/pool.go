@@ -336,6 +336,7 @@ type Pool struct {
 	diskObserved bool
 	diskModTime  time.Time
 	diskSize     int64
+	diskHash     [32]byte
 	wakeCh       chan struct{}
 	stopCh       chan struct{}
 	doneCh       chan struct{}
@@ -584,6 +585,7 @@ func (p *Pool) writeDiskLocked(store Store) error {
 		p.diskObserved = true
 		p.diskModTime = info.ModTime()
 		p.diskSize = info.Size()
+		p.diskHash = sha256.Sum256(payload)
 	} else {
 		p.diskObserved = false
 	}
@@ -631,7 +633,11 @@ func (p *Pool) persist(merge bool) error {
 		needRead := true
 		if p.diskObserved {
 			if info, err := os.Stat(p.path); err == nil && info.Size() == p.diskSize && info.ModTime().Equal(p.diskModTime) {
-				needRead = false
+				// Verify content hash as well: external writers can replace the
+				// file with same size and restored mtime (cp -p/rsync -t).
+				if data, err := poolReadFile(p.path); err == nil && sha256.Sum256(data) == p.diskHash {
+					needRead = false
+				}
 			}
 		}
 		if needRead {

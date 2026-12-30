@@ -568,8 +568,8 @@
 - `GET /direct-admin/api/codebuddy/accounts/{id}/profile`：只读安全缓存，不请求上游；无缓存返回 `profile:null`；响应 `{ok:true, accountId, profile}`。
 - `POST /direct-admin/api/codebuddy/accounts/{id}/profile/refresh`：抓取并合并；成功返回 `{ok:true, accountId, profile, account, accounts}`；抓取失败保留旧缓存并用 `warning` 标注。上游较旧快照不会覆盖本地（`stale:true, updated:false`）。
 - 身份冲突返回 409：`{ok:false, code:"identity_mismatch", error, accountId, fields:[...], account, profile}`；`fields` 只含技术字段名，不含原值；账号同时记录 `identityGuard` 漂移且暂停自动选号，不覆盖本地画像。
-- `POST .../profile/backfill-profiles` 返回 `{ok, attempted, updated, failed, skipped}`；默认并发 2（可选 `concurrency` 1–4），单账号超时 6s，整体上限 2min；在途时返回 409 `backfill_in_progress`；`POST .../sanitize-identities` 默认 dry-run，`{confirm:true}` 才落盘，返回 `{ok, dryRun, scanned, updated, skipped, changes}`。
-- 超时：默认 9s（可被调用方 context 缩短）；响应体上限 1MB、最多解析 256 行身份；429 尊重 `Retry-After`（>1s 直接返回不重试，<=1s 等待后重试），5xx/网络错误重试前退避 100ms + 抖动（0–100ms）；4xx/5xx 在读取 body 前先分类返回；CN 主端点 `/v2/plugin/accounts`，404/405/501/空 accounts 回退 `/v2/plugin/account`；不跟随 HTTP 重定向；非 loopback 拒绝明文 http；账号有绑定代理时优先账号代理。
+- `POST .../profile/backfill-profiles` 返回 `{ok, attempted, updated, failed, skipped, unprocessed?, canceled?, timed_out?, code?}`；默认并发 2（可选 `concurrency` 1–4），单账号超时 6s，整体上限 2min；取消/超时时 `ok:false` + `code=backfill_canceled|backfill_timeout`，未开始候选计入 `unprocessed`；在途时返回 409 `backfill_in_progress`；`POST .../sanitize-identities` 默认 dry-run，`{confirm:true}` 才落盘，返回 `{ok, dryRun, scanned, updated, skipped, changes}`。
+- 超时：默认 9s（可被调用方 context 缩短）；响应体上限 1MB、最多解析 256 行身份；任何可重试 HTTP 错误尊重 `Retry-After`（>1s 直接返回不重试，<=1s 等待后重试），5xx/网络错误重试前退避 100ms + 抖动（0–100ms）；4xx/5xx 在读取 body 前先分类返回；CN 主端点 `/v2/plugin/accounts`，404/405/501/空 accounts 回退 `/v2/plugin/account`；不跟随 HTTP 重定向；非 loopback 拒绝明文 http；账号有绑定代理时优先账号代理。
 - 并发保护：同一账号手工刷新在途时再次请求返回 409 `code=refresh_in_progress`；全局 backfill 在途时再次触发返回 409 `code=backfill_in_progress`。
 
 ### 9.2 Profile JSON（扁平契约）
@@ -577,7 +577,7 @@
 - 顶层：`fetchedAt`（毫秒）+ `Identity` 字段 + `preferredName, preferredNameSource`（响应层计算，不落盘）+ `identities[]`；`accounts` 不输出（兼容镜像仅在内存）。
 - `Identity`：`uid, nickname, displayName, enterpriseUserName, type, accountType, enterpriseId, enterpriseName, departmentFullName, idp, ssoDomain, deployStatus, loginMethod, wecomStatus, lastLogin, phoneMasked, emailMasked, isCreator, isAdmin, pluginEnabled, areaInfoComplete, isCurrentOneIdEnterprise, isCurrentOneIdPersonal, isFirstLogin, logOutEnable, hasAvatar, hasWechat, hasMP, hasOneID, hasSSO, hasIDP, isEnterprise, current`。
 - 显示名：本地导入的 `displayName/enterpriseUserName` 保存在账号字段（去空白、≤100 字符、PII 丢弃、刷新不覆盖）；响应层 `preferredName` 优先级：`account.displayName → account.enterpriseUserName → profile.displayName → profile.enterpriseUserName → nickname`，并返回 `preferredNameSource`；`preferredName` 仅响应层计算，不写入账号/画像持久化。
-- 脱敏/丢弃：`phoneNumber/email` 只存掩码；`uin/uniqueUserId/oneidAccountId/wechatOpenId/mpOpenId/avatarUrl/token` 不落盘不返回；`hasAvatar` 仅布尔；PII 形状的 `nickname` 被丢弃；`identities` 按身份键去重，最多 64 行。
+- 脱敏/丢弃：`phoneNumber/email` 只存掩码；`uin/uniqueUserId/oneidAccountId/wechatOpenId/mpOpenId/avatarUrl/token` 不落盘不返回；`hasAvatar` 仅布尔；PII 形状或含控制/格式字符的 `nickname/displayName/enterpriseUserName` 被丢弃；`identities` 按身份键去重，最多 64 行。
 - 归一化：`type/accountType` 小写；`loginMethod ∈ phone|wechat|qq|email|unknown`；`wecomStatus ∈ linked|unlinked|unknown`（`non_wecom → unlinked`）；`lastLogin` 保留上游原值字符串（前端将布尔/短数字标记显示为是/否，时间戳按时间展示）；未知枚举值前端原样显示。
 - 合并：显式空串清除 `idp/ssoDomain/hasAvatar/hasWechat/hasMP/hasOneID/hasSSO/hasIDP`；键缺失/null 视为未知保留旧值；非空 `uid/type/enterpriseId/departmentFullName/idp` 冲突按身份漂移处理。
 - 同 UID 多行无法唯一匹配时不猜测 `current`，保留本地身份；不自动切换绑定。
@@ -593,5 +593,5 @@
 - 第 4.3 节建议的嵌套 `schemaVersion/site/contact/links/avatar/status/stale/identityVerified/identityDrift[]` 结构尚未采用；当前为扁平兼容结构（前端已按扁平契约白名单）。
 - `profile_empty` 已独立区分（空 data / accounts[] / 无可用身份 → 502 code=`profile_empty`，保留旧画像）；`/console/account` 备2 降级链未启用。
 - 前端 DOM/真实浏览器自动化测试（jsdom/RTL）仍缺，现有测试以外层纯函数 + SSR/源码契约断言为主。
-- backfill 已支持有界并发（1–4，默认 2）/单账号 6s/整体 2min、429 Retry-After/退避、Flush 磁盘未变跳过 readDisk；backfill 异步进度接口、Profile 独立持久化、登录/刷新身份核对异步化属后续性能轮次。
+- backfill 已支持有界并发（1–4，默认 2）/单账号 6s/整体 2min（取消/超时显式计数）、可重试状态 Retry-After/退避抖动、Flush 磁盘 mtime/size/内容哈希三重校验后跳过 readDisk；backfill 异步进度接口、Profile 独立持久化、登录/刷新身份核对异步化属后续性能轮次。
 

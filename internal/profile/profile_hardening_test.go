@@ -72,3 +72,36 @@ func TestFetchRejectsTooManyRows(t *testing.T) {
 		t.Fatalf("err = %#v", err)
 	}
 }
+
+func TestFetch5xxLongRetryAfterSkipsRetryQuickly(t *testing.T) {
+	calls := 0
+	client := testClient(func(r *http.Request) (*http.Response, error) {
+		calls++
+		h := make(http.Header)
+		h.Set("Retry-After", "3600")
+		return hardeningResponse(http.StatusServiceUnavailable, h, `{}`), nil
+	})
+	start := time.Now()
+	_, err := Fetch(context.Background(), FetchRequest{Site: "global", BearerToken: "tok", UserID: "u-1", HTTPClient: client})
+	pe, ok := err.(*Error)
+	if !ok || pe.Code != CodeUpstreamHTTP || pe.HTTPStatus != http.StatusServiceUnavailable || pe.RetryAfter != time.Hour {
+		t.Fatalf("err = %#v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d want 1", calls)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("retry-after blocked request: %v", time.Since(start))
+	}
+}
+
+func TestFetchDropsDisplayNamesWithControlCharacters(t *testing.T) {
+	body := `{"code":0,"data":{"accounts":[{"uid":"u-9","nickname":"bad\nname","displayName":"zero\u200bwidth","enterpriseUserName":"esc\u001b[31m"}]}}`
+	p, err := Parse([]byte(body), FetchRequest{UserID: "u-9"}, true)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if p.Nickname != "" || p.DisplayName != "" || p.EnterpriseUserName != "" {
+		t.Fatalf("control display names leaked: %q/%q/%q", p.Nickname, p.DisplayName, p.EnterpriseUserName)
+	}
+}

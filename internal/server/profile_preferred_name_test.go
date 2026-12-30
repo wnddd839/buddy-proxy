@@ -2,6 +2,8 @@ package server
 
 import (
 	"net/http"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/accounts"
@@ -78,5 +80,12 @@ func TestProfilePreferredNamePriorityAndNotPersisted(t *testing.T) {
 	})
 	if prof == nil || prof.PreferredName != "" {
 		t.Fatalf("stored profile leaked response preferredName: %+v", prof)
+	}
+	rawDisk, err := os.ReadFile(srv.Svc.Pool.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawDisk), "preferredName") || strings.Contains(string(rawDisk), "preferredNameSource") {
+		t.Fatalf("accounts.json must not persist response-only preferredName fields")
 	}
 }

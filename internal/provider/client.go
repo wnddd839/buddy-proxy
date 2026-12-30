@@ -61,16 +61,35 @@ type Client struct {
 	}
 }
 
+func normalizeProtoStat(v string) string {
+	switch strings.TrimSpace(v) {
+	case "HTTP/1.0", "HTTP/1.1", "HTTP/2.0", "HTTP/3":
+		return strings.TrimSpace(v)
+	case "":
+		return "unknown"
+	default:
+		return "other"
+	}
+}
+
+func normalizeALPNStat(v string) string {
+	switch strings.TrimSpace(v) {
+	case "", "h2", "http/1.1", "h3":
+		return strings.TrimSpace(v)
+	default:
+		return "other"
+	}
+}
+
 func (c *Client) recordResponseProto(resp *http.Response) {
 	if c == nil || resp == nil {
 		return
 	}
-	key := strings.TrimSpace(resp.Proto)
-	if key == "" {
-		key = "unknown"
-	}
-	if resp.TLS != nil && strings.TrimSpace(resp.TLS.NegotiatedProtocol) != "" {
-		key += "|alpn=" + strings.TrimSpace(resp.TLS.NegotiatedProtocol)
+	key := normalizeProtoStat(resp.Proto)
+	if resp.TLS != nil {
+		if alpn := normalizeALPNStat(resp.TLS.NegotiatedProtocol); alpn != "" {
+			key += "|alpn=" + alpn
+		}
 	}
 	c.protoMu.Lock()
 	if c.protoCounts == nil {
@@ -1366,7 +1385,6 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 	if err != nil {
 		return Result{}, fmt.Errorf("CodeBuddy chat completion transport error: %w [region=%s site=%s endpoint=%s domain=%s model=%s]", err, region, config.NormalizeSite(opts.Site), endpoint, domain, model)
 	}
-	c.recordResponseProto(resp)
 	var preReadBody []byte
 	preRead := false
 	if useGzip && (resp.StatusCode == http.StatusUnsupportedMediaType || resp.StatusCode == http.StatusBadRequest) {
@@ -1382,12 +1400,14 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 			if err != nil {
 				return Result{}, fmt.Errorf("CodeBuddy chat completion transport error: %w [region=%s site=%s endpoint=%s domain=%s model=%s]", err, region, config.NormalizeSite(opts.Site), endpoint, domain, model)
 			}
-			c.recordResponseProto(resp)
 		} else {
 			preReadBody = raw
 			preRead = true
 		}
 	}
+	// Record only the final response protocol (gzip fallback retries are not
+	// double-counted) for WireProfile canary diagnostics.
+	c.recordResponseProto(resp)
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

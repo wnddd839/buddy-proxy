@@ -11,8 +11,9 @@ func TestProtoStatsRecordsResponseProtocols(t *testing.T) {
 	c.recordResponseProto(&http.Response{Proto: "HTTP/2.0"})
 	c.recordResponseProto(&http.Response{Proto: "HTTP/2.0"})
 	c.recordResponseProto(&http.Response{Proto: "HTTP/1.1", TLS: &tls.ConnectionState{NegotiatedProtocol: "http/1.1"}})
+	c.recordResponseProto(&http.Response{Proto: "HTTP/1.1", TLS: &tls.ConnectionState{NegotiatedProtocol: "evil\nproto"}})
 	stats := c.ProtoStats()
-	if stats["HTTP/2.0"] != 2 || stats["HTTP/1.1|alpn=http/1.1"] != 1 {
+	if stats["HTTP/2.0"] != 2 || stats["HTTP/1.1|alpn=http/1.1"] != 1 || stats["HTTP/1.1|alpn=other"] != 1 {
 		t.Fatalf("stats = %v", stats)
 	}
 	stats["HTTP/2.0"] = 99

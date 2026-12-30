@@ -112,6 +112,10 @@ func TestAdminBackfillProfilesCanceledContext(t *testing.T) {
 	if upstreamCalls != 0 {
 		t.Fatalf("canceled context still called upstream %d times", upstreamCalls)
 	}
+	body := decodeProfileJSON(t, rec)
+	if body["ok"] != false || body["canceled"] != true || body["unprocessed"] != float64(1) || body["code"] != "backfill_canceled" {
+		t.Fatalf("canceled body=%v", body)
+	}
 }
 
 func TestAdminBackfillProfilesDetectsSameUIDIdentityDrift(t *testing.T) {

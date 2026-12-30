@@ -656,8 +656,9 @@ func fetchOnce(ctx context.Context, client *http.Client, req FetchRequest, base,
 		}
 		delay := 100*time.Millisecond + time.Duration(time.Now().UnixNano()%int64(100*time.Millisecond))
 		if pe, ok := err.(*Error); ok {
-			if pe.HTTPStatus == http.StatusTooManyRequests && pe.RetryAfter > maxRetryAfter {
-				// Respect a long Retry-After instead of blocking the admin request.
+			if pe.RetryAfter > maxRetryAfter {
+				// Respect a long Retry-After on any retryable status instead of
+				// blocking the admin request until its context expires.
 				return nil, err
 			}
 			if pe.RetryAfter > 0 {
@@ -1099,14 +1100,14 @@ func parseIdentity(row map[string]any) Identity {
 	}
 	setText(&id.UID, "uid", []string{"uid"})
 	if rawNick, ok := lookup(row, []string{"nickname"}); ok && rawNick != nil {
-		if text := strings.TrimSpace(asText(rawNick)); text != "" && !isPIIIdentifier(text) {
+		if text := strings.TrimSpace(asText(rawNick)); text != "" && !isPIIIdentifier(text) && !containsDisplayControl(text) {
 			id.present["nickname"] = true
 			id.Nickname = truncate(text, 512)
 		}
 	}
 	safeDisplay := func(v any) string {
 		text := strings.TrimSpace(asText(v))
-		if text == "" || isPIIIdentifier(text) {
+		if text == "" || isPIIIdentifier(text) || containsDisplayControl(text) {
 			return ""
 		}
 		return truncate(text, 100)
@@ -1383,6 +1384,17 @@ func normalizeWecomStatus(raw string) string {
 	default:
 		return "unknown"
 	}
+}
+
+// containsDisplayControl reports whether value contains control or Unicode
+// format characters (zero-width/bidi/ANSI) unsuitable for display names.
+func containsDisplayControl(value string) bool {
+	for _, r := range value {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return true
+		}
+	}
+	return false
 }
 
 // isPIIIdentifier reports whether a display value has an email or phone

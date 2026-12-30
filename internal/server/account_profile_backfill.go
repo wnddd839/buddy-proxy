@@ -59,18 +59,19 @@ func (s *Server) handleAccountsBackfillProfiles(w http.ResponseWriter, r *http.R
 		return
 	}
 	type backfillResult struct {
-		OK        bool `json:"ok"`
-		Attempted int  `json:"attempted"`
-		Updated   int  `json:"updated"`
-		Failed    int  `json:"failed"`
-		Skipped   int  `json:"skipped"`
+		OK          bool   `json:"ok"`
+		Code        string `json:"code,omitempty"`
+		Attempted   int    `json:"attempted"`
+		Updated     int    `json:"updated"`
+		Failed      int    `json:"failed"`
+		Skipped     int    `json:"skipped"`
+		Unprocessed int    `json:"unprocessed,omitempty"`
+		Canceled    bool   `json:"canceled,omitempty"`
+		TimedOut    bool   `json:"timed_out,omitempty"`
 	}
 	result := backfillResult{OK: true}
 	candidates := make([]accounts.Account, 0)
 	for _, account := range store.Accounts {
-		if r.Context().Err() != nil {
-			break
-		}
 		if !account.Enabled || !accounts.HasCredentials(account) {
 			result.Skipped++
 			continue
@@ -126,6 +127,24 @@ dispatch:
 	}
 	close(jobs)
 	wg.Wait()
+	if remaining := len(candidates) - result.Attempted; remaining > 0 {
+		result.Unprocessed = remaining
+		result.Canceled = true
+	}
+	if err := r.Context().Err(); err != nil {
+		result.Canceled = true
+		result.OK = false
+		result.Code = "backfill_canceled"
+		if errors.Is(err, context.DeadlineExceeded) {
+			result.TimedOut = true
+			result.Code = "backfill_timeout"
+		}
+	} else if errors.Is(workCtx.Err(), context.DeadlineExceeded) {
+		result.Canceled = true
+		result.TimedOut = true
+		result.OK = false
+		result.Code = "backfill_timeout"
+	}
 	httputil.WriteJSON(w, http.StatusOK, result)
 }
 
