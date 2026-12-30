@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -159,7 +160,10 @@ const (
 )
 
 func systemResolver() *net.Resolver {
-	servers := fallbackNameservers()
+	return resolverForNameservers(fallbackNameservers())
+}
+
+func resolverForNameservers(servers []string) *net.Resolver {
 	if len(servers) == 0 {
 		return nil
 	}
@@ -184,7 +188,7 @@ func systemResolver() *net.Resolver {
 }
 
 func fallbackNameservers() []string {
-	if len(readNameservers(primaryResolvConf)) > 0 {
+	if runtime.GOOS == "windows" {
 		return nil
 	}
 	paths := make([]string, 0, 3)
@@ -192,7 +196,14 @@ func fallbackNameservers() []string {
 		paths = append(paths, filepath.Join(prefix, "etc", "resolv.conf"))
 	}
 	paths = append(paths, termuxResolvConf, systemResolvConf)
-	for _, path := range paths {
+	return fallbackNameserversFrom(primaryResolvConf, paths...)
+}
+
+func fallbackNameserversFrom(primary string, fallbacks ...string) []string {
+	if len(readNameservers(primary)) > 0 {
+		return nil
+	}
+	for _, path := range fallbacks {
 		if servers := readNameservers(path); len(servers) > 0 {
 			return servers
 		}

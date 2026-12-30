@@ -201,7 +201,7 @@ func fetchAccountUsage(ctx context.Context, client *provider.Client, account acc
 		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed: response has no resource accounts")
 	}
 	credits := summarizeResourceAccounts(accountsRaw)
-	if !credits.Unlimited && len(credits.Packages) == 0 {
+	if !credits.Unlimited && len(credits.Packages) == 0 && credits.Remaining == nil && credits.Total == nil && credits.Used == nil {
 		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed: response has no usable resource packages")
 	}
 	if !credits.Unlimited && credits.Remaining == nil && credits.Total == nil && credits.Used == nil {
@@ -549,6 +549,7 @@ func summarizeResourceAccounts(items []any) Credits {
 	var remaining, total, used float64
 	hasUnlimited := false
 	hasMeasure := false
+	hasNonCredit := false
 
 	for _, raw := range items {
 		item, _ := raw.(map[string]any)
@@ -556,6 +557,7 @@ func summarizeResourceAccounts(items []any) Credits {
 			continue
 		}
 		if !isCreditResource(item) {
+			hasNonCredit = true
 			continue
 		}
 		capacityType := int(asNumberOr(item["CapacityType"], item["capacityType"], 0))
@@ -627,8 +629,10 @@ func summarizeResourceAccounts(items []any) Credits {
 		Unit:      "credits",
 		Packages:  packages,
 	}
-	// 没有任何有效余额字段时保持未知（nil），不能伪造 0 余额。
-	if !hasUnlimited && hasMeasure {
+	// 没有任何有效余额字段时保持未知（nil），不能伪造 0 余额；
+	// 但若上游明确返回了非 credits 资源包（如仅 point 资源点包）且无 credits 套餐，
+	// 说明该账号有效对话积分为 0。
+	if !hasUnlimited && (hasMeasure || (hasNonCredit && len(packages) == 0)) {
 		out.Remaining = floatPtr(remaining)
 		out.Total = floatPtr(total)
 		out.Used = floatPtr(used)
