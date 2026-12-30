@@ -56,6 +56,10 @@ const (
 	maxProfileIdentities = 64
 	// maxProfileRows bounds parsing work for hostile/oversized account lists.
 	maxProfileRows = 256
+	// profileScanThreshold: larger payloads get a streaming row-count precheck
+	// before full JSON decoding, so a 1MB list of tiny rows cannot allocate
+	// the full any/map tree first.
+	profileScanThreshold = 32 << 10
 	// maxRetryAfter caps how long a 429 Retry-After may delay an admin refresh.
 	maxRetryAfter = time.Second
 )
@@ -576,6 +580,9 @@ func Fetch(ctx context.Context, req FetchRequest) (Profile, error) {
 			}
 			return Profile{}, err
 		}
+		if err := precheckProfileRows(body); err != nil {
+			return Profile{}, err
+		}
 		root, derr := decodeJSON(body)
 		if derr != nil {
 			return Profile{}, &Error{Code: CodeInvalidResponse, Message: "WorkBuddy profile API returned malformed JSON"}
@@ -842,8 +849,211 @@ func decodeJSON(body []byte) (any, error) {
 	return root, nil
 }
 
+func precheckProfileRows(body []byte) error {
+	if len(body) < profileScanThreshold {
+		return nil
+	}
+	rows, err := scanProfileRowCount(body, maxProfileRows)
+	if err != nil {
+		return &Error{Code: CodeInvalidResponse, Message: "WorkBuddy profile API returned malformed JSON"}
+	}
+	if rows > maxProfileRows {
+		return &Error{Code: CodeInvalidResponse, Message: "WorkBuddy profile response contains too many identities"}
+	}
+	return nil
+}
+
+// scanProfileRowCount streams JSON tokens and counts rows without building the
+// full map/slice tree. It returns at most max+1.
+func scanProfileRowCount(body []byte, max int) (int, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return 0, err
+	}
+	d, ok := tok.(json.Delim)
+	if !ok {
+		return 0, nil
+	}
+	switch d {
+	case '[':
+		return scanJSONArrayCount(dec, max)
+	case '{':
+		return scanProfileObjectRowCount(dec, max)
+	default:
+		return 0, fmt.Errorf("unexpected delimiter")
+	}
+}
+
+func scanJSONArrayCount(dec *json.Decoder, max int) (int, error) {
+	n := 0
+	for dec.More() {
+		n++
+		if n > max {
+			return n, nil
+		}
+		if err := skipJSONValue(dec); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func skipDelimitedRest(dec *json.Decoder) error {
+	depth := 1
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '[', '{':
+				depth++
+			case ']', '}':
+				depth--
+			}
+		}
+	}
+	return nil
+}
+
+func skipJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); ok && (d == '[' || d == '{') {
+		return skipDelimitedRest(dec)
+	}
+	return nil
+}
+
+func scanProfileObjectRowCount(dec *json.Decoder, max int) (int, error) {
+	dataRows := -1
+	accountsRows := -1
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return 0, err
+		}
+		key, _ := kt.(string)
+		switch key {
+		case "data":
+			rows, err := scanDataValueRows(dec, max)
+			if err != nil {
+				return 0, err
+			}
+			if rows > max {
+				return rows, nil
+			}
+			dataRows = rows
+		case "accounts":
+			tok, err := dec.Token()
+			if err != nil {
+				return 0, err
+			}
+			if d, ok := tok.(json.Delim); ok && d == '[' {
+				n, err := scanJSONArrayCount(dec, max)
+				if err != nil {
+					return 0, err
+				}
+				if n > max {
+					return n, nil
+				}
+				accountsRows = n
+			} else {
+				if d, ok := tok.(json.Delim); ok && (d == '{' || d == '[') {
+					if err := skipDelimitedRest(dec); err != nil {
+						return 0, err
+					}
+				}
+				accountsRows = 1
+			}
+		default:
+			if err := skipJSONValue(dec); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return 0, err
+	}
+	if dataRows >= 0 {
+		return dataRows, nil
+	}
+	if accountsRows >= 0 {
+		return accountsRows, nil
+	}
+	return 1, nil
+}
+
+func scanDataValueRows(dec *json.Decoder, max int) (int, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return 0, err
+	}
+	d, ok := tok.(json.Delim)
+	if !ok {
+		return 0, nil
+	}
+	if d == '[' {
+		return scanJSONArrayCount(dec, max)
+	}
+	if d != '{' {
+		return 0, fmt.Errorf("unexpected delimiter")
+	}
+	rows := -1
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return 0, err
+		}
+		key, _ := kt.(string)
+		if key == "accounts" {
+			tok, err := dec.Token()
+			if err != nil {
+				return 0, err
+			}
+			if dd, ok := tok.(json.Delim); ok && dd == '[' {
+				n, err := scanJSONArrayCount(dec, max)
+				if err != nil {
+					return 0, err
+				}
+				if n > max {
+					return n, nil
+				}
+				rows = n
+			} else {
+				if dd, ok := tok.(json.Delim); ok && (dd == '{' || dd == '[') {
+					if err := skipDelimitedRest(dec); err != nil {
+						return 0, err
+					}
+				}
+				rows = 1
+			}
+		} else if err := skipJSONValue(dec); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return 0, err
+	}
+	if rows >= 0 {
+		return rows, nil
+	}
+	return 1, nil
+}
+
 // Parse decodes one WorkBuddy profile API response body.
 func Parse(body []byte, req FetchRequest, domestic bool) (Profile, error) {
+	if err := precheckProfileRows(body); err != nil {
+		return Profile{}, err
+	}
 	root, err := decodeJSON(body)
 	if err != nil {
 		return Profile{}, &Error{Code: CodeInvalidResponse, Message: "WorkBuddy profile API returned malformed JSON"}
