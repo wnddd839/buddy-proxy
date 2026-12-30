@@ -568,7 +568,7 @@
 - `GET /direct-admin/api/codebuddy/accounts/{id}/profile`：只读安全缓存，不请求上游；无缓存返回 `profile:null`；响应 `{ok:true, accountId, profile}`。
 - `POST /direct-admin/api/codebuddy/accounts/{id}/profile/refresh`：抓取并合并；成功返回 `{ok:true, accountId, profile, account, accounts}`；抓取失败保留旧缓存并用 `warning` 标注。上游较旧快照不会覆盖本地（`stale:true, updated:false`）。
 - 身份冲突返回 409：`{ok:false, code:"identity_mismatch", error, accountId, fields:[...], account, profile}`；`fields` 只含技术字段名，不含原值；账号同时记录 `identityGuard` 漂移且暂停自动选号，不覆盖本地画像。
-- `POST .../profile/backfill-profiles` 返回 `{ok, scanned, updated, failed, skipped}`；`POST .../sanitize-identities` 默认 dry-run，`{confirm:true}` 才落盘，返回 `{ok, dryRun, scanned, updated, skipped, changes}`。
+- `POST .../profile/backfill-profiles` 返回 `{ok, attempted, updated, failed, skipped}`；默认并发 2（可选 `concurrency` 1–4），单账号超时 6s，整体上限 2min；在途时返回 409 `backfill_in_progress`；`POST .../sanitize-identities` 默认 dry-run，`{confirm:true}` 才落盘，返回 `{ok, dryRun, scanned, updated, skipped, changes}`。
 - 超时：默认 9s（可被调用方 context 缩短）；响应体上限 1MB、最多解析 256 行身份；429 尊重 `Retry-After`（>1s 直接返回不重试，<=1s 等待后重试），5xx/网络错误重试前退避 100ms；4xx/5xx 在读取 body 前先分类返回；CN 主端点 `/v2/plugin/accounts`，404/405/501/空 accounts 回退 `/v2/plugin/account`；不跟随 HTTP 重定向；非 loopback 拒绝明文 http；账号有绑定代理时优先账号代理。
 - 并发保护：同一账号手工刷新在途时再次请求返回 409 `code=refresh_in_progress`；全局 backfill 在途时再次触发返回 409 `code=backfill_in_progress`。
 
@@ -593,5 +593,5 @@
 - 第 4.3 节建议的嵌套 `schemaVersion/site/contact/links/avatar/status/stale/identityVerified/identityDrift[]` 结构尚未采用；当前为扁平兼容结构（前端已按扁平契约白名单）。
 - `profile_empty` 已独立区分（空 data / accounts[] / 无可用身份 → 502 code=`profile_empty`，保留旧画像）；`/console/account` 备2 降级链未启用。
 - 前端 DOM/真实浏览器自动化测试（jsdom/RTL）仍缺，现有测试以外层纯函数 + SSR/源码契约断言为主。
-- backfill 并发/进度、Profile 独立持久化、Flush 读盘合并、429 退避与登录/刷新身份核对异步化属后续性能轮次。
+- backfill 已支持有界并发（1–4，默认 2）/单账号 6s/整体 2min、429 Retry-After/退避、Flush 磁盘未变跳过 readDisk；backfill 异步进度接口、Profile 独立持久化、登录/刷新身份核对异步化属后续性能轮次。
 
