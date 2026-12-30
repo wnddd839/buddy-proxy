@@ -1281,12 +1281,12 @@ func envAPIKeysValue(envText string) string {
 // 回归：所有造 Server 的测试助手都必须隔离 .env。
 //
 // 背景：2026-11-28 的评审跑测试时，checkin / tok 两个助手把配置写进了
-// /home/ova/.codebuddy/proxy.env（ResolveEnvFilePath 的兜底路径）。
-// 这条测试逐个构造助手，确认写入目标已不在真实 HOME 下 —— 新增助手
+// 外部 .codebuddy/proxy.env（ResolveEnvFilePath 的兜底路径）。
+// 这条测试逐个构造助手，确认写入目标已不在外部路径下 —— 新增助手
 // 忘了调 isolateEnvFile 时，这里会直接红。
 func TestTestHelpersIsolateEnvFile(t *testing.T) {
 	// 模拟开发者 shell 里 export 了真实配置路径：助手必须覆盖它。
-	realish := "/home/ova/.codebuddy/proxy.env"
+	realish := "/opt/codebuddy-test/.codebuddy/proxy.env"
 	t.Setenv("CODEBUDDY_PROXY_ENV_FILE", realish)
 	if srv := testServer(t, false, "", ""); srv == nil {
 		t.Fatal("server 为 nil")
