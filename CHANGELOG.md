@@ -5,6 +5,20 @@
 
 ---
 
+## v0.10.0 · 2026-12-30 · 规范化模型目录、成长自动任务、用户画像与全面加固
+
+- **规范化模型目录与免费保护（[#88](https://github.com/wnddd839/buddy-proxy/pull/88)）**：新增统一严格定价分类器（`internal/modelprice`）并按模型族归并 `-paid`/`-sg`/`-free` 变体，零消耗统一暴露为 `<base>-free`、付费暴露为 `<base>`，网关按站点与产品隔离解析上游真实 ID；国际站补齐 WorkBuddy 桌面 `/v3/config` 与整日促销/试用模型维度；免费模型选号豁免积分下限与额度冷却；冷启动/切产品自动加载别名表，上游限免转收费时自动清理旧 `-free` 别名并拒发，避免非预期扣费。
+- **签到、成长中心与自动活跃（[#88](https://github.com/wnddd839/buddy-proxy/pull/88)、[#80](https://github.com/wnddd839/buddy-proxy/issues/80)）**：修复 48 小时签到计数按北京时间自然日去重封顶 2 与跨零点漏跑；国内新账号自动加入自动签到，国内/国际所有账号统一支持账号级手动签到；新增成长中心自动兑换奖励与自动点亮「今日活跃」（默认关闭，可在签到页开启）。
+- **计费资源点包过滤（[#86](https://github.com/wnddd839/buddy-proxy/pull/86)、[#88](https://github.com/wnddd839/buddy-proxy/pull/88)）**：汇总 Credits 时过滤 `CapacityUnit=point` 等非积分资源包（修复余额虚高与误判不限量），同时保留上游缺失/空 `Accounts` 报错保护，避免把异常响应误记 0 余额封锁号池。
+- **WorkBuddy 用户画像、企业分流与 WireProfile（[#88](https://github.com/wnddd839/buddy-proxy/pull/88)）**：新增脱敏用户画像拉取/回填/漂移保护（`IdentityGuard`）与旧 PII 清理工具；企业号自动走企业用量端点并跳过个人签到/成长接口；新增可选 `CODEBUDDY_WIRE_PROFILE=workbuddy-cli`（默认仍为 `legacy`，字节级兼容旧请求）及客户端字段透传。
+- **安全、并发、指纹与跨平台修复（[#88](https://github.com/wnddd839/buddy-proxy/pull/88)、[#87](https://github.com/wnddd839/buddy-proxy/pull/87)、[#76](https://github.com/wnddd839/buddy-proxy/pull/76)、[#81](https://github.com/wnddd839/buddy-proxy/pull/81)）**：
+  - 收录国内站 DeepSeek Harness Web GUI 的 11128 指纹句（[#87](https://github.com/wnddd839/buddy-proxy/pull/87)）；
+  - 补充 Android/Termux 缺失 `/etc/resolv.conf` 时的 DNS 回退（[#76](https://github.com/wnddd839/buddy-proxy/pull/76)）；
+  - 修复大量 P0/P1/P2 安全与并发问题（出口与签到日志凭据脱敏、管理台安全头/CSRF/IP 失败退避与密码强度校验、账号池/路由/签到并发落盘修复、Windows `atomicwrite` 并发重命名重试、SSE 上限与看门狗、前端竞态与无障碍优化）；
+  - 新增 `.mailmap` 归并贡献者身份与轻量浏览器冒烟脚本（[#81](https://github.com/wnddd839/buddy-proxy/pull/81)）。
+
+感谢 [@240xu](https://github.com/240xu)（[#88](https://github.com/wnddd839/buddy-proxy/pull/88)、[#87](https://github.com/wnddd839/buddy-proxy/pull/87)、[#81](https://github.com/wnddd839/buddy-proxy/pull/81)、[#80](https://github.com/wnddd839/buddy-proxy/issues/80)）、[@Chu-Tong](https://github.com/Chu-Tong)（[#86](https://github.com/wnddd839/buddy-proxy/pull/86)）与 [@xm999n](https://github.com/xm999n)（[#76](https://github.com/wnddd839/buddy-proxy/pull/76)）的贡献与反馈。完整下载和升级说明见 [发布说明](releases/RELEASE-v0.10.0.md)。
+
 ## v0.9.1 · 2026-12-05 · 签到统计、同站备用链与上游思考档位
 
 - **签到统计（[#83](https://github.com/wnddd839/buddy-proxy/issues/83)）**：管理台状态接口在普通刷新和强制刷新时都返回签到结果、48 小时签到次数与下次签到时间。自动签到统计只计入启用了已保存签到规则的账号；确认已签到时统一显示「今日已签到」。
