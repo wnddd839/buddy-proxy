@@ -2294,8 +2294,8 @@ func (p *Pool) RecordIdentityDrift(id string, fields []string, lastErr string) (
 		updated := previous
 		updated.IdentityGuard = guard
 		updated.UpdatedAt = time.Now().UnixMilli()
+		updated = NormalizeAccount(updated, updated.UpdatedAt)
 		p.mem.Accounts[i] = updated
-		p.mem = NormalizeStore(p.mem)
 		p.gen++
 		snap := cloneStore(p.mem)
 		p.mu.Unlock()
@@ -2351,8 +2351,12 @@ func (p *Pool) UpdateAccount(id string, update func(Account) Account) (Account, 
 		if account.quotaSpentTotal == 0 {
 			account.quotaSpentTotal = prevTotal
 		}
+		account = NormalizeAccount(account, account.UpdatedAt)
+		if !HasCredentials(account) {
+			p.mu.Unlock()
+			return Account{}, Store{}, ErrNoCredentials
+		}
 		p.mem.Accounts[i] = account
-		p.mem = NormalizeStore(p.mem)
 		p.gen++
 		snap := cloneStore(p.mem)
 		p.mu.Unlock()
