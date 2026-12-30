@@ -259,6 +259,76 @@ func TestContainsForSite(t *testing.T) {
 	}
 }
 
+const (
+	testDSHWebGUIRule = "You are interacting with the user through the DeepSeek Harness Web GUI whose URL the runtime context names. When the user refers to \"this page\", \"this GUI\", or \"this app\" without naming another target, they mean this GUI."
+	testDSHWebGUITail = " The browser provides no implicit DOM, route, or screenshot context."
+)
+
+// TestStripBlockedContainsDSHWebGUI 固化 2026-12-25 实弹结论：上游 domestic 站
+// 新增了 dsh Web GUI 段落指纹（归一化后子串命中，比 file-reference 段更长）。
+// 只删这一句，保留前后全部 system 内容。
+func TestStripBlockedContainsDSHWebGUI(t *testing.T) {
+	contains := ContainsForSite("domestic")
+	ruleNorm, _ := scanNormalize(testDSHWebGUIRule)
+	found := false
+	for _, r := range contains {
+		if r == ruleNorm {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("domestic contains 规则缺少 dsh Web GUI 指纹: %q", ruleNorm)
+	}
+	cases := []struct {
+		name      string
+		input     string
+		wantHit   bool
+		wantExact string // wantHit 且非空时断言精确结果
+	}{
+		{"仅整句", testDSHWebGUIRule, true, ""},
+		{"前后带正文", "Before. " + testDSHWebGUIRule + testDSHWebGUITail + " After.", true, "Before. " + testDSHWebGUITail + " After."},
+		{"夹在长文中间", "alpha.\n\n" + testDSHWebGUIRule + "\n\nomega.", true, "alpha.\n\n\n\nomega."},
+		{"全大写", strings.ToUpper(testDSHWebGUIRule), true, ""},
+		{"双空格", strings.ReplaceAll(testDSHWebGUIRule, " ", "  "), true, ""},
+		{"出现两次", testDSHWebGUIRule + "\n\n" + testDSHWebGUIRule, true, "\n\n"},
+		{"前面加字仍命中（contains）", "PREFIX " + testDSHWebGUIRule, true, "PREFIX "},
+		{"删掉句末句号不命中", strings.TrimSuffix(testDSHWebGUIRule, "."), false, ""},
+		{"Web UI 改词不命中", strings.Replace(testDSHWebGUIRule, "Web GUI", "Web UI", 1), false, ""},
+		{"只留前半句不命中", strings.Split(testDSHWebGUIRule, " When the user")[0], false, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, removed, hit := stripBlockedContains(c.input, contains)
+			if hit != c.wantHit {
+				t.Fatalf("hit=%v want %v (输入 %q, 结果 %q)", hit, c.wantHit, c.input, got)
+			}
+			if !hit {
+				if got != c.input || removed != 0 {
+					t.Fatalf("未命中时不得改动内容: got=%q removed=%d", got, removed)
+				}
+				return
+			}
+			if removed != len(c.input)-len(got) {
+				t.Fatalf("removed=%d 与实际差值 %d 不一致", removed, len(c.input)-len(got))
+			}
+			if c.wantExact != "" && got != c.wantExact {
+				t.Fatalf("剥离结果不符\n got: %q\nwant: %q", got, c.wantExact)
+			}
+			norm := normalizeOnly(got, len(got)+8)
+			for _, rule := range contains {
+				if rule != "" && strings.Contains(norm, rule) {
+					t.Fatalf("剥离后仍残留规则串 %q: %q", rule, got)
+				}
+			}
+			again, removed2, hit2 := stripBlockedContains(got, contains)
+			if hit2 || removed2 != 0 || again != got {
+				t.Fatalf("幂等性破坏: %q -> %q", got, again)
+			}
+		})
+	}
+}
+
 func TestStripBlockedContainsDSHFileReference(t *testing.T) {
 	contains := ContainsForSite("domestic")
 	cases := []struct {
