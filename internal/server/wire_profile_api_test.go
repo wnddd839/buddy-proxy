@@ -47,6 +47,9 @@ func TestWireProfileDiagnosticEndpoint(t *testing.T) {
 	if payload["configuredProfile"] != config.WireProfileWorkBuddyCLI {
 		t.Fatalf("configured profile mismatch: %v", payload)
 	}
+	if _, ok := payload["protoStats"].(map[string]any); !ok {
+		t.Fatalf("protoStats missing/invalid: %v", payload["protoStats"])
+	}
 	var headerNames []string
 	if rawNames, ok := payload["headerNames"].([]any); ok {
 		for _, v := range rawNames {

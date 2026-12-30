@@ -814,12 +814,20 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		cfg := s.Svc.Config()
 		configured := config.NormalizeWireProfile(cfg.WireProfile)
 		effective := provider.EffectiveWireProfile(configured, cfg.Product)
+		var protoStats map[string]int64
+		if s.Svc != nil && s.Svc.Provider != nil {
+			protoStats = s.Svc.Provider.ProtoStats()
+		}
+		if protoStats == nil {
+			protoStats = map[string]int64{}
+		}
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
 			"ok":                true,
 			"wireProfile":       effective,
 			"effectiveProfile":  effective,
 			"configuredProfile": configured,
 			"headerNames":       provider.WireHeaderNames(effective),
+			"protoStats":        protoStats,
 		})
 		return
 	case path == "/direct-admin/api/usage" && r.Method == http.MethodGet:

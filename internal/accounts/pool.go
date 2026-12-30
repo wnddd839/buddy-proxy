@@ -331,10 +331,15 @@ type Pool struct {
 	dirReady     bool
 
 	persistMu sync.Mutex
-	wakeCh    chan struct{}
-	stopCh    chan struct{}
-	doneCh    chan struct{}
-	closeOnce sync.Once
+	// diskObserved/diskModTime/diskSize 记录本进程最近一次落盘或读取的
+	// accounts.json 状态（仅 persistMu 下访问），用于跳过对未变磁盘文件的重复 readDisk。
+	diskObserved bool
+	diskModTime  time.Time
+	diskSize     int64
+	wakeCh       chan struct{}
+	stopCh       chan struct{}
+	doneCh       chan struct{}
+	closeOnce    sync.Once
 
 	// quotaFloorMilli 是选号时积分低于该值的账号直接跳过（0 = 不启用）。
 	// 存「积分×1000」的整数（atomic 无 Float64 类型），管理台热更新时写入。
@@ -549,7 +554,18 @@ func (p *Pool) writeDiskLocked(store Store) error {
 		return err
 	}
 	payload = append(payload, '\n')
-	return poolWriteFile(p.path, payload, 0o600)
+	if err := poolWriteFile(p.path, payload, 0o600); err != nil {
+		p.diskObserved = false
+		return err
+	}
+	if info, err := os.Stat(p.path); err == nil {
+		p.diskObserved = true
+		p.diskModTime = info.ModTime()
+		p.diskSize = info.Size()
+	} else {
+		p.diskObserved = false
+	}
+	return nil
 }
 
 func (p *Pool) markDirtyLocked() {
@@ -590,9 +606,24 @@ func (p *Pool) persist(merge bool) error {
 	)
 	merged := snap
 	if merge {
-		if d, err := p.readDisk(); err == nil {
-			disk, diskRead = d, true
-			merged = mergeByID(disk, snap)
+		needRead := true
+		if p.diskObserved {
+			if info, err := os.Stat(p.path); err == nil && info.Size() == p.diskSize && info.ModTime().Equal(p.diskModTime) {
+				needRead = false
+			}
+		}
+		if needRead {
+			if d, err := p.readDisk(); err == nil {
+				disk, diskRead = d, true
+				merged = mergeByID(disk, snap)
+				if info, err := os.Stat(p.path); err == nil {
+					p.diskObserved = true
+					p.diskModTime = info.ModTime()
+					p.diskSize = info.Size()
+				} else {
+					p.diskObserved = false
+				}
+			}
 		}
 	}
 	if err := p.writeDiskLocked(merged); err != nil {

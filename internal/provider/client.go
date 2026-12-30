@@ -49,12 +49,49 @@ type Client struct {
 	wire wireSettings
 	// gzipDisabled 是运行期记忆：命中上游 gzip 解析失败后自动回退明文，避免每请求吃一次 400。
 	gzipDisabled atomic.Bool
+	// protoMu/protoCounts record outbound chat response protocol observations
+	// for WireProfile canary diagnostics (no headers/credentials stored).
+	protoMu     sync.Mutex
+	protoCounts map[string]int64
 	// wireState 保存同号同轮发送时间与 prompt_cache_key 归属（进程内）。
 	wireState struct {
 		mu        sync.Mutex
 		sendTimes map[string]int64
 		steps     map[string]*wireStepEntry
 	}
+}
+
+func (c *Client) recordResponseProto(resp *http.Response) {
+	if c == nil || resp == nil {
+		return
+	}
+	key := strings.TrimSpace(resp.Proto)
+	if key == "" {
+		key = "unknown"
+	}
+	if resp.TLS != nil && strings.TrimSpace(resp.TLS.NegotiatedProtocol) != "" {
+		key += "|alpn=" + strings.TrimSpace(resp.TLS.NegotiatedProtocol)
+	}
+	c.protoMu.Lock()
+	if c.protoCounts == nil {
+		c.protoCounts = make(map[string]int64)
+	}
+	c.protoCounts[key]++
+	c.protoMu.Unlock()
+}
+
+// ProtoStats returns a copy of observed outbound chat response protocols.
+func (c *Client) ProtoStats() map[string]int64 {
+	if c == nil {
+		return map[string]int64{}
+	}
+	c.protoMu.Lock()
+	defer c.protoMu.Unlock()
+	out := make(map[string]int64, len(c.protoCounts))
+	for k, v := range c.protoCounts {
+		out[k] = v
+	}
+	return out
 }
 
 // For returns the client for an account binding. Invalid bindings fail closed.
@@ -1329,6 +1366,7 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 	if err != nil {
 		return Result{}, fmt.Errorf("CodeBuddy chat completion transport error: %w [region=%s site=%s endpoint=%s domain=%s model=%s]", err, region, config.NormalizeSite(opts.Site), endpoint, domain, model)
 	}
+	c.recordResponseProto(resp)
 	var preReadBody []byte
 	preRead := false
 	if useGzip && (resp.StatusCode == http.StatusUnsupportedMediaType || resp.StatusCode == http.StatusBadRequest) {
@@ -1344,6 +1382,7 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 			if err != nil {
 				return Result{}, fmt.Errorf("CodeBuddy chat completion transport error: %w [region=%s site=%s endpoint=%s domain=%s model=%s]", err, region, config.NormalizeSite(opts.Site), endpoint, domain, model)
 			}
+			c.recordResponseProto(resp)
 		} else {
 			preReadBody = raw
 			preRead = true
