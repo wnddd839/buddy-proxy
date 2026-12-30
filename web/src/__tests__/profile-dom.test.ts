@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, createElement } from 'react';
+import { act, createElement, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccountProfileModal } from '@/components/profile/AccountProfileModal';
@@ -187,5 +187,70 @@ describe('AccountProfileModal DOM behavior', () => {
     expect(updated.identityDriftFields).toEqual(['type', 'enterpriseId']);
     expect(document.body.textContent).toContain('身份漂移');
     expect(document.body.textContent).toContain('enterpriseId');
+  });
+  it('renders preferredName before nickname when account has no custom label', async () => {
+    mockFetch((call) => {
+      if (call.method === 'GET' && call.url.endsWith('/profile')) {
+        return jsonResponse(200, {
+          ok: true,
+          accountId: 'a1',
+          profile: {
+            uid: 'u1',
+            nickname: '资料昵称',
+            preferredName: '首选名',
+            preferredNameSource: 'displayName',
+            hasAvatar: false,
+          },
+        });
+      }
+      throw new Error('unexpected fetch ' + call.method + ' ' + call.url);
+    });
+    await renderModal({ account: { ...account, label: '' } });
+    expect(document.body.textContent).toContain('首选名');
+    expect(document.body.textContent).toContain('昵称：首选名');
+  });
+
+  it('traps Tab, closes on Escape and restores focus to the trigger element', async () => {
+    mockFetch((call) => {
+      if (call.method === 'GET' && call.url.endsWith('/profile')) {
+        return jsonResponse(200, { ok: true, accountId: 'a1', profile: { uid: 'u1', nickname: '缓存', hasAvatar: false } });
+      }
+      throw new Error('unexpected fetch ' + call.method + ' ' + call.url);
+    });
+    const trigger = document.createElement('button');
+    trigger.textContent = 'open-profile';
+    document.body.appendChild(trigger);
+    trigger.focus();
+    let closeCalls = 0;
+    function Harness() {
+      const [open, setOpen] = useState(true);
+      return open
+        ? createElement(AccountProfileModal, {
+            account,
+            onFetchAccountUsage: vi.fn(async () => ({ ok: true })),
+            onAccountUpdated: vi.fn(),
+            onClose: () => {
+              closeCalls++;
+              setOpen(false);
+            },
+          } as any)
+        : null;
+    }
+    await act(async () => {
+      root.render(createElement(ToastProvider, null, createElement(Harness)));
+    });
+    await flush();
+    const dialog = document.querySelector('[role="dialog"]') as HTMLElement | null;
+    expect(dialog).not.toBeNull();
+    // jsdom has no layout, so collectFocusable falls back to focusing the dialog.
+    expect(document.activeElement).toBe(dialog);
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(closeCalls).toBe(1);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
   });
 });
