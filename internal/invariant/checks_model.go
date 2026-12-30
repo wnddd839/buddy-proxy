@@ -2,6 +2,7 @@ package invariant
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/decision"
 )
@@ -60,6 +61,39 @@ func modelNameNormalized(name string) string {
 	return string(b)
 }
 
+// modelVariantBase 去掉目录变体后缀（-paid / -sg / -free）后的归一化基础名。
+// 公开目录把同族变体收敛成一个公开名（如 hy4.1-flash-free → 上游 hy4.1-flash），
+// 上游可能回显其中任一名字；只有同族才视为同一模型。
+func modelVariantBase(name string) string {
+	name = strings.ToLower(strings.TrimSpace(stripSitePrefix(strings.TrimSpace(name))))
+	for {
+		trimmed := false
+		for _, suffix := range []string{"-paid", "-sg", "-free"} {
+			if strings.HasSuffix(name, suffix) && len(name) > len(suffix) {
+				name = strings.TrimSuffix(name, suffix)
+				trimmed = true
+				break
+			}
+		}
+		if !trimmed {
+			break
+		}
+	}
+	return modelNameNormalized(name)
+}
+
+// sameModelAliasFamily 判断发送名与回显名是否同属一个模型（含目录别名变体）。
+func sameModelAliasFamily(a, b string) bool {
+	na, nb := modelNameNormalized(a), modelNameNormalized(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	if na == nb {
+		return true
+	}
+	return modelVariantBase(a) == modelVariantBase(b)
+}
+
 // isAutoModel：auto / auto-* 由上游选模型，不判偷换。
 func isAutoModel(name string) bool {
 	// 先剥站点前缀：cn:auto / global:auto 同样是 auto 一族。
@@ -84,7 +118,10 @@ func checkModelSubstitution(rec decision.Record, _ *State) []decision.Finding {
 	if sent == "" || isAutoModel(sent) {
 		return nil
 	}
-	if modelNameNormalized(sent) == modelNameNormalized(upstream) {
+	// 目录别名翻译（公开名 <-> 真实上游名）不是模型替换：发送名与回显名
+	// 归一化相等，或剥掉 -paid/-sg/-free 变体后缀后同族时才放行。真正的
+	// 跨模型路由/标题改写即使上游回显原请求名，也说明跑的不是我们发的模型。
+	if sameModelAliasFamily(sent, upstream) {
 		return nil
 	}
 	return []decision.Finding{{

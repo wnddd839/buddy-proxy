@@ -25,6 +25,7 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/modelroute"
 	"github.com/wnddd839/codebuddy-proxy/internal/models"
 	"github.com/wnddd839/codebuddy-proxy/internal/oauth"
+	"github.com/wnddd839/codebuddy-proxy/internal/profile"
 	"github.com/wnddd839/codebuddy-proxy/internal/provider"
 	"github.com/wnddd839/codebuddy-proxy/internal/sessionpin"
 	"github.com/wnddd839/codebuddy-proxy/internal/strutil"
@@ -137,7 +138,14 @@ type Service struct {
 	// 请求路径只读它，绝不在请求上触发编目拉取（那会把上游调用塞进热路径）。
 	effortsMu sync.RWMutex
 	efforts   map[string]provider.EffortProfile
-	Pins      *sessionpin.Table
+	// modelAliases 是「站点 → 公开模型 ID → 上游真实模型 ID」映射，
+	// 由编目刷新时写入；请求路径只读它，不在热路径触发编目拉取。
+	modelAliasesMu sync.RWMutex
+	modelAliases   map[string]map[string]string
+	modelFree      map[string]map[string]bool
+	modelFreeAt    map[string]int64
+	modelMissAt    map[string]int64
+	Pins           *sessionpin.Table
 	// Conversations 让钉住的会话在账号不变时复用上游 X-Conversation-ID。
 	Conversations *sessionpin.ConversationTable
 	Journal       *usagejournal.Journal
@@ -249,6 +257,13 @@ func (s *Service) Close() error {
 	}
 	if s.Journal != nil {
 		err = s.Journal.Close()
+	}
+	// system prompt 事件持久化使用有界异步写队列：优雅退出时必须 flush，
+	// 否则已接受但尚未落盘的最后几条事件会在进程退出时丢失。
+	if s.SystemPromptStore != nil {
+		if storeErr := s.SystemPromptStore.Close(); storeErr != nil && err == nil {
+			err = storeErr
+		}
 	}
 	if s.Pool != nil {
 		if poolErr := s.Pool.Close(); poolErr != nil && err == nil {
@@ -469,10 +484,15 @@ type CompleteOptions struct {
 	ReasoningEffort     string
 	Reasoning           map[string]any
 	Thinking            map[string]any
-	ExcludeIDs          []string
-	OnDelta             func(string)
-	OnThinkingDelta     func(string)
-	OnEvent             func(provider.Event)
+	// ExtraVars/ExtraFields/PromptCacheKey are passed through to the provider
+	// only when WireProfile=workbuddy-cli.
+	ExtraVars       map[string]any
+	ExtraFields     map[string]any
+	PromptCacheKey  string
+	ExcludeIDs      []string
+	OnDelta         func(string)
+	OnThinkingDelta func(string)
+	OnEvent         func(provider.Event)
 	// DeliverToolDeltas 透传给 provider：调用方真的会转发 tool_call_delta 时为 true。
 	DeliverToolDeltas bool
 	RefreshRetry      bool
@@ -481,6 +501,9 @@ type CompleteOptions struct {
 	// EmptyTurnReplays 空 completed 回合已重放次数（独立于 RetryDepth，
 	// 避免 429/流重置/OAuth 刷新等无关失败提前耗尽）。
 	EmptyTurnReplays int
+	// UpstreamModel 是公开模型 ID 经目录别名映射后的真实上游 ID。
+	// 由 CompleteFromPool 在路由/标题改写后填充；为空表示与 Model 相同。
+	UpstreamModel string
 	// RoutedFrom 记录路由改写前的原始模型名（未命中路由时为空）。
 	RoutedFrom string
 	// TitleRewrite 标记本次是「会话标题生成」被改写到轻量模型。
@@ -507,6 +530,9 @@ type CompleteOptions struct {
 	// FoldedRetry 表示已经因 11128 降级过一次；置位后强制 fold，防止无限重试。
 	FoldedRetry      bool
 	sameAccountRetry bool
+	// explicitAccount 记录调用方是否显式指定了账号（而非池内自动选号或会话软钉）。
+	explicitAccount    bool
+	explicitAccountSet bool
 	// SystemOutcome 非空时由 CompleteFromPool 回填实际 system 形态（keep / fold / degraded）。
 	SystemOutcome *SystemPromptOutcome
 	// deferredRoute 是 mode=onExhausted 的整条路由链：先按源站点原模型跑，
@@ -524,11 +550,13 @@ type ImageOptions struct {
 	AccountID string
 	// RequestID 是本次代理请求的 ID，透传给 Pool.Select 供决策日志配对。
 	// 没有它的话，出图请求的 selection 记录 requestId 为空，无法与 request 配对。
-	RequestID    string
-	FixedAccount bool
-	ExcludeIDs   []string
-	RefreshRetry bool
-	RetryDepth   int
+	RequestID          string
+	FixedAccount       bool
+	ExcludeIDs         []string
+	RefreshRetry       bool
+	RetryDepth         int
+	explicitAccount    bool
+	explicitAccountSet bool
 }
 
 // ImageResult is a pooled upstream image response plus the account that served it.
@@ -548,8 +576,13 @@ func (s *Service) chatOptionsFromAccount(account accounts.Account, opts Complete
 	if product == "workbuddy" || baseURL == "" {
 		baseURL = config.ProductPortalBaseURL(site, product)
 	}
+	model := strutil.First(opts.UpstreamModel, opts.Model)
+	profile := s.effortProfileFor(site, model)
+	if !profile.Known {
+		profile = s.effortProfileFor(site, opts.Model)
+	}
 	return provider.ChatOptions{
-		Model:               opts.Model,
+		Model:               model,
 		Messages:            opts.Messages,
 		Stream:              opts.Stream,
 		Tools:               opts.Tools,
@@ -560,8 +593,12 @@ func (s *Service) chatOptionsFromAccount(account accounts.Account, opts Complete
 		ReasoningEffort:     opts.ReasoningEffort,
 		Reasoning:           opts.Reasoning,
 		Thinking:            opts.Thinking,
+		ExtraVars:           opts.ExtraVars,
+		ExtraFields:         opts.ExtraFields,
+		PromptCacheKey:      opts.PromptCacheKey,
+		SessionKey:          opts.SessionKey,
 		BearerToken:         account.BearerToken,
-		UserID:              account.AuthStatus.UserID,
+		UserID:              accounts.AccountHeaderUserID(account),
 		BaseURL:             baseURL,
 		Site:                site,
 		Product:             product,
@@ -589,7 +626,7 @@ func (s *Service) chatOptionsFromAccount(account accounts.Account, opts Complete
 		// 历史 thinking 回传：默认开（DeepSeek 规范要求带 tools 时回传）。
 		ReasoningReplay: !s.Config().ReasoningReplayDisabled,
 		// 该模型的档位画像（快照里没有时 Known=false，退回全局三档）。
-		EffortProfile: s.effortProfileFor(site, opts.Model),
+		EffortProfile: profile,
 	}
 }
 
@@ -753,6 +790,10 @@ func SessionPinKey(session, site string) string {
 
 func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (CompleteResult, error) {
 	opts.Model = strutil.First(opts.Model, "auto")
+	if !opts.explicitAccountSet {
+		opts.explicitAccount = opts.AccountID != ""
+		opts.explicitAccountSet = true
+	}
 	// 模式只在首次进入时快照一次，沿所有递归重试沿用：管理员在请求进行中
 	// 切换模式不改变本次请求实际发出的形态，事件归因与降级判定都以它为准。
 	if opts.systemMode == "" {
@@ -832,6 +873,14 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 		opts.SessionKey, opts.SessionKeySource = sessionpin.Key(nil, "", opts.Messages)
 	}
 	site := s.requestSite(opts)
+	product := s.ActiveProduct()
+	// 带 -free 的规范公开名可能不是上游真实 ID：必须先兜底刷新编目/别名，
+	// 再解析公开名→上游真实 ID；否则冷启动/切换后首次请求会把公开名原样发上游报 11102。
+	freeModel := s.isFreeModelFor(site, product, opts.Model)
+	if strings.HasSuffix(strings.TrimSpace(opts.Model), "-free") {
+		freeModel = s.modelIsFreeWithRefresh(ctx, site, product, opts.Model)
+	}
+	opts.UpstreamModel = s.resolveUpstreamModelFor(site, product, opts.Model)
 	pinKey := SessionPinKey(opts.SessionKey, site)
 	if opts.AccountID == "" && pinKey != "" {
 		if id, ok := s.Pins.Lookup(pinKey); ok && !slices.Contains(opts.ExcludeIDs, id) {
@@ -840,7 +889,7 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 			s.Pins.Forget(pinKey)
 		}
 	}
-	if opts.AccountID == "" && opts.RetryDepth == 0 && s.needsQuotaRefresh(opts.ExcludeIDs, site) {
+	if !freeModel && opts.AccountID == "" && opts.RetryDepth == 0 && s.needsQuotaRefresh(opts.ExcludeIDs, site) {
 		s.refreshCandidateQuotas(ctx, opts.ExcludeIDs, true, site)
 	}
 	// 入站快照必须取在网关入口：provider 内部的 opts.Messages 已经过
@@ -864,6 +913,7 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 		Model:         opts.Model,
 		RequestID:     opts.RequestID,
 		CheckCooldown: !opts.FixedAccount && !opts.sameAccountRetry,
+		FreeModel:     freeModel,
 	})
 	if err != nil {
 		// 软钉号不可用时先清钉；冷却账号仍保留普通池的全冷却兜底资格。
@@ -898,6 +948,22 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 	selection, err = s.refreshSelected(ctx, selection, false)
 	if err != nil {
 		return CompleteResult{}, err
+	}
+	if selection.Account.IdentityGuard.DriftAt > 0 {
+		driftedID := selection.Account.ID
+		fields := selection.Account.IdentityGuard.DriftFields
+		if opts.FixedAccount || opts.explicitAccount {
+			return CompleteResult{}, driftError(driftedID, fields)
+		}
+		s.Log.Warn("account identity drift detected after token refresh; skipping account",
+			"accountId", driftedID, "fields", joinDriftFields(fields), "site", site)
+		if pinKey != "" {
+			s.Pins.Forget(pinKey)
+		}
+		opts.ExcludeIDs = append(append([]string{}, opts.ExcludeIDs...), driftedID)
+		opts.AccountID = ""
+		opts.RetryDepth++
+		return s.CompleteFromPool(ctx, opts)
 	}
 	account := selection.Account
 	if selection.BypassedCooldown {
@@ -954,13 +1020,9 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 		if result.Turn.Delivered {
 			_ = s.Pool.MarkResult(selection, false, err.Error(), 0, 0)
 			s.recordSystemPromptAttempt(opts, account, site, att, err, false)
-			routed := ""
-			if opts.RoutedFrom != "" {
-				routed = opts.Model
-			}
 			return CompleteResult{
 				Result: result, Account: accounts.SummarizeAccount(account),
-				AccountID: account.ID, RoutedModel: routed,
+				AccountID: account.ID, RoutedModel: routedModelFor(opts),
 			}, err
 		}
 		// system 原样优先（auto / strip 模式）：上游以 11128 拒收时，把 system
@@ -1075,17 +1137,13 @@ func (s *Service) CompleteFromPool(ctx context.Context, opts CompleteOptions) (C
 		s.Pins.Remember(pinKey, account.ID)
 	}
 	s.recordSystemPromptAttempt(opts, account, site, att, nil, false)
-	// 实际发给上游的模型：opts.Model 此时已是改写后的值（模型路由 / 标题改写）。
-	// 与客户端请求的模型不同时才有意义，Server 层据此记 routedModel。
-	routed := ""
-	if opts.RoutedFrom != "" {
-		routed = opts.Model
-	}
+	// 实际发给上游的模型：可能是路由/标题改写后的公开模型，也可能是同一模型的
+	// 上游别名（如 <base>-free → 上游 base）。与客户端请求不同时记 routedModel。
 	return CompleteResult{
 		Result:      result,
 		Account:     accounts.SummarizeAccount(account),
 		AccountID:   account.ID,
-		RoutedModel: routed,
+		RoutedModel: routedModelFor(opts),
 	}, nil
 }
 
@@ -1144,6 +1202,11 @@ func MergeRefreshedToken(existing accounts.Account, token *oauth.TokenData) acco
 	updated.EnterpriseID = existing.EnterpriseID
 	updated.TenantID = existing.TenantID
 	updated.DepartmentFullName = existing.DepartmentFullName
+	updated.Domain = strutil.First(updated.Domain, existing.Domain)
+	updated.Label = existing.Label
+	updated.Profile = profile.Clone(existing.Profile)
+	updated.IdentityGuard = existing.IdentityGuard
+	updated.IdentityGuard.DriftFields = append([]string(nil), existing.IdentityGuard.DriftFields...)
 	updated.CreatedAt = existing.CreatedAt
 	updated.SuccessRequests = existing.SuccessRequests
 	updated.FailedRequests = existing.FailedRequests
@@ -1188,6 +1251,15 @@ func (s *Service) refreshSelected(ctx context.Context, selection accounts.Select
 	}
 	selection.Account = saved
 	s.Log.Info("codebuddy oauth credential refreshed", "accountId", saved.ID, "site", saved.Site)
+	verified, _, verifyErr := s.VerifyRefreshedIdentity(ctx, saved)
+	if verifyErr != nil {
+		s.Log.Warn("codebuddy identity verification failed after token refresh", "accountId", saved.ID, "error", verifyErr.Error())
+	}
+	if verified.ID != "" {
+		selection.Account = verified
+	} else {
+		selection.Account = saved
+	}
 	return selection, nil
 }
 
@@ -1458,6 +1530,9 @@ func (s *Service) listQuotaRefreshCandidates(exclude []string, site string, incl
 		if !account.Enabled || !accounts.HasCredentials(account) {
 			continue
 		}
+		if account.IdentityGuard.DriftAt > 0 {
+			continue
+		}
 		if site != "" && config.NormalizeSite(account.Site) != site {
 			continue
 		}
@@ -1544,6 +1619,7 @@ const adminUsageRefreshTimeout = 15 * time.Second
 // PoolUsageItem 是管理台「刷新状态」拉回来的单账号上游额度。
 type PoolUsageItem struct {
 	OK               bool               `json:"ok"`
+	Enterprise       bool               `json:"enterprise,omitempty"`
 	AccountID        string             `json:"accountId"`
 	Site             string             `json:"site,omitempty"`
 	Credits          billing.Credits    `json:"credits,omitzero"`
@@ -1588,6 +1664,7 @@ func (s *Service) RefreshPoolUsage(ctx context.Context, site string) []PoolUsage
 			}
 			items[i] = PoolUsageItem{
 				OK:               usage.OK,
+				Enterprise:       usage.Enterprise,
 				AccountID:        account.ID,
 				Site:             usage.Site,
 				Credits:          usage.Credits,
@@ -1712,6 +1789,7 @@ func (s *Service) listModelsForSite(ctx context.Context, activeSite string, fres
 	cacheKey := strings.Join([]string{activeSite, product, account.ID, site, baseURL, internet, account.Proxy}, "|")
 	if !fresh {
 		if cached, ok := s.cachedModels(cacheKey); ok {
+			s.noteModelCatalogFor(site, product, cached)
 			return cached, nil
 		}
 	}
@@ -1729,7 +1807,7 @@ func (s *Service) listModelsForSite(ctx context.Context, activeSite string, fres
 			BaseURL:             baseURL,
 			InternetEnvironment: internet,
 			BearerToken:         account.BearerToken,
-			UserID:              account.AuthStatus.UserID,
+			UserID:              accounts.AccountHeaderUserID(account),
 			EnterpriseID:        account.EnterpriseID,
 			TenantID:            account.TenantID,
 			DepartmentFullName:  account.DepartmentFullName,
@@ -1744,9 +1822,7 @@ func (s *Service) listModelsForSite(ctx context.Context, activeSite string, fres
 		return out, nil
 	})
 	// 缓存命中路径也要写一次：进程刚启动时快照为空，而缓存可能已在。
-	if listed.OK && len(listed.Models) > 0 {
-		s.noteModelEfforts(site, listed)
-	}
+	s.noteModelCatalogFor(site, product, listed)
 	return listed, err
 }
 
@@ -1781,6 +1857,13 @@ func (s *Service) invalidateModelsCache() {
 	s.modelsCacheMu.Lock()
 	s.modelsCache = map[string]modelsCacheEntry{}
 	s.modelsCacheMu.Unlock()
+	// 切换站点/产品后旧编目的别名与免费表不可继续复用（防止过期免费豁免）。
+	s.modelAliasesMu.Lock()
+	s.modelAliases = map[string]map[string]string{}
+	s.modelFree = map[string]map[string]bool{}
+	s.modelFreeAt = map[string]int64{}
+	s.modelMissAt = map[string]int64{}
+	s.modelAliasesMu.Unlock()
 }
 
 // ProbeUpstream 按号池里有凭证的区域做廉价可达性探测（空 POST、无 token）。
@@ -1896,6 +1979,11 @@ func (s *Service) persistPoolRouting(site, product, note string) (map[string]any
 		internet = "internal"
 	}
 
+	prior := s.Config()
+	changed := config.NormalizeSite(prior.Site) != site ||
+		config.NormalizeProduct(prior.Product) != product ||
+		strings.TrimSpace(prior.BaseURL) != strings.TrimSpace(baseURL) ||
+		strings.TrimSpace(prior.InternetEnvironment) != strings.TrimSpace(internet)
 	envPath := config.ResolveEnvFilePath()
 	values := map[string]string{
 		"CODEBUDDY_SITE":                 site,
@@ -1913,8 +2001,11 @@ func (s *Service) persistPoolRouting(site, product, note string) (map[string]any
 		c.BaseURL = baseURL
 		c.InternetEnvironment = internet
 	})
-	s.invalidateModelsCache()
-	s.invalidateProbeCache()
+	// 同值保存（幂等 POST）不应丢编目/别名/探测缓存；只有实际切换站点或产品才失效。
+	if changed {
+		s.invalidateModelsCache()
+		s.invalidateProbeCache()
+	}
 	_ = os.Setenv("CODEBUDDY_SITE", site)
 	_ = os.Setenv("CODEBUDDY_PRODUCT", product)
 	_ = os.Setenv("CODEBUDDY_BASE_URL", baseURL)
@@ -2181,6 +2272,11 @@ func (s *Service) PollOAuth(ctx context.Context, publicOrigin string) (map[strin
 		if err != nil {
 			return nil, err
 		}
+		// Best-effort profile fetch after OAuth login: failures never block login.
+		saved = s.refreshOAuthProfileBestEffort(ctx, saved)
+		if freshStore, readErr := s.Pool.Read(); readErr == nil {
+			store = freshStore
+		}
 		s.mu.Lock()
 		s.oauth.Status = "success"
 		s.oauth.Error = ""
@@ -2284,11 +2380,12 @@ func (s *Service) siteHasUsableAccount(site, model string) bool {
 	now := time.Now().UnixMilli()
 	floor := s.Pool.QuotaFloor()
 	want := config.NormalizeSite(site)
+	freeModel := s.isFreeModel(want, model)
 	for _, item := range store.Accounts {
 		if config.NormalizeSite(item.Site) != want {
 			continue
 		}
-		if !accounts.UsableForModel(item, now, model, floor) {
+		if !accounts.UsableForModelEx(item, now, model, floor, freeModel) {
 			continue
 		}
 		return true
@@ -2404,6 +2501,11 @@ func (s *Service) OAuthHTTPFor(site string) *http.Client {
 
 // RefreshHTTPFor preserves the dedicated global OAuth egress for all token refreshes.
 func (s *Service) RefreshHTTPFor(account accounts.Account) *http.Client {
+	// An account with a bound egress must always use that egress (including
+	// profile fetches), even when a global OAuth proxy is configured.
+	if strings.TrimSpace(account.Proxy) != "" {
+		return s.Provider.For(account.Proxy)
+	}
 	if client := s.OAuthHTTPFor(strutil.First(account.Site, s.Config().Site)); client != nil {
 		return client
 	}
@@ -2447,6 +2549,7 @@ func (s *Service) nextSelectableAccount(site, model string, excludeIDs []string)
 	}
 	now := time.Now().UnixMilli()
 	floor := s.Pool.QuotaFloor()
+	freeModel := s.isFreeModel(site, model)
 	exclude := make(map[string]struct{}, len(excludeIDs))
 	for _, id := range excludeIDs {
 		exclude[id] = struct{}{}
@@ -2458,7 +2561,7 @@ func (s *Service) nextSelectableAccount(site, model string, excludeIDs []string)
 		if _, skip := exclude[account.ID]; skip {
 			continue
 		}
-		if !accounts.UsableForModel(account, now, model, floor) {
+		if !accounts.UsableForModelEx(account, now, model, floor, freeModel) {
 			continue
 		}
 		return account.ID, true

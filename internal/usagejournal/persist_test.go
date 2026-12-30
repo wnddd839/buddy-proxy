@@ -12,6 +12,7 @@ import (
 
 func TestAllRangeAfterOpeningLegacySnapshot(t *testing.T) {
 	now := time.Now()
+	beijing := time.FixedZone("UTC+8", 8*60*60)
 	expired := now.AddDate(0, 0, -100)
 	retained := now.AddDate(0, 0, -40)
 	path := filepath.Join(t.TempDir(), "proxy-usage.json")
@@ -20,7 +21,7 @@ func TestAllRangeAfterOpeningLegacySnapshot(t *testing.T) {
 		{"at":%d,"proxyRequestId":"retained","model":"current"}
 	],"byDay":{"%s":{"requests":1},"%s":{"requests":1}}}`,
 		expired.UnixMilli(), retained.UnixMilli(),
-		expired.Format(time.DateOnly), retained.Format(time.DateOnly))
+		expired.In(beijing).Format(time.DateOnly), retained.In(beijing).Format(time.DateOnly))
 	if err := os.WriteFile(path, []byte(snapshot), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -39,8 +40,8 @@ func TestAllRangeAfterOpeningLegacySnapshot(t *testing.T) {
 		len(view.Requests) != 1 || view.Requests[0].ProxyRequestID != "retained" {
 		t.Fatalf("summary=%d, details=%d, rows=%+v", view.Summary.Requests, view.RequestsTotal, view.Requests)
 	}
-	if got := time.UnixMilli(view.Summary.From).Format(time.DateOnly); got != retained.Format(time.DateOnly) {
-		t.Fatalf("chart starts on %s, want %s", got, retained.Format(time.DateOnly))
+	if got := time.UnixMilli(view.Summary.From).In(beijing).Format(time.DateOnly); got != retained.In(beijing).Format(time.DateOnly) {
+		t.Fatalf("chart starts on %s, want %s", got, retained.In(beijing).Format(time.DateOnly))
 	}
 	filtered := j.Query(usagejournal.Query{Range: "all", Model: "old"})
 	if filtered.RequestsTotal != 0 || filtered.Summary.Requests != 0 {

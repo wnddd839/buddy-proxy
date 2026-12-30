@@ -10,6 +10,8 @@ export interface CreditPackage {
   total?: number | null;
   used?: number | null;
   expiresAt?: number;
+  /** 企业积分套餐可能标记不限量（后端 limit = -1）。 */
+  unlimited?: boolean;
 }
 
 export interface CreditsInfo {
@@ -20,6 +22,8 @@ export interface CreditsInfo {
   display?: string;
   label?: string;
   packages?: CreditPackage[];
+  /** 企业积分资源标记（企业账号不再走消费者资源）。 */
+  enterprise?: boolean;
 }
 
 export interface AccountUsageItem {
@@ -27,9 +31,17 @@ export interface AccountUsageItem {
   ok?: boolean;
   error?: string;
   credits?: CreditsInfo;
+  /** 本次 usage 来自企业积分接口。 */
+  enterprise?: boolean;
   officialUsageUrl?: string;
   notify?: { level?: 'good' | 'warn' | 'bad'; message?: string };
   quota?: { checkedAt?: number };
+}
+
+/** 余额/积分查询回调结果：失败时不抛错，由调用方按企业/个人展示对应文案。 */
+export interface AccountUsageFetchResult {
+  ok: boolean;
+  error?: string;
 }
 
 export interface AccountSummary {
@@ -41,10 +53,20 @@ export interface AccountSummary {
   loggedIn?: boolean;
   tokenExpired?: boolean;
   userId?: string;
+  profileFetchedAt?: number;
+  accountType?: string;
+  /** 兼容旧字段/画像类型；企业判定见 isEnterpriseAccount。 */
+  type?: string;
+  enterpriseName?: string;
+  /** 仅表示上游存在头像；图片不再由前端外部加载，统一首字母回退。 */
+  hasAvatar?: boolean;
+  nickname?: string;
+  isEnterprise?: boolean;
   userName?: string;
   userNickname?: string;
   authType?: string;
   proxy?: string;
+  proxyId?: string;
   successRequests?: number;
   failedRequests?: number;
   lastError?: string;
@@ -60,6 +82,11 @@ export interface AccountSummary {
   checkinCount48h?: number;
   checkinNextAt?: number;
   checkinLastError?: string;
+  /** 身份漂移：自动选号已跳过该账号，等待重新登录/刷新资料核对。 */
+  identityDrift?: boolean;
+  /** 仅字段名（技术标识），绝不携带原始值。 */
+  identityDriftFields?: string[];
+  identityVerifiedAt?: number;
 }
 
 export interface AccountsPayload {
@@ -192,6 +219,8 @@ export interface CheckinConfigPayload {
   allowDirectFallback: boolean;
   checkinRetryMin: number;
   checkinRetryMax: number;
+  growthRedeem?: boolean;
+  growthActivity?: boolean;
   path?: string;
 }
 
@@ -271,6 +300,12 @@ export interface ProxyCheckResult {
   direct?: { ok?: boolean; ip?: string; elapsedMs?: number };
 }
 
+export interface ModelSitePricing {
+  credits?: string;
+  creditMultiplier?: number | null;
+  free?: boolean;
+}
+
 export interface ModelItem {
   id?: string;
   modelId?: string;
@@ -282,7 +317,9 @@ export interface ModelItem {
   free?: boolean;
   creditMultiplier?: number | null;
   description?: string;
+  tags?: string[];
   sites?: Site[];
+  sitePricing?: Partial<Record<Site, ModelSitePricing>>;
 }
 
 export interface ModelRouteRule {
@@ -506,4 +543,70 @@ export interface ImportAccountsResult {
     status?: 'added' | 'updated' | 'failed' | string;
     error?: string;
   }>;
+}
+
+/** WorkBuddy 用户画像中的单条身份（仅安全字段，敏感值由后端脱敏）。 */
+export interface ProfileIdentity {
+  /** 身份行昵称（安全显示名，后端仅回传显示名）；个人身份行优先展示。 */
+  nickname?: string;
+  enterpriseId?: string;
+  enterpriseName?: string;
+  type?: string;
+  current?: boolean;
+  lastLogin?: number | string | null;
+  department?: string;
+  departmentFullName?: string;
+}
+
+/**
+ * GET /direct-admin/api/codebuddy/accounts/{id}/profile 与
+ * POST .../profile/refresh 返回的安全用户画像。
+ * 后端已完成脱敏；前端只展示 *Masked 字段，不展示原始手机、邮箱、UIN 或凭据。
+ */
+export interface AccountProfile {
+  uid?: string;
+  nickname?: string;
+  preferredName?: string;
+  /** 上游头像存在性标记；前端不加载外部图片，统一首字母回退。 */
+  hasAvatar?: boolean;
+  phoneMasked?: string;
+  emailMasked?: string;
+  type?: string;
+  accountType?: string;
+  /** 企业账号标记：无消费者签到/个人积分，资源摘要需明确说明不适用。 */
+  isEnterprise?: boolean;
+  enterpriseName?: string;
+  enterpriseId?: string;
+  departmentFullName?: string;
+  isCreator?: boolean;
+  isAdmin?: boolean;
+  pluginEnabled?: boolean;
+  deployStatus?: string;
+  areaInfoComplete?: boolean;
+  isCurrentOneIdEnterprise?: boolean;
+  isCurrentOneIdPersonal?: boolean;
+  loginMethod?: string;
+  wecomStatus?: string;
+  logOutEnable?: boolean;
+  isFirstLogin?: boolean;
+  hasWechat?: boolean;
+  hasMP?: boolean;
+  hasOneID?: boolean;
+  hasSSO?: boolean;
+  hasIDP?: boolean;
+  ssoDomain?: string;
+  idp?: string;
+  fetchedAt?: number | string | null;
+  identities?: ProfileIdentity[];
+}
+
+export interface AccountProfileResponse {
+  ok?: boolean;
+  profile?: AccountProfile | null;
+  cached?: boolean;
+  fetchedAt?: number | string | null;
+  error?: string;
+  /** 刷新成功时返回更新后的账号摘要（身份漂移已清除/更新）。 */
+  account?: AccountSummary | null;
+  accounts?: AccountSummary[];
 }

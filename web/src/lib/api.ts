@@ -1,3 +1,33 @@
+/** API 请求错误：保留 HTTP status、业务 code 与完整响应 data（如 identity_mismatch 携带的 account）。 */
+export class ApiRequestError extends Error {
+  status: number;
+  code?: string;
+  data?: unknown;
+
+  constructor(
+    message: string,
+    opts: { status?: number; code?: string; data?: unknown } = {},
+  ) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = opts.status ?? 0;
+    this.code = opts.code;
+    this.data = opts.data;
+  }
+}
+
+function extractErrorCode(data: unknown): string | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  const obj = data as Record<string, unknown>;
+  if (typeof obj.code === 'string' && obj.code.trim()) return obj.code.trim();
+  const err = obj.error;
+  if (err && typeof err === 'object') {
+    const nested = (err as Record<string, unknown>).code;
+    if (typeof nested === 'string' && nested.trim()) return nested.trim();
+  }
+  return undefined;
+}
+
 export async function apiRequest<T = unknown>(
   path: string,
   opts: RequestInit = {},
@@ -24,10 +54,11 @@ export async function apiRequest<T = unknown>(
       try {
         data = JSON.parse(text) as Record<string, unknown>;
       } catch {
-        throw new Error(
+        throw new ApiRequestError(
           res.ok
             ? `响应不是 JSON（可能是网关错误页）：${text.slice(0, 120)}`
             : `HTTP ${res.status}（响应不是 JSON，可能是网关错误页）：${text.slice(0, 120)}`,
+          { status: res.status, code: 'invalid_json', data: text.slice(0, 120) },
         );
       }
     }
@@ -35,7 +66,11 @@ export async function apiRequest<T = unknown>(
     // 「已保存」并继续用旧数据，属于本分支最忌讳的静默失效。
     if (data && typeof data === 'object' && (data as { ok?: unknown }).ok === false) {
       const err = (data as { error?: unknown }).error;
-      throw new Error(typeof err === 'string' && err ? err : '请求返回 ok:false');
+      throw new ApiRequestError(typeof err === 'string' && err ? err : '请求返回 ok:false', {
+        status: res.status,
+        code: extractErrorCode(data),
+        data,
+      });
     }
     if (!res.ok) {
       const errObj = data?.error as { message?: string } | string | undefined;
@@ -44,12 +79,19 @@ export async function apiRequest<T = unknown>(
         (typeof data?.message === 'string' && data.message) ||
         (typeof errObj === 'string' && errObj) ||
         `HTTP ${res.status}`;
-      throw new Error(msg);
+      throw new ApiRequestError(msg, {
+        status: res.status,
+        code: extractErrorCode(data),
+        data,
+      });
     }
     return data as T;
   } catch (e) {
     if ((e as { name?: string })?.name === 'AbortError') {
-      throw new Error(`请求超时（${Math.round(timeoutMs / 1000)}s）：${path}`);
+      throw new ApiRequestError(`请求超时（${Math.round(timeoutMs / 1000)}s）：${path}`, {
+        status: 0,
+        code: 'timeout',
+      });
     }
     throw e;
   } finally {

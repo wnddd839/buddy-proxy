@@ -262,7 +262,9 @@ describe('口径说明（旧 internal/admin/panel_semantics_test.go / panel_sema
       [pool, '快照 6 小时内有效'],
       [checkin, '北京时间'],
       [checkin, '本地草稿'],
-      [checkin, '保存始终包含两站全部规则'],
+      [checkin, '自动签到只覆盖国内站账号'],
+      [checkin, '账号级手动签到'],
+      [checkin, '所有账号（国内站/国际站）都支持逐个手动签到'],
       [client, '并列的三个端点'],
       [models, '本页三块<strong>互不依赖</strong>'],
       [models, '从两个站各拉一份'],
@@ -340,6 +342,33 @@ describe('05 模型页（旧 internal/admin/title_panel_test.go）', () => {
       }
     }
     expect(offenders).toEqual([]);
+  });
+});
+
+describe('模型跨站定价与免费展示契约', () => {
+  it('ModelsPage 不得自行解析 credits 或本地判定 free，统一走 domain helpers', () => {
+    expect(models).not.toMatch(/\/\^x0/);
+    expect(models).not.toContain('m.free === true');
+    expect(models).not.toContain('m.creditMultiplier === 0');
+    expect(models).toContain('isModelFree(');
+    expect(models).toContain('modelPriceBadges(');
+    expect(models).toContain('modelFreeSites(');
+    expect(domain).toContain('export function modelFreeSites');
+    expect(domain).toContain('export function modelPriceBadges');
+    expect(domain).toContain('export function isModelFree');
+    expect(domain).not.toContain('/^x0');
+  });
+
+  it('ModelsPage 标题免费模型优先 freeModels，缺失时仅从已加载 models 按站点计算', () => {
+    expect(models).toContain("routesPayload?.freeModels?.domestic ?? fallbackFreeModels('domestic')");
+    expect(models).toContain("routesPayload?.freeModels?.global ?? fallbackFreeModels('global')");
+    expect(models).not.toContain('routesPayload?.freeModels?.domestic ?? catalog.domestic');
+    expect(models).toContain('modelFreeSites(m, site).includes(site)');
+  });
+
+  it('App 单站编目标注站点，两站合并保留跨站定价', () => {
+    expect(app).toContain('annotateModelList(extractModelList(data), target)');
+    expect(app).toContain('mergeModelLists(dom, glob)');
   });
 });
 

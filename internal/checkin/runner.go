@@ -41,6 +41,14 @@ type Runner struct {
 	// 没有这把钥匙也算不出某账号某天几点几分几秒签到。
 	jitterKey []byte
 	jitterMu  sync.RWMutex
+
+	// 成长中心自动任务（独立于自动签到总开关）。
+	growthRedeem    atomic.Bool
+	growthActivity  atomic.Bool
+	growthKick      chan struct{}
+	growthStatePath string
+	growthMu        sync.Mutex
+	rulesSyncMu     sync.Mutex
 }
 
 // NewRunner 装配调度器。results 为 nil 时退化成「不落盘」，
@@ -51,6 +59,10 @@ func NewRunner(file *File, results *Log, pool *accounts.Pool, client *provider.C
 	}
 	r := &Runner{file: file, results: results, pool: pool, provider: client, log: logger, config: cfg}
 	r.auto.Store(cfg().CheckinAuto)
+	r.growthRedeem.Store(cfg().CheckinGrowthRedeem)
+	r.growthActivity.Store(cfg().CheckinGrowthActivity)
+	r.growthKick = make(chan struct{}, 1)
+	r.growthStatePath = filepath.Join(filepath.Dir(file.Path()), "proxy-growth-state.json")
 	// 抖动密钥与规则文件同目录；加载失败不致命（退化为进程内随机），
 	// 但会打警告 —— 那种情况下重启后排班表会变。
 	keyPath := filepath.Join(filepath.Dir(file.Path()), "proxy-checkin-jitter.key")
@@ -99,10 +111,19 @@ func (r *Runner) SetAuto(enabled bool) error {
 // 启动不补签：进程刚起来时把 last 设为当前时刻，之前错过的窗口等明天。
 // 上游 todayCheckedIn / code=10001 负责幂等。
 func (r *Runner) Run(ctx context.Context) {
+	go r.runGrowth(ctx)
+	if err := r.SyncDomesticRules(); err != nil {
+		r.log.Warn("checkin: 同步国内账号规则失败", "error", err)
+	}
 	last := time.Now()
 	for {
 		if ctx.Err() != nil {
 			return
+		}
+		// 账号池可能被外部导入/登录流程修改；每轮唤醒都补齐新国内账号，
+		// 让它无需用户手动勾选即可进入自动签到。
+		if err := r.SyncDomesticRules(); err != nil {
+			r.log.Warn("checkin: 同步国内账号规则失败", "error", err)
 		}
 		// 先算「下一个到点时刻」；没有规则就退化成 20 秒轮询（等待规则被添加）。
 		next, ok := r.nextDueAt(last)
@@ -183,49 +204,61 @@ func (r *Runner) due(ctx context.Context, prev, now time.Time) {
 		r.log.Warn("checkin: 号池读取失败", "error", err)
 		return
 	}
-	day := now.In(beijing).Format("2006-01-02")
+	// 窗口可能跨过北京时间零点：prev 在昨天、now 在今天就漏掉昨天的计划时刻。
+	// 这里按 prev..now 覆盖到的每个自然日分别计算 dueAt，Entry.Day 记计划日。
+	startLocal := prev.In(beijing)
+	endLocal := now.In(beijing)
+	startDate := time.Date(startLocal.Year(), startLocal.Month(), startLocal.Day(), 0, 0, 0, 0, beijing)
+	endDate := time.Date(endLocal.Year(), endLocal.Month(), endLocal.Day(), 0, 0, 0, 0, beijing)
 
 	// 同一窗口的到点账号串行执行完，再推进游标，避免丢掉未处理规则。
 	for _, rule := range rules {
 		if ctx.Err() != nil {
 			return
 		}
-		at := r.dueAt(rule, day)
-		if !at.After(prev) || at.After(now) {
-			continue
+		for d := startDate; !d.After(endDate); d = d.AddDate(0, 0, 1) {
+			scheduleDay := d.Format("2006-01-02")
+			at := r.dueAt(rule, scheduleDay)
+			if !at.After(prev) || at.After(now) {
+				continue
+			}
+			account, found := findAccount(pool, rule.AccountID)
+			if !found || !account.Enabled || !accounts.HasCredentials(account) {
+				r.log.Info("checkin: 跳过不可用账号", "accountId", rule.AccountID)
+				continue
+			}
+			if billing.IsEnterpriseAccount(account) {
+				r.log.Info("checkin: 跳过企业账号（无消费者签到）", "accountId", rule.AccountID)
+				continue
+			}
+			cfg := r.config()
+			ranAt := now.UnixMilli()
+			result, degraded, egress := r.runOne(ctx, account, cfg)
+			entry := Entry{
+				AccountID: account.ID,
+				Day:       scheduleDay,
+				// At = 计划时刻（排班表事实），RanAt = 真实执行时刻。
+				// 旧实现两者都用 now，导致事后完全看不出是否按点执行。
+				At:       at.UnixMilli(),
+				RanAt:    ranAt,
+				OK:       result.OK,
+				Already:  result.AlreadyCheckedIn,
+				Credits:  result.RewardCredits,
+				Message:  result.Message,
+				Egress:   egress,
+				Degraded: degraded,
+			}
+			if err := r.results.Append(entry); err != nil {
+				r.log.Warn("checkin: 结果落盘失败", "accountId", account.ID, "error", err)
+			}
+			if result.OK {
+				r.log.Info("checkin: 自动签到完成", "accountId", account.ID, "already", result.AlreadyCheckedIn, "credits", result.RewardCredits, "degraded", degraded)
+			} else {
+				r.log.Warn("checkin: 自动签到未成功", "accountId", account.ID, "message", result.Message, "degraded", degraded)
+			}
 		}
-		account, found := findAccount(pool, rule.AccountID)
-		if !found || !account.Enabled || !accounts.HasCredentials(account) {
-			r.log.Info("checkin: 跳过不可用账号", "accountId", rule.AccountID)
-			continue
-		}
-		cfg := r.config()
-		ranAt := now.UnixMilli()
-		result, degraded, egress := r.runOne(ctx, account, cfg)
-		entry := Entry{
-			AccountID: account.ID,
-			Day:       day,
-			// At = 计划时刻（排班表事实），RanAt = 真实执行时刻。
-			// 旧实现两者都用 now，导致事后完全看不出是否按点执行。
-			At:       at.UnixMilli(),
-			RanAt:    ranAt,
-			OK:       result.OK,
-			Already:  result.AlreadyCheckedIn,
-			Credits:  result.RewardCredits,
-			Message:  result.Message,
-			Egress:   egress,
-			Degraded: degraded,
-		}
-		if err := r.results.Append(entry); err != nil {
-			r.log.Warn("checkin: 结果落盘失败", "accountId", account.ID, "error", err)
-		}
-		if result.OK {
-			r.log.Info("checkin: 自动签到完成", "accountId", account.ID, "already", result.AlreadyCheckedIn, "credits", result.RewardCredits, "degraded", degraded)
-		} else {
-			r.log.Warn("checkin: 自动签到未成功", "accountId", account.ID, "message", result.Message, "degraded", degraded)
-		}
-
 	}
+	day := now.In(beijing).Format("2006-01-02")
 	r.retryFailed(ctx, rules, pool, day, now)
 }
 
@@ -261,6 +294,9 @@ func (r *Runner) retryFailed(ctx context.Context, rules []normalizedRule, pool a
 		}
 		account, found := findAccount(pool, rule.AccountID)
 		if !found || !account.Enabled || !accounts.HasCredentials(account) {
+			continue
+		}
+		if billing.IsEnterpriseAccount(account) {
 			continue
 		}
 		if r.results.SucceededToday(account.ID, day) {

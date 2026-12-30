@@ -94,8 +94,10 @@ func (s *Service) TestAccountChat(ctx context.Context, account accounts.Account,
 	reqCtx, cancel := withChatTestTimeout(ctx)
 	defer cancel()
 
+	upstreamModel := s.resolveUpstreamModel(site, model)
 	chatOpts := s.chatOptionsFromAccount(account, CompleteOptions{
-		Model: model,
+		Model:         model,
+		UpstreamModel: upstreamModel,
 		Messages: []map[string]any{
 			{"role": "system", "content": chatTestSystemPrompt},
 			{"role": "user", "content": chatTestPrompt},

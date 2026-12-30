@@ -38,9 +38,33 @@ func doAdminRequest(t *testing.T, srv *Server, method, path, body string) *httpt
 		req = httptest.NewRequest(method, path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 	}
+	addSameOriginAdminHeaders(req)
 	rec := httptest.NewRecorder()
 	srv.handleAdminAPIEntry(rec, req)
 	return rec
+}
+
+// addSameOriginAdminHeaders simulates the admin console's same-origin fetch
+// for legacy tests that build relative admin requests without Origin/Referer.
+func addSameOriginAdminHeaders(req *http.Request) {
+	if req.Header.Get("Sec-Fetch-Site") == "" {
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+	}
+	switch req.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return
+	}
+	if req.Header.Get("Origin") != "" || req.Header.Get("Referer") != "" {
+		return
+	}
+	host := req.Host
+	if host == "" {
+		host = req.URL.Host
+	}
+	if host == "" {
+		host = "example.com"
+	}
+	req.Header.Set("Origin", "http://"+host)
 }
 
 func TestSystemPromptModeAPIRoundTrip(t *testing.T) {

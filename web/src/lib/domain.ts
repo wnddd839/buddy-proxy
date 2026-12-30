@@ -7,12 +7,20 @@ import type {
   ConcurrencyPayload,
   ModelItem,
   ModelRouteRule,
+  ModelSitePricing,
   RouteMode,
   Site,
   SystemPromptEvent,
   UsageEntry,
 } from '@/types/api';
-import { bareModelId, formatResetAt, normalizeSite } from './format';
+import {
+  bareModelId,
+  beijingMinuteOfDay,
+  formatNextCheckin,
+  formatResetAt,
+  normalizeSite,
+  siteLabel,
+} from './format';
 
 export type Tone = 'ok' | 'warn' | 'err' | 'info' | 'neutral';
 
@@ -26,6 +34,11 @@ export interface ConcurrencySummary {
    * 「没有请求」—— 调用方必须显示 '—'，不能把 0 当成事实。
    */
   known: boolean;
+  /**
+   * false = 只有 /status 的数字汇总（没有逐账号数组），或从未加载成功。
+   * 逐账号卡片/表格必须据此显示「并发未知」，不能把缺失的账号渲染成 0 在途。
+   */
+  accountsKnown: boolean;
 }
 
 /**
@@ -35,9 +48,17 @@ export interface ConcurrencySummary {
  */
 export function summarizeConcurrency(c?: ConcurrencyPayload | null): ConcurrencySummary {
   if (!c) {
-    return { globalInFlight: 0, peakInFlight: 0, rateLimits: 0, byAccount: {}, known: false };
+    return {
+      globalInFlight: 0,
+      peakInFlight: 0,
+      rateLimits: 0,
+      byAccount: {},
+      known: false,
+      accountsKnown: false,
+    };
   }
-  const views = Array.isArray(c.accounts) ? c.accounts : [];
+  const accountsKnown = Array.isArray(c.accounts);
+  const views = accountsKnown ? (c.accounts as ConcurrencyAccountView[]) : [];
   const globalInFlight = c.globalInFlight || 0;
   let peakInFlight = 0;
   let rateLimits = 0;
@@ -53,7 +74,89 @@ export function summarizeConcurrency(c?: ConcurrencyPayload | null): Concurrency
     rateLimits = typeof c.rateLimits === 'number' ? c.rateLimits : 0;
   }
 
-  return { globalInFlight, peakInFlight, rateLimits, byAccount, known: true };
+  return { globalInFlight, peakInFlight, rateLimits, byAccount, known: true, accountsKnown };
+}
+
+/** 解析 /concurrency 响应；缺失并发字段时必须返回 null，不能当成全 0 快照。 */
+export function extractConcurrencyPayload(raw: unknown): ConcurrencyPayload | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const candidate = 'concurrency' in obj ? obj.concurrency : obj;
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return null;
+  const c = candidate as Record<string, unknown>;
+  const hasAccountsArray = Array.isArray(c.accounts);
+  const hasAccountsNumber = typeof c.accounts === 'number';
+  const hasGlobal = typeof c.globalInFlight === 'number';
+  if (!hasAccountsArray && !hasAccountsNumber && !hasGlobal) return null;
+  return c as unknown as ConcurrencyPayload;
+}
+
+export interface AccountConcurrencyDisplay {
+  known: boolean;
+  inFlight: number | null;
+  rpm1: number | null;
+  peakInFlight: number | null;
+}
+
+/**
+ * 单账号并发展示值：逐账号快照不可用（缺失/加载失败）时返回 null，
+ * 调用方渲染「未知/—」；只有确认加载过快照，缺失账号才视为真实的 0。
+ */
+export function accountConcurrencyDisplay(
+  cc: ConcurrencyAccountView | undefined,
+  accountsKnown: boolean,
+): AccountConcurrencyDisplay {
+  if (!accountsKnown) {
+    return { known: false, inFlight: null, rpm1: null, peakInFlight: null };
+  }
+  return {
+    known: true,
+    inFlight: cc ? cc.inFlight || 0 : 0,
+    rpm1: cc ? cc.rpm1 || 0 : 0,
+    peakInFlight: cc ? cc.peakInFlight || 0 : 0,
+  };
+}
+
+export type ModelCatalogState = 'loading' | 'error' | 'empty' | 'ready';
+
+/** 区分模型编目的加载中 / 失败 / 成功但为空 / 有数据（含旧数据+刷新失败）。 */
+export function resolveModelCatalogState(input: {
+  modelsCount: number;
+  modelsError: string;
+  modelsLoading: boolean;
+  hasLoadedOnce: boolean;
+}): ModelCatalogState {
+  const count = Math.max(0, Number(input.modelsCount) || 0);
+  if (input.modelsLoading && count === 0) return 'loading';
+  if (input.modelsError) return count > 0 ? 'ready' : 'error';
+  if (!input.hasLoadedOnce) return 'loading';
+  if (count === 0) return 'empty';
+  return 'ready';
+}
+
+/** 解析 quota-floor 响应：缺失/非法值抛错，绝不默认成 0（0 表示「未启用」）。 */
+export function parseQuotaFloorResponse(data: unknown): number {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('积分下限接口返回格式异常');
+  }
+  const raw = (data as { quotaFloor?: unknown }).quotaFloor;
+  if (raw == null || raw === '') {
+    throw new Error('积分下限接口响应缺少 quotaFloor 字段');
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error(`积分下限值非法：${String(raw)}`);
+  }
+  return n;
+}
+
+/** 解析输入框里的积分下限；空串/非数字/负数返回 null（不能把空串 Number('')=0 当成关闭）。 */
+export function parseQuotaFloorInput(raw: string): number | null {
+  const text = String(raw ?? '').trim();
+  if (text === '') return null;
+  const n = Number(text);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return n;
 }
 
 export interface ExpiryPackageRow {
@@ -203,6 +306,7 @@ export function computeModelAvailability(
   accounts: AccountSummary[],
   quotaFloorSaved: number,
   now = Date.now(),
+  freeSites?: Site[],
 ): ModelAvailability {
   let ok = 0;
   let cool = 0;
@@ -210,21 +314,27 @@ export function computeModelAvailability(
 
   for (const a of accounts) {
     if (!a.enabled || !a.hasCredentials) continue;
-    if (sites && sites.length && !sites.includes(normalizeSite(a.site))) continue;
+    const accountSite = normalizeSite(a.site);
+    if (sites && sites.length && !sites.includes(accountSite)) continue;
+    const freeModel = !!freeSites && freeSites.includes(accountSite);
     const until = (a.modelCooldowns || {})[modelId] || 0;
-    const accountCool = (a.cooldownUntil || 0) > now;
+    // 免费模型豁免 quota 来源冷却与额度耗尽阻塞；普通/模型级上游冷却仍生效。
+    const quotaCooldown = freeModel && a.cooldownSource === 'quota';
+    const accountCool = (a.cooldownUntil || 0) > now && !quotaCooldown;
     if (until > now || accountCool) {
       cool++;
       continue;
     }
     const fresh = (a.quotaCheckedAt || 0) > 0 && now - (a.quotaCheckedAt || 0) <= 6 * 3_600_000;
     const quotaBlocked =
+      !freeModel &&
       !a.quotaUnlimited &&
       a.quotaRemaining != null &&
       Number(a.quotaRemaining) <= 0 &&
       (a.quotaResetAt || 0) > now &&
       (!a.quotaCheckedAt || fresh);
     const belowFloor =
+      !freeModel &&
       !a.quotaUnlimited &&
       a.quotaRemaining != null &&
       fresh &&
@@ -259,8 +369,18 @@ export function computeModelAvailability(
   return { ok, cool, blocked, tone, text, title };
 }
 
+function extractModelPricing(m: ModelItem): ModelSitePricing {
+  const pricing: ModelSitePricing = {};
+  if (typeof m.credits === 'string') pricing.credits = m.credits;
+  if (m.creditMultiplier !== undefined) pricing.creditMultiplier = m.creditMultiplier;
+  if (m.free !== undefined) pricing.free = m.free;
+  return pricing;
+}
+
 /**
  * 合并国内 + 国际两站模型编目，保留两站元信息并标注 sites 数组。
+ * 每个站点的 credits / creditMultiplier / free 分别存入 sitePricing[site]，
+ * 两站同 ID 但定价不同时不会互相覆盖；顶层旧字段仅作兼容保留。
  */
 export function mergeModelLists(
   domesticData: unknown,
@@ -281,25 +401,32 @@ export function mergeModelLists(
       const raw =
         typeof m === 'string'
           ? m
-          : m.modelId || m.upstreamId || m.id || m.name || m.model || '';
+          : m.id || m.modelId || m.upstreamId || m.name || m.model || '';
       if (!raw) continue;
       const key = bareModelId(raw);
       const existing = map.get(key);
+      const obj = typeof m === 'string' ? {} : m;
+      const pricing = extractModelPricing(obj);
       if (!existing) {
-        const obj = typeof m === 'string' ? {} : m;
         map.set(key, {
           ...obj,
           modelId: key,
           sites: [site],
+          sitePricing: { ...(obj.sitePricing || {}), [site]: pricing },
         });
       } else {
         if (!existing.sites) existing.sites = [];
         if (!existing.sites.includes(site)) existing.sites.push(site);
+        existing.sitePricing = {
+          ...(existing.sitePricing || {}),
+          [site]: pricing,
+        };
         if (typeof m !== 'string') {
           if (!existing.credits && m.credits) existing.credits = m.credits;
           if (existing.creditMultiplier == null && m.creditMultiplier != null) {
             existing.creditMultiplier = m.creditMultiplier;
           }
+          if (existing.free === undefined && m.free !== undefined) existing.free = m.free;
           if (!existing.description && m.description) existing.description = m.description;
         }
       }
@@ -311,6 +438,117 @@ export function mergeModelLists(
 
   return Array.from(map.values()).sort((x, y) =>
     (x.modelId || '').localeCompare(y.modelId || ''),
+  );
+}
+
+/** 单站编目标注站点与站点定价，已有其它站点定价不覆盖。 */
+export function annotateModelList(list: ModelItem[], site: Site): ModelItem[] {
+  const s = normalizeSite(site);
+  return (Array.isArray(list) ? list : []).map((m) => {
+    if (!m) return m;
+    const pricing = extractModelPricing(m);
+    const sites = Array.isArray(m.sites) ? Array.from(new Set([...m.sites, s])) : [s];
+    return {
+      ...m,
+      sites,
+      sitePricing: { ...(m.sitePricing || {}), [s]: pricing },
+    };
+  });
+}
+
+type SitePriceState =
+  | { kind: 'free' }
+  | { kind: 'paid'; multiplier: number }
+  | { kind: 'unknown' };
+
+function validMultiplier(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/** 只消费后端结构化的 free / creditMultiplier，绝不解析 credits 文本。 */
+function classifySitePrice(pricing?: ModelSitePricing | null): SitePriceState {
+  if (!pricing) return { kind: 'unknown' };
+  if (pricing.free === true) return { kind: 'free' };
+  if (pricing.free === false) {
+    const mult = validMultiplier(pricing.creditMultiplier);
+    // free=false 与 multiplier=0 是矛盾数据：按未知处理，避免显示没有意义的 "0x"。
+    return mult == null || mult === 0 ? { kind: 'unknown' } : { kind: 'paid', multiplier: mult };
+  }
+  const mult = validMultiplier(pricing.creditMultiplier);
+  if (mult === 0) return { kind: 'free' };
+  if (mult != null) return { kind: 'paid', multiplier: mult };
+  return { kind: 'unknown' };
+}
+
+function knownSites(m: ModelItem, fallbackSite?: Site): Site[] {
+  const out: Site[] = [];
+  const declared = Array.isArray(m.sites) ? m.sites : [];
+  const pricingKeys = m.sitePricing ? (Object.keys(m.sitePricing) as Site[]) : [];
+  for (const s of ['domestic', 'global'] as Site[]) {
+    if (declared.includes(s) || pricingKeys.includes(s)) out.push(s);
+  }
+  if (!out.length && fallbackSite) out.push(normalizeSite(fallbackSite));
+  return out;
+}
+
+function hasSitePricing(m: ModelItem): boolean {
+  return !!m.sitePricing && Object.keys(m.sitePricing).length > 0;
+}
+
+function pricingForSite(m: ModelItem, site: Site): ModelSitePricing | undefined {
+  if (hasSitePricing(m)) {
+    if (!Object.prototype.hasOwnProperty.call(m.sitePricing, site)) return undefined;
+    return m.sitePricing?.[site] ?? {};
+  }
+  // 兼容旧数据：没有 sitePricing 时把顶层字段视为该模型（当前站点）的定价。
+  return extractModelPricing(m);
+}
+
+/** 返回该模型定价为免费的站点列表（domestic 在前、global 在后）。 */
+export function modelFreeSites(m?: ModelItem | null, fallbackSite?: Site): Site[] {
+  if (!m) return [];
+  return knownSites(m, fallbackSite).filter(
+    (site) => classifySitePrice(pricingForSite(m, site)).kind === 'free',
+  );
+}
+
+/** 至少一个站点免费即为免费；只在模型没有站点元数据时直接读顶层字段。 */
+export function isModelFree(m?: ModelItem | null, fallbackSite?: Site): boolean {
+  if (!m) return false;
+  const sites = knownSites(m, fallbackSite);
+  if (sites.length) {
+    return sites.some((site) => classifySitePrice(pricingForSite(m, site)).kind === 'free');
+  }
+  return classifySitePrice(extractModelPricing(m)).kind === 'free';
+}
+
+/**
+ * 价格徽标文案：单站免费=「免费」、单站付费=「0.11x」、两站都免费=「免费」、
+ * 混合或两站付费=按站「国内 0.11x」「国际 免费」；未知不给徽标。
+ */
+export function modelPriceBadges(m?: ModelItem | null, fallbackSite?: Site): string[] {
+  if (!m) return [];
+  const sites = knownSites(m, fallbackSite);
+  if (!sites.length) {
+    const state = classifySitePrice(extractModelPricing(m));
+    if (state.kind === 'free') return ['免费'];
+    if (state.kind === 'paid') return [`${state.multiplier}x`];
+    return [];
+  }
+
+  const known = sites
+    .map((site) => ({ site, state: classifySitePrice(pricingForSite(m, site)) }))
+    .filter((item): item is { site: Site; state: Exclude<SitePriceState, { kind: 'unknown' }> } =>
+      item.state.kind !== 'unknown',
+    );
+  if (!known.length) return [];
+  if (known.length === 1) {
+    const only = known[0].state;
+    return [only.kind === 'free' ? '免费' : `${only.multiplier}x`];
+  }
+  if (known.every((item) => item.state.kind === 'free')) return ['免费'];
+  return known.map(({ site, state }) =>
+    state.kind === 'free' ? `${siteLabel(site)} 免费` : `${siteLabel(site)} ${state.multiplier}x`,
   );
 }
 
@@ -498,4 +736,138 @@ export function parseHHMMToMinutes(hhmm?: string): number | null {
   const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(hhmm.trim());
   if (!m) return null;
   return Number(m[1]) * 60 + Number(m[2]);
+}
+
+export interface CheckinTimelinePoint {
+  id: string;
+  label: string;
+  minute: number;
+  hhmm: string;
+  status: 'done' | 'failed' | 'pending';
+  detail: string;
+}
+
+export interface CheckinTimelineGroup {
+  minute: number;
+  hhmm: string;
+  status: CheckinTimelinePoint['status'];
+  points: CheckinTimelinePoint[];
+}
+
+/** 时间轴圆点的键盘导航：左右循环、Home/End，其余按键交回浏览器；空列表返回 null。 */
+export function nextTimelineIndex(currentIndex: number, total: number, key: string): number | null {
+  if (total <= 0) return null;
+  if (key === 'Home') return 0;
+  if (key === 'End') return total - 1;
+  if (key !== 'ArrowLeft' && key !== 'ArrowRight') return null;
+  const start = Number.isFinite(currentIndex) ? Math.trunc(currentIndex) : 0;
+  const clamped = ((start % total) + total) % total;
+  return key === 'ArrowRight' ? (clamped + 1) % total : (clamped - 1 + total) % total;
+}
+
+/** 同一分钟的时刻点聚合成一个标记，避免重叠圆点互相遮挡/只能 hover 到顶层。 */
+export function groupCheckinTimelinePoints(points: CheckinTimelinePoint[]): CheckinTimelineGroup[] {
+  const map = new Map<number, CheckinTimelinePoint[]>();
+  for (const pt of points || []) {
+    const list = map.get(pt.minute);
+    if (list) list.push(pt);
+    else map.set(pt.minute, [pt]);
+  }
+  return [...map.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([minute, group]) => ({
+      minute,
+      hhmm: group[0].hhmm,
+      status: group.some((p) => p.status === 'failed')
+        ? 'failed'
+        : group.every((p) => p.status === 'done')
+          ? 'done'
+          : 'pending',
+      points: group,
+    }));
+}
+
+/**
+ * 24 小时错峰分布点。所有时刻统一按北京时间（UTC+8）解析与展示：
+ * 后端 checkinNextAt 是毫秒时间戳，若用浏览器本地 getHours() 会在非 UTC+8
+ * 时区把点画错位置，且与标题「北京时间」矛盾。
+ */
+export function buildCheckinTimelinePoints(
+  accounts: AccountSummary[],
+  rules: CheckinRule[],
+  nowMs = Date.now(),
+): CheckinTimelinePoint[] {
+  const ruleById = new Map<string, CheckinRule>();
+  for (const r of rules || []) ruleById.set(r.accountId, r);
+
+  const points: CheckinTimelinePoint[] = [];
+  for (const a of accounts || []) {
+    if (!a.enabled) continue;
+    const r = ruleById.get(a.id);
+    const st = a.checkinToday || 'none';
+    const status: CheckinTimelinePoint['status'] =
+      st === 'done' || st === 'already' ? 'done' : st === 'failed' ? 'failed' : 'pending';
+
+    let minute: number | null = null;
+    let detail = '';
+
+    if (a.checkinNextAt) {
+      const minuteOfDay = beijingMinuteOfDay(a.checkinNextAt);
+      if (minuteOfDay != null) {
+        minute = minuteOfDay;
+        detail = `下次 ${formatNextCheckin(a.checkinNextAt, nowMs)}`;
+      }
+    }
+    if (minute == null && r?.enabled) {
+      const mode = inferCheckinMode(r);
+      if (mode === 'fixed') {
+        const m = parseHHMMToMinutes(r.start);
+        if (m != null) {
+          minute = Math.max(0, Math.min(1439, m + (r.offset || 0)));
+          detail = `固定 ${r.start}`;
+        }
+      } else if (mode === 'window') {
+        const s = parseHHMMToMinutes(r.start);
+        const e = parseHHMMToMinutes(r.end);
+        if (s != null && e != null && e > s) {
+          minute = Math.round((s + e) / 2);
+          detail = `窗口 ${r.start}–${r.end}`;
+        }
+      }
+    }
+
+    if (minute != null) {
+      const hh = String(Math.floor(minute / 60)).padStart(2, '0');
+      const mm = String(minute % 60).padStart(2, '0');
+      points.push({
+        id: a.id,
+        label: a.label || a.id,
+        minute,
+        hhmm: `${hh}:${mm}`,
+        status,
+        detail,
+      });
+    }
+  }
+  return points.sort((x, y) => x.minute - y.minute);
+}
+
+export interface Checkin48hProgress {
+  days: number;
+  text: string;
+  title: string;
+}
+
+/**
+ * 48h 成功签到进度。后端语义：最近 48 小时内成功签到的北京时间自然日数，
+ * 同一自然日只计 1 天；旧后端可能返回 >2，前端仍夹紧到 0..2，避免显示 3/2。
+ */
+export function checkin48hProgress(raw?: number | null): Checkin48hProgress {
+  const n = Number(raw);
+  const days = Number.isFinite(n) ? Math.min(2, Math.max(0, Math.floor(n))) : 0;
+  return {
+    days,
+    text: `${days}/2`,
+    title: `最近 48 小时成功签到的北京时间自然日 ${days} 天（目标 2 天，每日最多计 1 天）`,
+  };
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AccountUsageFetchResult,
   AccountUsageItem,
   CheckinConfigPayload,
   ClientConfigPayload,
@@ -18,9 +19,12 @@ import type {
 import type { InvariantsPayload } from '@/types/invariants';
 import { apiRequest } from '@/lib/api';
 import {
+  annotateModelList,
   computeAccountStates,
   computeCreditLevel,
+  extractConcurrencyPayload,
   mergeModelLists,
+  parseQuotaFloorResponse,
   summarizeConcurrency,
 } from '@/lib/domain';
 import { normalizeProduct, normalizeSite } from '@/lib/format';
@@ -97,6 +101,8 @@ function ConsoleApp() {
 
   const [usageByAccount, setUsageByAccount] = useState<Record<string, AccountUsageItem>>({});
   const [concurrencyRaw, setConcurrencyRaw] = useState<ConcurrencyPayload | null>(null);
+  const [concurrencyError, setConcurrencyError] = useState('');
+  const concurrencySeqRef = useRef(0);
   const [egressState, setEgressState] = useState<ProxiesPayload>({
     candidates: [],
     used: [],
@@ -108,15 +114,23 @@ function ConsoleApp() {
   const [checkinConfig, setCheckinConfig] = useState<CheckinConfigPayload | null>(null);
   const [checkinLoadError, setCheckinLoadError] = useState('');
 
-  const [modelsScope, setModelsScope] = useState<'domestic' | 'global' | 'both'>('domestic');
+  // null = 尚未成功加载过任何编目；首屏跟随 status 返回的真实站点，
+  // 不再在拿到 status 前硬编码 domestic 去拉错站点的模型。
+  const [modelsScope, setModelsScope] = useState<'domestic' | 'global' | 'both' | null>(null);
   const [modelsList, setModelsList] = useState<ModelItem[]>([]);
   const [modelsRaw, setModelsRaw] = useState('[]');
   const [modelsError, setModelsError] = useState('');
+  const [modelsLoading, setModelsLoading] = useState(true);
+  const [modelsRequestedScope, setModelsRequestedScope] = useState<
+    'domestic' | 'global' | 'both' | null
+  >(null);
 
   const [routesPayload, setRoutesPayload] = useState<ModelRoutesPayload | null>(null);
   const [routesError, setRoutesError] = useState('');
 
   const [quotaFloorSaved, setQuotaFloorSaved] = useState<number | null>(null);
+  const [quotaFloorLoading, setQuotaFloorLoading] = useState(true);
+  const [quotaFloorLoadError, setQuotaFloorLoadError] = useState('');
   // null = 未知（配置接口尚未返回或失败）。绝不能默认 auto：
   // 那会在接口挂掉时把顶栏/模式卡伪装成「auto 当前生效」，而线上可能是 strip。
   const [spMode, setSpMode] = useState<SystemPromptMode | null>(null);
@@ -133,9 +147,11 @@ function ConsoleApp() {
 
   const statusSeqRef = useRef(0);
   const usageKickRef = useRef(false);
-  const activeSiteRef = useRef<Site>('domestic');
+  const activeSiteRef = useRef<Site | null>(null);
+  const switchingBusyRef = useRef(false);
   const modelsSeqRef = useRef(0);
   const invariantSeqRef = useRef(0);
+  const quotaFloorSeqRef = useRef(0);
 
   const uiRevision = useMemo(() => {
     const meta = document.querySelector('meta[name="cbp-ui-revision"]');
@@ -206,13 +222,39 @@ function ConsoleApp() {
   }, []);
 
   const refreshConcurrency = useCallback(async () => {
+    const seq = ++concurrencySeqRef.current;
     try {
       const data = await apiRequest<{ concurrency?: ConcurrencyPayload } & ConcurrencyPayload>(
         '/direct-admin/api/concurrency',
       );
-      setConcurrencyRaw(data.concurrency || data);
-    } catch {
-      // 并发快照失败不影响主状态页
+      if (seq !== concurrencySeqRef.current) return;
+      const payload = extractConcurrencyPayload(data);
+      if (!payload) throw new Error('并发接口响应缺少 concurrency 数据');
+      setConcurrencyRaw(payload);
+      setConcurrencyError('');
+    } catch (e: unknown) {
+      // 并发快照失败不影响主状态页，但必须留痕：界面要显示「未知/上次快照」，
+      // 不能把缺失数据伪装成 0 在途。
+      if (seq !== concurrencySeqRef.current) return;
+      setConcurrencyError(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  const refreshQuotaFloor = useCallback(async () => {
+    const seq = ++quotaFloorSeqRef.current;
+    setQuotaFloorLoading(true);
+    setQuotaFloorLoadError('');
+    try {
+      const data = await apiRequest<{ quotaFloor?: number }>('/direct-admin/api/quota-floor');
+      if (seq !== quotaFloorSeqRef.current) return;
+      const parsed = parseQuotaFloorResponse(data);
+      setQuotaFloorSaved(parsed);
+    } catch (e: unknown) {
+      if (seq !== quotaFloorSeqRef.current) return;
+      // 失败时保留 null（未知）；绝不默认成 0，0 的前端语义是「已加载且未启用」。
+      setQuotaFloorLoadError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (seq === quotaFloorSeqRef.current) setQuotaFloorLoading(false);
     }
   }, []);
 
@@ -231,7 +273,7 @@ function ConsoleApp() {
   }, []);
 
   const fetchAccountUsage = useCallback(
-    async (accountId: string, silent = false) => {
+    async (accountId: string, silent = false): Promise<AccountUsageFetchResult> => {
       try {
         const result = await apiRequest<AccountUsageItem>(
           `/direct-admin/api/codebuddy/accounts/${encodeURIComponent(accountId)}/usage`,
@@ -241,13 +283,15 @@ function ConsoleApp() {
           const credits = result.credits || {};
           showToast(credits.display || credits.label || '余额已更新', 'success');
         }
+        return { ok: true };
       } catch (e: unknown) {
         const msg = e instanceof Error ? e.message : String(e);
         setUsageByAccount((prev) => ({
           ...prev,
           [accountId]: { accountId, error: msg },
         }));
-        if (!silent) showToast(`查余额失败：${msg}`, 'error');
+        // 错误文案由调用方按企业/个人场景展示（Modal 与企业积分按钮），避免重复 toast。
+        return { ok: false, error: msg };
       }
     },
     [showToast],
@@ -281,14 +325,15 @@ function ConsoleApp() {
   );
 
   const refreshStatus = useCallback(
-    async (fresh = false) => {
+    async (fresh = false): Promise<StatusPayload | null> => {
       const seq = ++statusSeqRef.current;
       if (fresh) setRefreshing(true);
       try {
         const data = await apiRequest<StatusPayload>(
           '/direct-admin/api/status' + (fresh ? '?fresh=1' : ''),
         );
-        if (seq !== statusSeqRef.current) return;
+        // 切换站点/产品的 POST 在途时，旧的 GET /status 快照不代表切换后的状态，直接丢弃。
+        if (seq !== statusSeqRef.current || switchingBusyRef.current) return null;
         applyStatusPayload(data);
         setRefreshTick((t) => t + 1);
         if (fresh && data.creditsRefreshed) {
@@ -296,11 +341,13 @@ function ConsoleApp() {
         }
         refreshConcurrency();
         refreshEgress();
+        return data;
       } catch (e: unknown) {
-        if (seq !== statusSeqRef.current) return;
+        if (seq !== statusSeqRef.current || switchingBusyRef.current) return null;
         const msg = e instanceof Error ? e.message : String(e);
         setStatusError(msg);
         if (fresh) showToast(`刷新失败：${msg}`, 'error');
+        return null;
       } finally {
         if (fresh) setRefreshing(false);
       }
@@ -309,8 +356,12 @@ function ConsoleApp() {
   );
 
   const refreshModels = useCallback(async (scope?: 'domestic' | 'global' | 'both') => {
-    const target = scope || activeSiteRef.current || 'domestic';
+    const target = scope || activeSiteRef.current || 'global';
     const seq = ++modelsSeqRef.current;
+    setModelsLoading(true);
+    setModelsRequestedScope(target);
+    // 重试期间先清掉旧的失败提示，让界面进入「加载中」而不是一直挂着上次错误。
+    setModelsError('');
     try {
       if (target === 'both') {
         const [dom, glob] = await Promise.all([
@@ -338,15 +389,19 @@ function ConsoleApp() {
         );
         if (seq !== modelsSeqRef.current) return;
         setModelsRaw(JSON.stringify(data, null, 2));
-        setModelsList(extractModelList(data));
+        setModelsList(annotateModelList(extractModelList(data), target));
       }
       // 范围标签跟着「真的拉到了哪一份」走。先切标签会让界面在失败时
       // 显示「国际站」却挂着国内站的列表。
       setModelsScope(target);
       setModelsError('');
     } catch (e: unknown) {
+      // 旧请求的失败不得覆盖更新请求的结果/错误。
+      if (seq !== modelsSeqRef.current) return;
       setModelsError(e instanceof Error ? e.message : String(e));
       throw e;
+    } finally {
+      if (seq === modelsSeqRef.current) setModelsLoading(false);
     }
   }, []);
 
@@ -358,7 +413,19 @@ function ConsoleApp() {
 
   // 初始化并行拉取各模块配置
   useEffect(() => {
-    refreshStatus(false);
+    refreshStatus(false)
+      .then((initialStatus) => {
+        // 用户已经手动拉过模型编目时不再用首屏站点覆盖它。
+        if (modelsSeqRef.current !== 0) return;
+        const initialSite = normalizeSite(
+          initialStatus?.poolSite ||
+            initialStatus?.config?.poolSite ||
+            initialStatus?.config?.site ||
+            'global',
+        );
+        refreshModels(initialSite).catch(() => {});
+      })
+      .catch(() => {});
     refreshClientConfig().catch((e) =>
       showToast(e instanceof Error ? e.message : String(e), 'error'),
     );
@@ -374,15 +441,13 @@ function ConsoleApp() {
         setRoutesError('');
       })
       .catch((e: unknown) => setRoutesError(e instanceof Error ? e.message : String(e)));
-    apiRequest<{ quotaFloor?: number }>('/direct-admin/api/quota-floor')
-      .then((d) => setQuotaFloorSaved(d.quotaFloor != null ? Number(d.quotaFloor) : 0))
-      .catch(() => {});
+    refreshConcurrency();
+    refreshQuotaFloor();
     apiRequest<SystemPromptOverview>('/direct-admin/api/system-prompt')
       .then((d) => {
         if (d.mode) setSpMode(d.mode);
       })
       .catch(() => {});
-    refreshModels().catch(() => {});
   }, []);
 
   // 15 秒常规轮询（严禁传 fresh=true）
@@ -395,13 +460,18 @@ function ConsoleApp() {
   }, [refreshStatus]);
 
   const handleSwitchSite = async (site: Site) => {
+    if (switchingBusyRef.current) return;
+    switchingBusyRef.current = true;
     setSwitchingSite(true);
     try {
       const data = await apiRequest<StatusPayload>('/direct-admin/api/pool-site', {
         method: 'POST',
         body: JSON.stringify({ site }),
       });
+      // 先作废切换前发出的 status 轮询/刷新，避免旧响应晚到把站点改回去。
+      statusSeqRef.current += 1;
       applyStatusPayload(data);
+      setRefreshTick((t) => t + 1);
       if (data.note) showToast(data.note);
       refreshModels(site).catch((e: unknown) =>
         showToast(`站点已切换，但模型编目拉取失败：${e instanceof Error ? e.message : String(e)}`, 'error'),
@@ -409,25 +479,32 @@ function ConsoleApp() {
     } catch (e: unknown) {
       showToast(e instanceof Error ? e.message : String(e), 'error');
     } finally {
+      switchingBusyRef.current = false;
       setSwitchingSite(false);
     }
   };
 
   const handleSwitchProduct = async (product: Product) => {
+    if (switchingBusyRef.current) return;
+    switchingBusyRef.current = true;
     setSwitchingProduct(true);
     try {
       const data = await apiRequest<StatusPayload>('/direct-admin/api/pool-product', {
         method: 'POST',
         body: JSON.stringify({ product }),
       });
+      // 同站点切换：先作废在途的旧 status 响应。
+      statusSeqRef.current += 1;
       applyStatusPayload(data);
+      setRefreshTick((t) => t + 1);
       if (data.note) showToast(data.note);
-      refreshModels(activeSiteRef.current).catch((e: unknown) =>
+      refreshModels(activeSiteRef.current || 'global').catch((e: unknown) =>
         showToast(`产品已切换，但模型编目拉取失败：${e instanceof Error ? e.message : String(e)}`, 'error'),
       );
     } catch (e: unknown) {
       showToast(e instanceof Error ? e.message : String(e), 'error');
     } finally {
+      switchingBusyRef.current = false;
       setSwitchingProduct(false);
     }
   };
@@ -441,6 +518,18 @@ function ConsoleApp() {
   );
   const concurrency = useMemo(() => summarizeConcurrency(concurrencyRaw), [concurrencyRaw]);
   const allAccounts = status?.accounts?.accounts || [];
+  const accountIdsKey = useMemo(() => allAccounts.map((a) => a.id).sort().join('|'), [allAccounts]);
+
+  // 账号新增/导入后，后端会自动给国内账号写入默认启用的签到规则；账号集合变化时
+  // 重新拉一次签到配置，让签到页拿到最新规则（不显示虚假的「未保存」状态）。
+  useEffect(() => {
+    apiRequest<CheckinConfigPayload>('/direct-admin/api/checkin-config')
+      .then((d) => {
+        setCheckinConfig(d);
+        setCheckinLoadError('');
+      })
+      .catch((e: unknown) => setCheckinLoadError(e instanceof Error ? e.message : String(e)));
+  }, [accountIdsKey]);
 
   const { healthOk, healthText, healthTitle } = useMemo(() => {
     if (statusError) {
@@ -496,7 +585,9 @@ function ConsoleApp() {
         onSwitchProduct={handleSwitchProduct}
         switchingSite={switchingSite}
         switchingProduct={switchingProduct}
-        onRefreshStatus={() => refreshStatus(true)}
+        onRefreshStatus={() => {
+          void refreshStatus(true);
+        }}
         refreshing={refreshing}
         attentionCount={attentionCount}
         invariantHits={invariantHits}
@@ -543,15 +634,26 @@ function ConsoleApp() {
             activeSite={poolSite}
             usageByAccount={usageByAccount}
             concurrency={concurrency}
+            concurrencyError={concurrencyError}
+            onRetryConcurrency={refreshConcurrency}
             models={modelsList}
             quotaFloorSaved={quotaFloorSaved}
-            onQuotaFloorSavedChange={(v) => setQuotaFloorSaved(v)}
+            quotaFloorLoading={quotaFloorLoading}
+            quotaFloorLoadError={quotaFloorLoadError}
+            onRetryQuotaFloor={refreshQuotaFloor}
+            onQuotaFloorSavedChange={(v) => {
+              setQuotaFloorSaved(v);
+              setQuotaFloorLoadError('');
+            }}
             egressState={egressState}
             onRefreshEgress={refreshEgress}
-            onRefreshStatus={refreshStatus}
+            onRefreshStatus={async (fresh) => {
+              await refreshStatus(fresh);
+            }}
             onFetchAccountUsage={async (id, silent) => {
-              await fetchAccountUsage(id, silent);
-              await refreshStatus(false);
+              const result = await fetchAccountUsage(id, silent);
+              if (result.ok) await refreshStatus(false);
+              return result;
             }}
             onNavigate={(t) => selectTab(t, true)}
             onSwitchSite={handleSwitchSite}
@@ -568,6 +670,9 @@ function ConsoleApp() {
             config={checkinConfig}
             loadError={checkinLoadError}
             onConfigSaved={(next) => setCheckinConfig(next)}
+            onRefreshStatus={async () => {
+              await refreshStatus(false);
+            }}
           />
         )}
 
@@ -588,6 +693,8 @@ function ConsoleApp() {
             modelsRaw={modelsRaw}
             modelsError={modelsError}
             modelsScope={modelsScope}
+            modelsLoading={modelsLoading}
+            modelsRequestedScope={modelsRequestedScope}
             onRefreshModels={refreshModels}
             routesPayload={routesPayload}
             routesError={routesError}

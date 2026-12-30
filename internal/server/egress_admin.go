@@ -104,7 +104,7 @@ func (s *Server) handleProxyCheck(w http.ResponseWriter, r *http.Request) {
 		AccountID   string `json:"accountId"`
 		Compare     *bool  `json:"compare"`
 	}
-	if err := httputil.ReadJSON(r, &body); err != nil {
+	if err := httputil.ReadJSONLimited(r, &body, s.maxJSONBodyBytes); err != nil {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
@@ -170,7 +170,7 @@ func (s *Server) handleProxyCandidate(w http.ResponseWriter, r *http.Request) {
 		ID    string `json:"id"`
 		Label string `json:"label"`
 	}
-	if err := httputil.ReadJSON(r, &body); err != nil {
+	if err := httputil.ReadJSONLimited(r, &body, s.maxJSONBodyBytes); err != nil {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
@@ -225,7 +225,7 @@ func (s *Server) handleProxyBalance(w http.ResponseWriter, r *http.Request) {
 		Proxies     []string `json:"proxies"`
 		OnlyEnabled *bool    `json:"onlyEnabled"`
 	}
-	if err := httputil.ReadJSON(r, &body); err != nil {
+	if err := httputil.ReadJSONLimited(r, &body, s.maxJSONBodyBytes); err != nil {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}

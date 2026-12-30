@@ -1,5 +1,7 @@
 // One-off upstream probe for CodeBuddy daily check-in APIs (local debugging).
 // Usage: node scripts/probe-checkin.js [path/to/proxy-accounts.json]
+// Default is read-only (status endpoints only). Set PROBE_CHECKIN_ALLOW_MUTATE=1
+// explicitly if you really want to hit daily-checkin (which consumes/claims today's check-in).
 // Does not print tokens. IDE version should match config.DefaultIDEVersion when upstream rejects stale UA.
 const fs = require("fs");
 const https = require("https");
@@ -64,8 +66,11 @@ function post(url, token, userId, site) {
 const paths = [
   "checkin-activity-status",
   "checkin-status",
-  "daily-checkin",
 ];
+if (process.env.PROBE_CHECKIN_ALLOW_MUTATE === "1") {
+  paths.push("daily-checkin");
+  console.warn("WARNING: PROBE_CHECKIN_ALLOW_MUTATE=1 will POST daily-checkin and may actually perform check-in");
+}
 
 const bases = {
   domestic: [

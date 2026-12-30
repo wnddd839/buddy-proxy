@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/provider"
@@ -423,6 +424,93 @@ func TestFetchConsoleIgnoresCLIV3Failure(t *testing.T) {
 	}
 }
 
+// 国际站必须用桌面身份读 /v3/config，并让桌面行的 credits 覆盖 console 行；
+// 这正是 Kimi K3.2 Flash 国际限免 x0.00 能进入 freeModels 的前提。
+func TestGlobalCatalogDesktopIdentityOverridesConsoleCredits(t *testing.T) {
+	var desktopCalls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case consoleModelsPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": []map[string]any{
+				{"id": "kimi-k3.2-flash", "name": "Kimi", "credits": "x0.10", "maxAllowedSize": 1000000},
+				{"id": "console-only", "name": "Console Only", "credits": "x0.10"},
+			}})
+		case upstreamConfigPath:
+			ua := r.Header.Get("User-Agent")
+			switch {
+			case strings.Contains(ua, "WorkBuddy/") && strings.Contains(ua, "workbuddy-ai/"):
+				desktopCalls.Add(1)
+				if got := r.Header.Get("X-IDE-Type"); got != "WorkBuddy" {
+					t.Errorf("desktop /v3/config X-IDE-Type=%q want WorkBuddy", got)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"models": []map[string]any{
+					{"id": "kimi-k3.2-flash", "name": "Kimi", "credits": "x0.00", "maxAllowedSize": 1000000},
+					{"id": "kimi-k3.2-flash-paid", "name": "Kimi Paid", "credits": "x0.10", "maxAllowedSize": 1000000},
+					{"id": "desktop-only", "name": "Desktop Only", "credits": "x0.20"},
+				}}})
+			case strings.HasPrefix(ua, "CLI/"):
+				_ = json.NewEncoder(w).Encode(map[string]any{"models": []map[string]any{
+					{"id": "kimi-k3.2-flash", "credits": "x0.10"},
+					{"id": "cli-only", "credits": "x0.10"},
+				}})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"models": []map[string]any{
+					{"id": "kimi-k3.2-flash", "reasoning": map[string]any{"supportedEfforts": []any{"high"}}},
+				}})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := &provider.Client{
+		HTTP: &http.Client{Transport: rewriteHostsTransport{
+			hosts: map[string]*httptest.Server{
+				"www.codebuddy.ai":    srv,
+				"copilot.tencent.com": srv,
+			},
+		}},
+	}
+	got := NewLister().List(context.Background(), client, ListOptions{
+		BearerToken: "test-token",
+		Site:        "global",
+		BaseURL:     "https://www.codebuddy.ai",
+	})
+	if desktopCalls.Load() == 0 {
+		t.Fatal("global catalog never requested /v3/config with WorkBuddy desktop identity")
+	}
+	var kimiFree, kimiPaid *Model
+	ids := map[string]bool{}
+	for i := range got.Models {
+		ids[got.Models[i].ID] = true
+		switch got.Models[i].ID {
+		case "kimi-k3.2-flash-free":
+			kimiFree = &got.Models[i]
+		case "kimi-k3.2-flash":
+			kimiPaid = &got.Models[i]
+		}
+	}
+	if kimiFree == nil || kimiPaid == nil {
+		t.Fatalf("missing canonical kimi pair in catalog: %v", ids)
+	}
+	if kimiFree.Credits != "x0.00" || kimiFree.UpstreamID != "kimi-k3.2-flash" || kimiFree.CreditMultiplier == nil || *kimiFree.CreditMultiplier != 0 || kimiFree.Free == nil || !*kimiFree.Free {
+		t.Fatalf("kimi free variant should come from desktop x0.00 row: %+v", *kimiFree)
+	}
+	if kimiPaid.Credits != "x0.10" || kimiPaid.UpstreamID != "kimi-k3.2-flash-paid" || kimiPaid.Free == nil || *kimiPaid.Free {
+		t.Fatalf("normal kimi variant should map to raw -paid paid row: %+v", *kimiPaid)
+	}
+	for _, id := range []string{"console-only", "cli-only", "desktop-only"} {
+		if !ids[id] {
+			t.Fatalf("missing %s in merged catalog: %v", id, ids)
+		}
+	}
+	if ids["kimi-k3.2-flash-paid"] {
+		t.Fatalf("raw -paid variant must not be exposed: %v", ids)
+	}
+}
+
 func listDomesticViaHost(t *testing.T, srv *httptest.Server) ListResult {
 	t.Helper()
 	client := &provider.Client{
@@ -532,4 +620,90 @@ func TestMergeSupplementByPublicIDKeepsBaseRow(t *testing.T) {
 	if len(out) != 2 || modelRowID(out[1]) != "glm-5.0-turbo" {
 		t.Fatalf("want glm appended: %+v", out)
 	}
+}
+
+func TestToAdminModelsClassifiesFreeFromCreditsOnly(t *testing.T) {
+	out := ToAdminModels([]map[string]any{
+		{"id": "plain-zero", "credits": "0"},
+		{"id": "x-zero-credits", "credits": "x0.00 credits"},
+		{"id": "tricky-free", "credits": "x0.29 credits", "tags": []any{"free"}},
+		{"id": "no-credits-free", "tags": []any{"free"}},
+		{"id": "bad-credits", "credits": "Inf"},
+	}, "console")
+	byID := map[string]Model{}
+	for _, m := range out {
+		byID[m.ID] = m
+	}
+	free := byID["plain-zero"]
+	if free.CreditMultiplier == nil || *free.CreditMultiplier != 0 || free.Free == nil || !*free.Free {
+		t.Fatalf("no-suffix zero must be free: %+v", free)
+	}
+	xfree := byID["x-zero-credits"]
+	if xfree.Credits != "x0.00 credits" || xfree.Free == nil || !*xfree.Free || xfree.CreditMultiplier == nil || *xfree.CreditMultiplier != 0 {
+		t.Fatalf("x0.00 credits must be free: %+v", xfree)
+	}
+	tricky := byID["tricky-free"]
+	if tricky.Free == nil || *tricky.Free || tricky.CreditMultiplier == nil || *tricky.CreditMultiplier != 0.29 {
+		t.Fatalf("-free suffix with positive credits must be paid: %+v", tricky)
+	}
+	unknown := byID["no-credits-free"]
+	if unknown.Credits != "" || unknown.CreditMultiplier != nil || unknown.Free != nil {
+		t.Fatalf("missing credits must stay unknown: %+v", unknown)
+	}
+	bad := byID["bad-credits"]
+	if bad.Credits != "Inf" || bad.CreditMultiplier != nil || bad.Free != nil {
+		t.Fatalf("invalid credits must stay unknown while preserving raw credits: %+v", bad)
+	}
+	ids := FreeModelIDs(out)
+	if !slicesEqual(ids, []string{"plain-zero", "x-zero-credits"}) {
+		t.Fatalf("FreeModelIDs=%v want [plain-zero x-zero-credits]", ids)
+	}
+}
+
+func TestModelIsFreeAndFreeModelIDs(t *testing.T) {
+	trueVal := true
+	falseVal := false
+	zero := 0.0
+	paid := 0.29
+	tests := []struct {
+		name string
+		m    Model
+		want bool
+	}{
+		{name: "explicit free", m: Model{Free: &trueVal}, want: true},
+		{name: "explicit paid", m: Model{Free: &falseVal, CreditMultiplier: &paid}, want: false},
+		{name: "zero multiplier fallback", m: Model{CreditMultiplier: &zero}, want: true},
+		{name: "positive multiplier fallback", m: Model{CreditMultiplier: &paid}, want: false},
+		{name: "unknown", m: Model{}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.m.IsFree(); got != tt.want {
+				t.Fatalf("IsFree()=%v want %v", got, tt.want)
+			}
+		})
+	}
+	ids := FreeModelIDs([]Model{
+		{ID: "by-id", CreditMultiplier: &zero},
+		{ID: "paid-upstream", ModelID: "paid-upstream", CreditMultiplier: &paid},
+		{ID: "upstream-free", ModelID: "upstream-free", CreditMultiplier: &zero},
+	})
+	if !slicesEqual(ids, []string{"by-id", "upstream-free"}) {
+		t.Fatalf("FreeModelIDs=%v want [by-id upstream-free]", ids)
+	}
+	if empty := FreeModelIDs(nil); empty == nil || len(empty) != 0 {
+		t.Fatalf("FreeModelIDs(nil)=%#v want non-nil empty slice", empty)
+	}
+}
+
+func slicesEqual(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
 }

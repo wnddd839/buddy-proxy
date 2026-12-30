@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { Clock, FileText, RefreshCw, Sparkles } from 'lucide-react';
 import type {
   AccountSummary,
@@ -6,15 +6,18 @@ import type {
   CheckinLogEntry,
   CheckinMode,
   CheckinRule,
+  PoolCheckinResult,
 } from '@/types/api';
 import {
+  buildCheckinTimelinePoints,
+  checkin48hProgress,
+  groupCheckinTimelinePoints,
   inferCheckinMode,
-  parseHHMMToMinutes,
+  nextTimelineIndex,
   validateCheckinRules,
 } from '@/lib/domain';
 import {
-  formatMonthDayTime,
-  formatNextCheckin,
+  formatBeijingMonthDayTime,
   normalizeSite,
   proxyHost,
   siteLabel,
@@ -25,7 +28,6 @@ import { Button } from '@/components/ui/Button';
 import { Card, EmptyState, PageHeader, StatCard } from '@/components/ui/Card';
 import { ScopeNote } from '@/components/ui/ScopeNote';
 import { DirtySaveBar } from '@/components/ui/DirtySaveBar';
-import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { SlideDrawer } from '@/components/ui/SlideDrawer';
 import { StatusBadge } from '@/components/ui/StatusBadge';
 
@@ -34,12 +36,13 @@ interface CheckinPageProps {
   config: CheckinConfigPayload | null;
   loadError: string;
   onConfigSaved: (next: CheckinConfigPayload) => void;
+  onRefreshStatus?: () => Promise<void> | void;
 }
-
-type SiteFilter = '' | 'domestic' | 'global';
 
 interface DraftConfig {
   auto: boolean;
+  growthRedeem: boolean;
+  growthActivity: boolean;
   allowDirectFallback: boolean;
   checkinRetryMin: number;
   checkinRetryMax: number;
@@ -53,27 +56,24 @@ function normalizeRulesForAccounts(
   const byId = new Map<string, CheckinRule>();
   for (const r of existingRules) byId.set(r.accountId, r);
 
-  const accountIds = new Set(accounts.map((a) => a.id));
-  const merged: CheckinRule[] = accounts.map((a) => {
-    const r = byId.get(a.id);
-    if (!r) {
-      return { accountId: a.id, enabled: false, mode: 'human', start: '', end: '', offset: 0 };
-    }
-    return {
-      accountId: a.id,
-      enabled: !!r.enabled,
-      mode: inferCheckinMode(r),
-      start: r.start || '',
-      end: r.end || '',
-      offset: Number(r.offset || 0),
-    };
-  });
-
-  // 保留不在当前列表但原配置中存在的规则，避免意外丢失
-  for (const r of existingRules) {
-    if (!accountIds.has(r.accountId)) merged.push(r);
-  }
-  return merged;
+  // 自动签到只支持国内站；国际站账号不进入自动签到可勾选列表。
+  // 新加入的国内账号默认启用并自动保存，不需要用户再手动勾选。
+  return accounts
+    .filter((a) => normalizeSite(a.site) === 'domestic')
+    .map((a) => {
+      const r = byId.get(a.id);
+      if (!r) {
+        return { accountId: a.id, enabled: true, mode: 'human', start: '', end: '', offset: 0 };
+      }
+      return {
+        accountId: a.id,
+        enabled: !!r.enabled,
+        mode: inferCheckinMode(r),
+        start: r.start || '',
+        end: r.end || '',
+        offset: Number(r.offset || 0),
+      };
+    });
 }
 
 export function CheckinPage({
@@ -81,26 +81,31 @@ export function CheckinPage({
   config,
   loadError,
   onConfigSaved,
+  onRefreshStatus,
 }: CheckinPageProps) {
   const { showToast } = useToast();
-  const [siteFilter, setSiteFilter] = useState<SiteFilter>('');
   const [draft, setDraft] = useState<DraftConfig | null>(null);
   const [savedSnapshot, setSavedSnapshot] = useState('');
+  const savedSnapshotRef = useRef('');
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [justSaved, setJustSaved] = useState(false);
   const [presetValue, setPresetValue] = useState('');
+  const [checkinBusyId, setCheckinBusyId] = useState('');
 
   // 48h 审计日志抽屉
   const [logOpen, setLogOpen] = useState(false);
   const [logLoading, setLogLoading] = useState(false);
   const [logEntries, setLogEntries] = useState<CheckinLogEntry[]>([]);
+  const [logError, setLogError] = useState('');
 
   // 仅在首次加载或外部 config 变更且当前无未保存草稿时初始化草稿
   useEffect(() => {
     if (!config) return;
     const normalized: DraftConfig = {
       auto: !!config.auto,
+      growthRedeem: !!config.growthRedeem,
+      growthActivity: !!config.growthActivity,
       allowDirectFallback: !!config.allowDirectFallback,
       checkinRetryMin: config.checkinRetryMin ?? 10,
       checkinRetryMax: config.checkinRetryMax ?? 1,
@@ -109,10 +114,18 @@ export function CheckinPage({
     const snap = JSON.stringify(normalized);
     setDraft((prev) => {
       if (!prev) {
+        savedSnapshotRef.current = snap;
         setSavedSnapshot(snap);
         return normalized;
       }
-      // 如果账号列表变化，把新增账号补进草稿，但不覆盖用户正在编辑的规则
+      // 没有未保存修改时，跟随服务端配置刷新（例如新账号已被后端自动写入规则）；
+      // 有未保存修改时只把新账号补进草稿，不覆盖用户正在编辑的规则。
+      const clean = savedSnapshotRef.current !== '' && JSON.stringify(prev) === savedSnapshotRef.current;
+      if (clean) {
+        savedSnapshotRef.current = snap;
+        setSavedSnapshot(snap);
+        return normalized;
+      }
       const nextRules = normalizeRulesForAccounts(prev.rules, accounts);
       return { ...prev, rules: nextRules };
     });
@@ -123,17 +136,11 @@ export function CheckinPage({
     return JSON.stringify(draft) !== savedSnapshot;
   }, [draft, savedSnapshot]);
 
-  const siteById = useMemo(() => {
-    const m: Record<string, string> = {};
-    for (const a of accounts) m[a.id] = normalizeSite(a.site);
-    return m;
-  }, [accounts]);
-
-  // 当前站点过滤下的可见账号（列表与统计真正保持一致！）
-  const visibleAccounts = useMemo(() => {
-    if (!siteFilter) return accounts;
-    return accounts.filter((a) => normalizeSite(a.site) === siteFilter);
-  }, [accounts, siteFilter]);
+  // 自动签到仅覆盖国内站；所有账号都进入下方账号级手动签到区。
+  const domesticAccounts = useMemo(
+    () => accounts.filter((a) => normalizeSite(a.site) === 'domestic'),
+    [accounts],
+  );
 
   // 今日结果用已保存的规则统计，不随尚未保存的草稿变动。
   const summary = useMemo(() => {
@@ -141,85 +148,44 @@ export function CheckinPage({
     let done = 0;
     let none = 0;
     let failed = 0;
-    for (const a of visibleAccounts) {
+    for (const a of domesticAccounts) {
       if (!a.enabled || !scheduled.has(a.id)) continue;
       const st = a.checkinToday || 'none';
       if (st === 'done' || st === 'already') done++;
       else if (st === 'failed') failed++;
       else none++;
     }
-    const enabledRules = (draft?.rules || []).filter((r) => {
-      if (!r.enabled) return false;
-      if (!siteFilter) return true;
-      return siteById[r.accountId] === siteFilter;
-    }).length;
+    const enabledRules = (draft?.rules || []).filter((r) => r.enabled).length;
     return { done, none, failed, enabledRules };
-  }, [visibleAccounts, config, draft, siteFilter, siteById]);
+  }, [domesticAccounts, config, draft]);
 
   // 24h 时间轴分布点（优先用服务端 checkinNextAt，其次用草稿固定/窗口中心时刻）
   const timelinePoints = useMemo(() => {
-    const ruleById = new Map<string, CheckinRule>();
-    for (const r of draft?.rules || []) ruleById.set(r.accountId, r);
+    return buildCheckinTimelinePoints(domesticAccounts, draft?.rules || []);
+  }, [domesticAccounts, draft]);
+  const timelineGroups = useMemo(() => groupCheckinTimelinePoints(timelinePoints), [timelinePoints]);
+  const [activeTimelineMinute, setActiveTimelineMinute] = useState<number | null>(null);
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const focusOpenedRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (activeTimelineMinute == null) return;
+    const close = () => setActiveTimelineMinute(null);
+    window.addEventListener('click', close);
+    return () => window.removeEventListener('click', close);
+  }, [activeTimelineMinute]);
 
-    const points: Array<{
-      id: string;
-      label: string;
-      minute: number;
-      hhmm: string;
-      status: 'done' | 'failed' | 'pending';
-      detail: string;
-    }> = [];
-
-    for (const a of visibleAccounts) {
-      if (!a.enabled) continue;
-      const r = ruleById.get(a.id);
-      const st = a.checkinToday || 'none';
-      const status: 'done' | 'failed' | 'pending' =
-        st === 'done' || st === 'already' ? 'done' : st === 'failed' ? 'failed' : 'pending';
-
-      let minute: number | null = null;
-      let detail = '';
-
-      if (a.checkinNextAt) {
-        const d = new Date(a.checkinNextAt);
-        if (!Number.isNaN(d.getTime())) {
-          minute = d.getHours() * 60 + d.getMinutes();
-          detail = `下次 ${formatNextCheckin(a.checkinNextAt)}`;
-        }
-      }
-      if (minute == null && r?.enabled) {
-        const mode = inferCheckinMode(r);
-        if (mode === 'fixed') {
-          const m = parseHHMMToMinutes(r.start);
-          if (m != null) {
-            minute = Math.max(0, Math.min(1439, m + (r.offset || 0)));
-            detail = `固定 ${r.start}`;
-          }
-        } else if (mode === 'window') {
-          const s = parseHHMMToMinutes(r.start);
-          const e = parseHHMMToMinutes(r.end);
-          if (s != null && e != null && e > s) {
-            minute = Math.round((s + e) / 2);
-            detail = `窗口 ${r.start}–${r.end}`;
-          }
-        }
-      }
-
-      if (minute != null) {
-        const hh = String(Math.floor(minute / 60)).padStart(2, '0');
-        const mm = String(minute % 60).padStart(2, '0');
-        points.push({
-          id: a.id,
-          label: a.label || a.id,
-          minute,
-          hhmm: `${hh}:${mm}`,
-          status,
-          detail,
-        });
-      }
+  const handleTimelineKeyDown = (ev: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      setActiveTimelineMinute(null);
+      return;
     }
-    return points.sort((x, y) => x.minute - y.minute);
-  }, [visibleAccounts, draft]);
+    const next = nextTimelineIndex(index, timelineGroups.length, ev.key);
+    if (next == null) return;
+    ev.preventDefault();
+    const buttons = timelineRef.current?.querySelectorAll<HTMLButtonElement>('[data-timeline-dot]');
+    buttons?.[next]?.focus();
+  };
 
   const updateRule = (accountId: string, patch: Partial<CheckinRule>) => {
     setJustSaved(false);
@@ -234,7 +200,7 @@ export function CheckinPage({
   };
 
   const setAllVisibleEnabled = (enabled: boolean) => {
-    const targetIds = new Set(visibleAccounts.map((a) => a.id));
+    const targetIds = new Set(domesticAccounts.map((a) => a.id));
     setJustSaved(false);
     setDraft((prev) => {
       if (!prev) return prev;
@@ -248,13 +214,13 @@ export function CheckinPage({
   const applyPreset = (v: string) => {
     setPresetValue('');
     if (!v || !draft) return;
-    const targetIds = visibleAccounts.map((a) => a.id);
+    const targetIds = domesticAccounts.map((a) => a.id);
     if (!targetIds.length) {
-      showToast('当前范围没有账号', 'error');
+      showToast('还没有国内站账号', 'error');
       return;
     }
     const targetSet = new Set(targetIds);
-    const scopeLabel = siteFilter ? siteLabel(siteFilter) : '全部';
+    const scopeLabel = '国内站';
 
     if (v === 'spread') {
       const winStart = 8 * 60;
@@ -325,6 +291,7 @@ export function CheckinPage({
         body: JSON.stringify(draft),
       });
       const nextSnap = JSON.stringify(draft);
+      savedSnapshotRef.current = nextSnap;
       setSavedSnapshot(nextSnap);
       setJustSaved(true);
       onConfigSaved({ ...draft, ok: true });
@@ -340,14 +307,46 @@ export function CheckinPage({
 
   const handleReset = () => {
     if (!savedSnapshot) return;
+    savedSnapshotRef.current = savedSnapshot;
     setDraft(JSON.parse(savedSnapshot) as DraftConfig);
     setSaveError('');
     setJustSaved(false);
   };
 
+  const handleSingleCheckin = async (account: AccountSummary) => {
+    if (checkinBusyId) return;
+    setCheckinBusyId(account.id);
+    try {
+      const data = await apiRequest<PoolCheckinResult>('/direct-admin/api/codebuddy/checkin', {
+        method: 'POST',
+        body: JSON.stringify({ accountId: account.id }),
+      });
+      const item = (data.results || [])[0];
+      const name = item?.label || account.label || account.id || '账号';
+      if (item) {
+        const msg = !item.supported
+          ? item.message || '不支持签到'
+          : item.ok
+            ? item.alreadyCheckedIn
+              ? '今日已签到'
+              : item.message || `签到成功 +${item.rewardCredits || 0} 积分`
+            : item.message || '签到失败';
+        showToast(`${name}：${msg}`, item.ok ? 'success' : 'error');
+      } else {
+        showToast(data.note || '未返回签到结果', data.ok ? 'success' : 'error');
+      }
+      await onRefreshStatus?.();
+    } catch (e: unknown) {
+      showToast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setCheckinBusyId('');
+    }
+  };
+
   const openLogDrawer = async () => {
     setLogOpen(true);
     setLogLoading(true);
+    setLogError('');
     try {
       const data = await apiRequest<{ entries?: CheckinLogEntry[] }>('/direct-admin/api/checkin-log');
       const sorted = (data.entries || [])
@@ -355,7 +354,9 @@ export function CheckinPage({
         .sort((x, y) => (y.ranAt || y.at || 0) - (x.ranAt || x.at || 0));
       setLogEntries(sorted);
     } catch (e: unknown) {
-      showToast(e instanceof Error ? e.message : String(e), 'error');
+      const msg = e instanceof Error ? e.message : String(e);
+      setLogError(msg);
+      showToast(msg, 'error');
     } finally {
       setLogLoading(false);
     }
@@ -393,7 +394,7 @@ export function CheckinPage({
     <div id="tab-checkin" className="ds-page-enter space-y-5">
       <PageHeader
         title="自动签到与错峰调度"
-        subtitle="统一按北京时间执行；启动不补签，错过等次日。范围过滤同步作用于统计、时间轴与下方列表，保存时始终持久化两站全部规则。"
+        subtitle="自动签到仅覆盖国内站账号；新加入的国内账号会自动启用并保存规则，启动不补签、错过等次日。国际站账号不会自动加入自动签到，所有账号都可以在下方按账号手动签到。"
         actions={
           <>
             <span
@@ -431,22 +432,15 @@ export function CheckinPage({
 
       <ScopeNote>
         口径：统计按北京时间自然日；「规则数」是本地草稿，不是已生效配置；
-        保存始终包含两站全部规则，范围过滤只影响统计与批量操作。
-            </ScopeNote>
+        自动签到只覆盖国内站账号，国际站账号不会自动加入；保存只持久化国内站规则；所有账号都可在下方按账号手动签到。
+      </ScopeNote>
 
-      {/* 范围切换 + 4 格统计 */}
+      {/* 范围说明 + 4 格统计 */}
       <div className="flex items-center justify-between flex-wrap gap-3">
-        <SegmentedControl<SiteFilter>
-          id="checkinSiteSeg"
-          ariaLabel="签到统计范围"
-          value={siteFilter}
-          onChange={setSiteFilter}
-          options={[
-            { value: '', label: '全部站点', dataAttrs: { 'data-cksite': '' } },
-            { value: 'domestic', label: '国内站', dataAttrs: { 'data-cksite': 'domestic' } },
-            { value: 'global', label: '国际站', dataAttrs: { 'data-cksite': 'global' } },
-          ]}
-        />
+        <div className="flex items-center gap-2 text-xs text-[var(--fg-2)] flex-wrap">
+          <StatusBadge tone="info">自动签到 · 国内站</StatusBadge>
+          <span>新加入的国内账号会自动勾选并保存；国际站账号不会自动加入自动签到。</span>
+        </div>
         {draft?.auto && totalEnabledDraft === 0 && (
           <StatusBadge tone="warn">
             ⚠ 总开关已开启但尚未勾选任何账号，当前不会自动签到
@@ -486,15 +480,15 @@ export function CheckinPage({
               24 小时错峰分布预览（北京时间）
             </div>
             <div className="text-xs text-[var(--fg-3)] mt-0.5">
-              展示已有预定时刻或固定/窗口排程的账号分布，悬停查看账号详情，一眼避免整点扎堆。
+              展示已有预定时刻或固定/窗口排程的账号分布；悬停、键盘聚焦或点击查看账号详情，同一分钟已聚合避免重叠。
             </div>
           </div>
           <span className="text-[11px] ds-mono text-[var(--fg-3)]">
-            已映射 {timelinePoints.length} 个时刻点
+            已映射 {timelinePoints.length} 个时刻点 · {timelineGroups.length} 个时间点
           </span>
         </div>
 
-        <div className="relative pt-6 pb-2 px-1">
+        <div className="relative pt-6 pb-2 px-3" ref={timelineRef}>
           <div className="h-2.5 w-full rounded-full bg-[var(--surface-2)] relative border border-[var(--border)]">
             {/* 08:00 - 23:00 建议活跃区 */}
             <div
@@ -505,31 +499,87 @@ export function CheckinPage({
                 background: 'var(--info-bg)',
               }}
             />
-            {timelinePoints.map((pt) => {
-              const pct = (pt.minute / 1440) * 100;
+            {timelineGroups.map((group, index) => {
+              const pct = (group.minute / 1440) * 100;
               const dotBg =
-                pt.status === 'done'
+                group.status === 'done'
                   ? 'var(--ok)'
-                  : pt.status === 'failed'
+                  : group.status === 'failed'
                     ? 'var(--err)'
                     : 'var(--info)';
+              const open = activeTimelineMinute === group.minute;
+              const tipId = `timeline-tip-${group.minute}`;
+              const tipAlign = pct <= 40 ? 'left-0' : pct >= 60 ? 'right-0' : 'left-1/2 -translate-x-1/2';
+              const summary = group.points
+                .map((pt) => `${pt.label} · ${pt.hhmm} (${pt.detail})`)
+                .join('；');
               return (
                 <div
-                  key={pt.id}
-                  className="group absolute top-1/2 -translate-y-1/2 -translate-x-1/2 cursor-pointer"
+                  key={group.minute}
+                  className="group absolute top-1/2 -translate-y-1/2 -translate-x-1/2"
                   style={{ left: `${pct}%` }}
                 >
+                  <button
+                    type="button"
+                    data-timeline-dot={group.minute}
+                    aria-label={`${group.hhmm}，${group.points.length} 个账号：${summary}`}
+                    aria-expanded={open}
+                    aria-controls={tipId}
+                    title={`${group.hhmm} · ${group.points.map((pt) => pt.label).join('、')}`}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      // 桌面端点击顺序是 focus → click：用 ref 消费这次 focus 的开合，
+                      // 避免刚打开就被 toggle 关掉；触屏/再次点击同一圆点则正常切换。
+                      if (focusOpenedRef.current === group.minute) {
+                        focusOpenedRef.current = null;
+                        setActiveTimelineMinute(group.minute);
+                      } else {
+                        setActiveTimelineMinute((cur) =>
+                          cur === group.minute ? null : group.minute,
+                        );
+                      }
+                    }}
+                    onFocusCapture={() => {
+                      focusOpenedRef.current = group.minute;
+                    }}
+                    onFocus={() => setActiveTimelineMinute(group.minute)}
+                    onBlur={() => {
+                      if (focusOpenedRef.current === group.minute) focusOpenedRef.current = null;
+                      setActiveTimelineMinute((cur) => (cur === group.minute ? null : cur));
+                    }}
+                    onKeyDown={(ev) => handleTimelineKeyDown(ev, index)}
+                    className="relative block w-6 h-6 p-0 rounded-full border-0 bg-transparent cursor-pointer touch-manipulation focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--info)]"
+                  >
+                    <span
+                      className="block w-3.5 h-3.5 mx-auto rounded-full border-2 border-[var(--surface)] transition-transform group-hover:scale-125"
+                      style={{ background: dotBg }}
+                    />
+                    {group.points.length > 1 && (
+                      <span className="absolute -right-1 -top-1 min-w-4 h-4 px-0.5 rounded-full bg-[var(--info)] text-[var(--on-accent,white)] text-[9px] leading-4 text-center ds-mono pointer-events-none">
+                        {group.points.length}
+                      </span>
+                    )}
+                  </button>
                   <div
-                    className="w-3.5 h-3.5 rounded-full border-2 border-[var(--surface)] transition-transform group-hover:scale-125"
-                    style={{ background: dotBg }}
-                  />
-                  <div className="hidden group-hover:block absolute bottom-5 left-1/2 -translate-x-1/2 whitespace-nowrap px-2.5 py-1 text-[11px] ds-mono rounded-[var(--radius-sm)] bg-[var(--surface)] border border-[var(--border-strong)] shadow-[var(--shadow-lg)] text-[var(--fg)] z-20">
-                    {pt.label} · {pt.hhmm} ({pt.detail})
+                    id={tipId}
+                    role="tooltip"
+                    className={`${open ? 'block' : 'hidden group-hover:block group-focus-within:block'} absolute bottom-7 ${tipAlign} max-w-[min(12rem,50vw)] whitespace-normal break-words px-2.5 py-1 text-[11px] ds-mono rounded-[var(--radius-sm)] bg-[var(--surface)] border border-[var(--border-strong)] shadow-[var(--shadow-lg)] text-[var(--fg)] z-20 pointer-events-none`}
+                  >
+                    {group.points.map((pt) => (
+                      <div key={pt.id}>
+                        {pt.label} · {pt.hhmm} ({pt.detail})
+                      </div>
+                    ))}
                   </div>
                 </div>
               );
             })}
           </div>
+          {!timelineGroups.length && (
+            <div className="mt-3 text-xs text-[var(--fg-3)]">
+              当前没有可展示的签到时刻（需已启用账号且存在固定/窗口排程或下次签到时间）。
+            </div>
+          )}
           <div className="flex justify-between text-[10px] ds-mono text-[var(--fg-3)] mt-2">
             <span>00:00</span>
             <span>06:00</span>
@@ -539,6 +589,55 @@ export function CheckinPage({
           </div>
         </div>
       </Card>
+
+      {/* 成长中心自动任务（与自动签到总开关相互独立） */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <Card className="p-4 flex items-start justify-between gap-3">
+          <div>
+            <div className="text-xs font-medium text-[var(--fg)]">自动兑换成长奖励</div>
+            <div className="text-[11px] text-[var(--fg-3)] mt-0.5 leading-relaxed">
+              开启：每天为池内每个账号兑换上游标记为可领的连签档位，已锁的档位跳过，因此重复运行不会重复写。国内版与国际版均可用。
+            </div>
+          </div>
+          <select
+            id="checkinGrowthRedeem"
+            aria-label="自动兑换成长奖励"
+            disabled={!draft || saving}
+            value={draft?.growthRedeem ? 'on' : 'off'}
+            onChange={(e) => {
+              setJustSaved(false);
+              setDraft((p) => (p ? { ...p, growthRedeem: e.target.value === 'on' } : p));
+            }}
+            className="ds-select px-2.5 py-1.5 text-xs shrink-0"
+          >
+            <option value="off">关闭</option>
+            <option value="on">开启</option>
+          </select>
+        </Card>
+
+        <Card className="p-4 flex items-start justify-between gap-3">
+          <div>
+            <div className="text-xs font-medium text-[var(--fg)]">自动点亮「今日活跃」</div>
+            <div className="text-[11px] text-[var(--fg-3)] mt-0.5 leading-relaxed">
+              开启：每天通过控制台会话为池内每个账号发一条简短对话，点亮「今日活跃」。这会消耗少量积分；今日已活跃的账号不会发。国内版与国际版均可用。
+            </div>
+          </div>
+          <select
+            id="checkinGrowthActivity"
+            aria-label="自动点亮今日活跃"
+            disabled={!draft || saving}
+            value={draft?.growthActivity ? 'on' : 'off'}
+            onChange={(e) => {
+              setJustSaved(false);
+              setDraft((p) => (p ? { ...p, growthActivity: e.target.value === 'on' } : p));
+            }}
+            className="ds-select px-2.5 py-1.5 text-xs shrink-0"
+          >
+            <option value="off">关闭</option>
+            <option value="on">开启</option>
+          </select>
+        </Card>
+      </div>
 
       {/* 全局策略 3 卡片 */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
@@ -630,7 +729,7 @@ export function CheckinPage({
         <div className="px-4 py-3 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2.5 bg-[var(--surface-2)]/50">
           <div className="text-sm font-medium text-[var(--fg)] flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-[var(--fg-2)]" />
-            逐账号排程规则（{visibleAccounts.length}）
+            国内站自动签到排程（{domesticAccounts.length}）
           </div>
           <div className="flex items-center gap-2 flex-wrap">
             <Button
@@ -673,15 +772,15 @@ export function CheckinPage({
         </div>
 
         <div id="checkinRules" className="divide-y divide-[var(--border)]">
-          {!visibleAccounts.length ? (
+          {!domesticAccounts.length ? (
             <div className="p-6">
               <EmptyState
-                title={accounts.length ? '当前站点过滤下没有账号' : '账号池还没有账号'}
-                description="先去「账号池与授权」添加账号，即可在此配置每账号独立的自动签到排程。"
+                title="账号池还没有国内站账号"
+                description="自动签到仅覆盖国内站账号；去「账号池与授权」添加国内账号后会自动启用并保存规则。国际站账号不会自动加入，仍可在下方按账号手动签到。"
               />
             </div>
           ) : (
-            visibleAccounts.map((a) => {
+            domesticAccounts.map((a) => {
               const r = ruleMap.get(a.id) || {
                 accountId: a.id,
                 enabled: false,
@@ -788,11 +887,67 @@ export function CheckinPage({
         </div>
       </Card>
 
+      {/* 账号级手动签到：所有账号都可逐个签到；国际站只是不会自动加入上方排程 */}
+      <Card className="p-4 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-medium text-[var(--fg)] m-0">账号级手动签到</h2>
+            <p className="text-xs text-[var(--fg-3)] mt-1 m-0 leading-relaxed">
+              所有账号（国内站/国际站）都支持逐个手动签到，每次点击只签当前账号；国际站账号只是不会自动加入上方的自动签到排程。
+            </p>
+          </div>
+          <StatusBadge tone="neutral">手动签到 · {accounts.length} 个账号</StatusBadge>
+        </div>
+        {!accounts.length ? (
+          <div className="text-xs text-[var(--fg-3)]">账号池里还没有账号。</div>
+        ) : (
+          <div className="divide-y divide-[var(--border)]">
+            {accounts.map((a) => {
+              const st = a.checkinToday || 'none';
+              const done = st === 'done' || st === 'already';
+              const failed = st === 'failed';
+              const progress = checkin48hProgress(a.checkinCount48h);
+              return (
+                <div
+                  key={a.id}
+                  data-id={a.id}
+                  className="checkin-manual-row py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+                >
+                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                    <span className="font-medium text-[var(--fg)]">{a.label || a.id}</span>
+                    <StatusBadge tone="neutral">{siteLabel(a.site)}</StatusBadge>
+                    <StatusBadge tone={done ? 'ok' : failed ? 'err' : 'neutral'}>
+                      {done ? '今日已签' : failed ? '今日失败' : '今日未签'}
+                    </StatusBadge>
+                    <span
+                      className="text-[11px] ds-mono text-[var(--fg-3)]"
+                      title={progress.title}
+                    >
+                      48h {progress.text}
+                    </span>
+                    {!a.enabled && <StatusBadge tone="neutral">已禁用</StatusBadge>}
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    loading={checkinBusyId === a.id}
+                    disabled={!!checkinBusyId || saving || !a.enabled}
+                    onClick={() => handleSingleCheckin(a)}
+                  >
+                    立即签到
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Card>
+
       <DirtySaveBar
         visible={isDirty}
         saving={saving}
         message="自动签到配置有未保存的更改"
-        subMessage="保存将同时持久化国内与国际两站规则并立即生效"
+        subMessage="保存将持久化国内站自动签到规则并立即生效"
         onReset={handleReset}
         onSave={handleSave}
       />
@@ -816,7 +971,7 @@ export function CheckinPage({
             <table className="w-full text-left border-collapse text-xs" aria-label="签到明细">
               <thead>
                 <tr className="border-b border-[var(--border)] bg-[var(--surface-2)] text-[11px] uppercase tracking-wider text-[var(--fg-3)]">
-                  <th className="py-2 px-3 font-medium">时间</th>
+                  <th className="py-2 px-3 font-medium">时间（北京时间）</th>
                   <th className="py-2 px-3 font-medium">账号</th>
                   <th className="py-2 px-3 font-medium">结果</th>
                   <th className="py-2 px-3 font-medium">积分</th>
@@ -831,6 +986,12 @@ export function CheckinPage({
                       正在加载审计日志…
                     </td>
                   </tr>
+                ) : logError ? (
+                  <tr>
+                    <td colSpan={6} className="py-8 text-center text-[var(--err)]">
+                      审计日志加载失败：{logError}（可点击右上角「刷新日志」重试）
+                    </td>
+                  </tr>
                 ) : !logEntries.length ? (
                   <tr>
                     <td colSpan={6} className="py-8 text-center text-[var(--fg-3)]">
@@ -841,7 +1002,7 @@ export function CheckinPage({
                   logEntries.map((e, idx) => (
                     <tr key={idx}>
                       <td className="py-2 px-3 ds-mono text-[var(--fg-2)] whitespace-nowrap">
-                        {formatMonthDayTime(e.ranAt || e.at)}
+                        {formatBeijingMonthDayTime(e.ranAt || e.at)}
                       </td>
                       <td className="py-2 px-3 text-[var(--fg)]">
                         {nameById[e.accountId || ''] || e.accountId || '—'}

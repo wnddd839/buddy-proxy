@@ -1,5 +1,6 @@
-import React, { useEffect } from 'react';
+import React, { useId } from 'react';
 import { X } from 'lucide-react';
+import { useDialogFocus } from './useDialogFocus';
 
 interface ModalProps {
   open: boolean;
@@ -22,14 +23,10 @@ export function Modal({
   maxWidth = 'max-w-xl',
   children,
 }: ModalProps) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  const autoTitleId = useId();
+  const resolvedTitleId = titleId || `modal-title-${autoTitleId}`;
+  const resolvedDescId = subtitle ? `modal-subtitle-${autoTitleId}` : undefined;
+  const dialogRef = useDialogFocus(open, onClose);
 
   if (!open) return null;
 
@@ -42,18 +39,21 @@ export function Modal({
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
-        aria-labelledby={titleId}
-        className={`w-full ${maxWidth} max-h-[calc(88vh/var(--ui-zoom,1))] flex flex-col bg-[var(--surface)] border border-[var(--border-strong)] rounded-[var(--radius)] shadow-[var(--shadow-lg)] overflow-hidden ds-page-enter`}
+        aria-labelledby={resolvedTitleId}
+        aria-describedby={resolvedDescId}
+        className={`w-full ${maxWidth} max-h-[calc(88vh/var(--ui-zoom,1))] flex flex-col bg-[var(--surface)] border border-[var(--border-strong)] rounded-[var(--radius)] shadow-[var(--shadow-lg)] overflow-hidden ds-page-enter focus:outline-none`}
       >
         <div className="px-5 py-4 border-b border-[var(--border)] flex items-start justify-between gap-4">
           <div className="min-w-0">
-            <h3 id={titleId} className="ds-heading text-lg text-[var(--fg)] m-0">
+            <h3 id={resolvedTitleId} className="ds-heading text-lg text-[var(--fg)] m-0 break-words">
               {title}
             </h3>
             {subtitle && (
-              <p className="text-xs text-[var(--fg-3)] mt-1 leading-relaxed">{subtitle}</p>
+              <p id={resolvedDescId} className="text-xs text-[var(--fg-3)] mt-1 leading-relaxed">{subtitle}</p>
             )}
           </div>
           <button

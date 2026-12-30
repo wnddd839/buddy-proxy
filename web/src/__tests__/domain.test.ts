@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  annotateModelList,
   computeExpirySummary,
   computeModelAvailability,
   isAutoFamilyModel,
+  isModelFree,
   mergeModelLists,
+  modelFreeSites,
+  modelPriceBadges,
   normalizeModelName,
   stripModelSitePrefix,
   resolveLocalDateList,
@@ -14,7 +18,7 @@ import {
   validateModelRoutes,
 } from '@/lib/domain';
 import { formatCompactNumber, safeHttpUrl } from '@/lib/format';
-import type { AccountSummary, CreditPackage } from '@/types/api';
+import type { AccountSummary, CreditPackage, ModelItem } from '@/types/api';
 
 describe('summarizeConcurrency', () => {
   it('accepts /api/status numeric summary without throwing', () => {
@@ -172,4 +176,198 @@ describe('mergeModelLists and validators', () => {
     expect(isAutoFamilyModel('auto-max')).toBe(true);
   });
 
+});
+
+describe('model site pricing helpers', () => {
+  it('mergeModelLists keeps different cross-site pricing without overwriting', () => {
+    const merged = mergeModelLists(
+      {
+        models: [
+          {
+            modelId: 'deepseek-v4.1-flash',
+            credits: 'x0.11 credits',
+            creditMultiplier: 0.11,
+            free: false,
+          },
+          {
+            modelId: 'both-free',
+            credits: 'x0.00 credits',
+            creditMultiplier: 0,
+            free: true,
+          },
+        ],
+      },
+      {
+        models: [
+          {
+            modelId: 'deepseek-v4.1-flash',
+            credits: 'x0.00 credits',
+            creditMultiplier: 0,
+            free: true,
+          },
+          {
+            modelId: 'both-free',
+            credits: 'x0.00 credits',
+            creditMultiplier: 0,
+            free: true,
+          },
+        ],
+      },
+    );
+
+    const flash = merged.find((m) => m.modelId === 'deepseek-v4.1-flash')!;
+    expect(flash.sites).toEqual(['domestic', 'global']);
+    expect(flash.sitePricing?.domestic).toEqual({
+      credits: 'x0.11 credits',
+      creditMultiplier: 0.11,
+      free: false,
+    });
+    expect(flash.sitePricing?.global).toEqual({
+      credits: 'x0.00 credits',
+      creditMultiplier: 0,
+      free: true,
+    });
+    expect(modelFreeSites(flash)).toEqual(['global']);
+    expect(isModelFree(flash)).toBe(true);
+    expect(modelPriceBadges(flash)).toEqual(['国内 0.11x', '国际 免费']);
+
+    const bothFree = merged.find((m) => m.modelId === 'both-free')!;
+    expect(modelFreeSites(bothFree)).toEqual(['domestic', 'global']);
+    expect(isModelFree(bothFree)).toBe(true);
+    expect(modelPriceBadges(bothFree)).toEqual(['免费']);
+  });
+
+  it('render single-site badges and annotateModelList records site pricing', () => {
+    const annotatedPaid = annotateModelList(
+      [
+        {
+          modelId: 'paid-domestic',
+          credits: 'x0.11 credits',
+          creditMultiplier: 0.11,
+          free: false,
+        },
+      ],
+      'domestic',
+    );
+    expect(annotatedPaid[0].sites).toEqual(['domestic']);
+    expect(annotatedPaid[0].sitePricing?.domestic).toEqual({
+      credits: 'x0.11 credits',
+      creditMultiplier: 0.11,
+      free: false,
+    });
+    expect(modelFreeSites(annotatedPaid[0])).toEqual([]);
+    expect(isModelFree(annotatedPaid[0])).toBe(false);
+    expect(modelPriceBadges(annotatedPaid[0])).toEqual(['0.11x']);
+
+    // 无后缀的零倍率：free 缺省时回退 creditMultiplier === 0。
+    const annotatedFree = annotateModelList(
+      [{ modelId: 'kimi-k3', credits: 'x0.00 credits', creditMultiplier: 0 }],
+      'global',
+    );
+    expect(annotatedFree[0].sites).toEqual(['global']);
+    expect(annotatedFree[0].sitePricing?.global).toEqual({
+      credits: 'x0.00 credits',
+      creditMultiplier: 0,
+    });
+    expect(modelFreeSites(annotatedFree[0])).toEqual(['global']);
+    expect(isModelFree(annotatedFree[0])).toBe(true);
+    expect(modelPriceBadges(annotatedFree[0])).toEqual(['免费']);
+  });
+
+  it('treats -free suffix and tags as non-pricing and honors explicit free', () => {
+    const suffixedPaid: ModelItem = {
+      modelId: 'hy4flash-free',
+      credits: 'x0.50 credits',
+      creditMultiplier: 0.5,
+      free: false,
+      tags: ['badge:限时免费'],
+      sites: ['domestic'],
+    };
+    expect(modelFreeSites(suffixedPaid)).toEqual([]);
+    expect(isModelFree(suffixedPaid)).toBe(false);
+    expect(modelPriceBadges(suffixedPaid)).toEqual(['0.5x']);
+
+    const explicitFalseZero: ModelItem = {
+      modelId: 'explicit-false',
+      creditMultiplier: 0,
+      free: false,
+      sites: ['domestic'],
+    };
+    expect(modelFreeSites(explicitFalseZero)).toEqual([]);
+    expect(isModelFree(explicitFalseZero)).toBe(false);
+    expect(modelPriceBadges(explicitFalseZero)).toEqual([]);
+
+    const explicitTruePaid: ModelItem = {
+      modelId: 'explicit-true',
+      creditMultiplier: 0.11,
+      free: true,
+      sites: ['domestic'],
+    };
+    expect(modelFreeSites(explicitTruePaid)).toEqual(['domestic']);
+    expect(isModelFree(explicitTruePaid)).toBe(true);
+    expect(modelPriceBadges(explicitTruePaid)).toEqual(['免费']);
+  });
+
+  it('never parses credits text and emits no badge for unknown pricing', () => {
+    const textOnly: ModelItem = {
+      modelId: 'text-only',
+      credits: 'x0.00 credits',
+      sites: ['domestic'],
+    };
+    expect(modelFreeSites(textOnly)).toEqual([]);
+    expect(isModelFree(textOnly)).toBe(false);
+    expect(modelPriceBadges(textOnly)).toEqual([]);
+
+    const trickyText: ModelItem = {
+      modelId: 'tricky',
+      credits: '0 credits',
+      tags: ['badge:限时免费'],
+      sites: ['domestic'],
+    };
+    expect(modelFreeSites(trickyText)).toEqual([]);
+    expect(isModelFree(trickyText)).toBe(false);
+    expect(modelPriceBadges(trickyText)).toEqual([]);
+
+    const unknown: ModelItem = {
+      modelId: 'unknown',
+      sites: ['domestic', 'global'],
+      sitePricing: { domestic: {}, global: {} },
+    };
+    expect(modelFreeSites(unknown)).toEqual([]);
+    expect(isModelFree(unknown)).toBe(false);
+    expect(modelPriceBadges(unknown)).toEqual([]);
+  });
+
+  it('uses the single known side when the other side of a multi-site model has unknown pricing', () => {
+    const mixedUnknown: ModelItem = {
+      modelId: 'auto',
+      sites: ['domestic', 'global'],
+      sitePricing: { domestic: {}, global: { credits: 'x0.15', creditMultiplier: 0.15, free: false } },
+    };
+    expect(modelFreeSites(mixedUnknown)).toEqual([]);
+    expect(isModelFree(mixedUnknown)).toBe(false);
+    expect(modelPriceBadges(mixedUnknown)).toEqual(['0.15x']);
+
+    const mixedFree: ModelItem = {
+      modelId: 'auto-free-global',
+      sites: ['domestic', 'global'],
+      sitePricing: { domestic: {}, global: { credits: 'x0.00', creditMultiplier: 0, free: true } },
+    };
+    expect(modelFreeSites(mixedFree)).toEqual(['global']);
+    expect(isModelFree(mixedFree)).toBe(true);
+    expect(modelPriceBadges(mixedFree)).toEqual(['免费']);
+  });
+
+  it('uses fallbackSite only for legacy items without site metadata', () => {
+    const legacyFree: ModelItem = { modelId: 'legacy-free', free: true };
+    expect(modelFreeSites(legacyFree, 'domestic')).toEqual(['domestic']);
+    expect(isModelFree(legacyFree, 'domestic')).toBe(true);
+    expect(isModelFree(legacyFree)).toBe(true);
+    expect(modelPriceBadges(legacyFree, 'domestic')).toEqual(['免费']);
+
+    const legacyUnknown: ModelItem = { modelId: 'legacy-unknown' };
+    expect(modelFreeSites(legacyUnknown, 'global')).toEqual([]);
+    expect(isModelFree(legacyUnknown, 'global')).toBe(false);
+    expect(modelPriceBadges(legacyUnknown, 'global')).toEqual([]);
+  });
 });

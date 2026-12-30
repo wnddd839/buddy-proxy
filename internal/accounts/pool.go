@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/atomicwrite"
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
 	"github.com/wnddd839/codebuddy-proxy/internal/egress"
+	"github.com/wnddd839/codebuddy-proxy/internal/profile"
 	"github.com/wnddd839/codebuddy-proxy/internal/strutil"
 )
 
@@ -30,6 +32,18 @@ var (
 	ErrNoCredentials      = errors.New("CodeBuddy account has no credentials")
 	ErrAccountCoolingDown = errors.New("CodeBuddy account is cooling down")
 	ErrQuotaBelowFloor    = errors.New("CodeBuddy account is below the quota floor")
+	// ErrProfileIdentityMismatch reports that a fetched profile belongs to a
+	// different uid than the account it would be written to.
+	ErrProfileIdentityMismatch = errors.New("profile uid does not match account identity")
+	// ErrProfileStale reports that ApplyProfile received an older snapshot than
+	// the cached profile; the call is a no-op and the cache stays untouched.
+	ErrProfileStale = errors.New("profile snapshot is older than cached profile")
+)
+
+// 持久化 IO 间接化，便于并发竞态测试编排精确的读写交错（默认仍走真实文件）。
+var (
+	poolReadFile  = os.ReadFile
+	poolWriteFile = atomicwrite.Write
 )
 
 // CooldownUntil 的两种来源。见 Account.CooldownSource。
@@ -107,6 +121,15 @@ type AuthStatus struct {
 	AuthMode     string `json:"authMode,omitempty"`
 }
 
+// IdentityGuard records the outcome of WorkBuddy identity verification for
+// an account. DriftFields only contains field names (never raw values).
+type IdentityGuard struct {
+	VerifiedAt  int64    `json:"verifiedAt,omitempty"`
+	DriftAt     int64    `json:"driftAt,omitempty"`
+	DriftFields []string `json:"driftFields,omitempty"`
+	LastError   string   `json:"lastError,omitempty"`
+}
+
 type Account struct {
 	ID                  string `json:"id"`
 	Provider            string `json:"provider"`
@@ -126,22 +149,26 @@ type Account struct {
 	Transport           string `json:"transport"`
 	// Proxy 是该账号的专用出口（空 = 直连）。形如 socks5h://user:pass@host:port。
 	// 绑死后不随请求漂移：同号换 IP 比同 IP 多号更容易触发风控。
-	Proxy           string     `json:"proxy,omitempty"`
-	AuthType        string     `json:"authType"`
-	APIKey          string     `json:"apiKey,omitempty"`
-	BearerToken     string     `json:"bearerToken,omitempty"`
-	RefreshToken    string     `json:"refreshToken,omitempty"`
-	TokenExpiresAt  int64      `json:"tokenExpiresAt,omitempty"`
-	CredentialHash  string     `json:"credentialHash,omitempty"`
-	AuthStatus      AuthStatus `json:"authStatus"`
-	CreatedAt       int64      `json:"createdAt"`
-	UpdatedAt       int64      `json:"updatedAt"`
-	LastUsedAt      int64      `json:"lastUsedAt,omitempty"`
-	LastSelectedAt  int64      `json:"lastSelectedAt,omitempty"`
-	SuccessRequests int64      `json:"successRequests"`
-	FailedRequests  int64      `json:"failedRequests"`
-	LastError       string     `json:"lastError,omitempty"`
-	CooldownUntil   int64      `json:"cooldownUntil,omitempty"`
+	Proxy          string     `json:"proxy,omitempty"`
+	AuthType       string     `json:"authType"`
+	APIKey         string     `json:"apiKey,omitempty"`
+	BearerToken    string     `json:"bearerToken,omitempty"`
+	RefreshToken   string     `json:"refreshToken,omitempty"`
+	TokenExpiresAt int64      `json:"tokenExpiresAt,omitempty"`
+	CredentialHash string     `json:"credentialHash,omitempty"`
+	AuthStatus     AuthStatus `json:"authStatus"`
+	// Profile is the sanitized cached WorkBuddy profile (no raw tokens or
+	// sensitive identifiers). Nil means never fetched.
+	Profile         *profile.Profile `json:"profile,omitempty"`
+	IdentityGuard   IdentityGuard    `json:"identityGuard,omitempty"`
+	CreatedAt       int64            `json:"createdAt"`
+	UpdatedAt       int64            `json:"updatedAt"`
+	LastUsedAt      int64            `json:"lastUsedAt,omitempty"`
+	LastSelectedAt  int64            `json:"lastSelectedAt,omitempty"`
+	SuccessRequests int64            `json:"successRequests"`
+	FailedRequests  int64            `json:"failedRequests"`
+	LastError       string           `json:"lastError,omitempty"`
+	CooldownUntil   int64            `json:"cooldownUntil,omitempty"`
 	// CooldownSource 记录冷却的来由，决定它能不能自动解除：
 	//   quota    —— 上游额度耗尽，冷却到 QuotaResetAt；余额恢复就成了脏数据，必须清掉。
 	//   upstream —— 请求被上游限流，只能靠一次成功请求（MarkResult ok）解除。
@@ -173,11 +200,15 @@ type Store struct {
 }
 
 type Selection struct {
-	Source           string
-	Account          Account
-	Index            int
+	Source  string
+	Account Account
+	Index   int
+	// Store is deprecated and intentionally left zero: Select no longer
+	// deep-copies the whole pool for every selection. Callers needing a snapshot
+	// should call Pool.Read/View.
 	Store            Store
 	BypassedCooldown bool // 全部账号冷却时降级选最快恢复者
+	FreeModel        bool // 本次请求是 0 credit 免费模型（豁免 quota 保护）
 	Model            string
 	ModelRateLimited bool
 	RequestID        string
@@ -247,6 +278,7 @@ const (
 	SkipQuotaFloor    = "quota_floor"
 	SkipQuotaBlocked  = "quota_blocked"
 	SkipCoolingDown   = "cooldown"
+	SkipIdentityDrift = "identity_drift"
 )
 
 // SelectionEvent 是一次选号（成功或失败都记，失败时 Chosen 为空）。
@@ -285,11 +317,14 @@ type Pool struct {
 	path     string
 
 	// mu 保护内存态；persistMu 与写盘串行，避免并发 rename 冲突。
-	mu       sync.RWMutex
-	mem      Store
-	loaded   bool
-	dirty    bool
-	dirReady bool
+	mu     sync.RWMutex
+	mem    Store
+	loaded bool
+	// gen 在每次内存态变更时递增；persistedGen 是最近一次成功落盘覆盖到的 gen。
+	// dirty 由 gen > persistedGen 推导，避免「旧快照写盘却把 dirty 清掉」。
+	gen          uint64
+	persistedGen uint64
+	dirReady     bool
 
 	persistMu sync.Mutex
 	wakeCh    chan struct{}
@@ -343,6 +378,8 @@ func cloneAccount(a Account) Account {
 	a.AuthStatus.LoggedIn = cloneBoolPtr(a.AuthStatus.LoggedIn)
 	a.ModelCooldowns = maps.Clone(a.ModelCooldowns)
 	a.QuotaRemaining = cloneFloatPtr(a.QuotaRemaining)
+	a.Profile = profile.Clone(a.Profile)
+	a.IdentityGuard.DriftFields = append([]string(nil), a.IdentityGuard.DriftFields...)
 	return a
 }
 
@@ -389,18 +426,69 @@ func (p *Pool) Read() (Store, error) {
 	return cloneStore(p.mem), nil
 }
 
+// CloneAccount returns a deep copy of account (pointer/map fields detached),
+// for callers that need to retain an account read through View/ForEachAccount.
+func CloneAccount(account Account) Account { return cloneAccount(account) }
+
+// View invokes fn with a read-only view of the current in-memory store while
+// the pool read lock is held. Unlike Read it does not deep-copy the store,
+// which makes it suitable for read-only scans (summaries, filters, existence
+// checks) on hot paths.
+//
+// Contract: fn must not mutate the store/accounts, retain the slices/maps/
+// pointers it observes after returning (use CloneAccount), perform blocking
+// I/O, or call any Pool method (that would deadlock on the held lock).
+func (p *Pool) View(fn func(Store)) error {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	if p.loaded {
+		defer p.mu.RUnlock()
+		if fn != nil {
+			fn(p.mem)
+		}
+		return nil
+	}
+	p.mu.RUnlock()
+	// First use lazily loads from disk; ensureLoadedLocked requires the write lock.
+	p.mu.Lock()
+	if err := p.ensureLoadedLocked(); err != nil {
+		p.mu.Unlock()
+		return err
+	}
+	p.mu.Unlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if fn != nil {
+		fn(p.mem)
+	}
+	return nil
+}
+
+// ForEachAccount walks accounts with the same read-only/no-retain contract as
+// View, without copying the whole store. Return false from fn to stop early.
+func (p *Pool) ForEachAccount(fn func(Account) bool) error {
+	if fn == nil {
+		return nil
+	}
+	return p.View(func(store Store) {
+		for _, account := range store.Accounts {
+			if !fn(account) {
+				return
+			}
+		}
+	})
+}
+
 func (p *Pool) Write(store Store) (Store, error) {
 	normalized := NormalizeStore(store)
 	p.mu.Lock()
 	p.mem = cloneStore(normalized)
 	p.loaded = true
-	p.dirty = false
-	snap := cloneStore(p.mem)
+	p.gen++
 	p.mu.Unlock()
-	if err := p.writeDisk(snap); err != nil {
-		p.mu.Lock()
-		p.dirty = true
-		p.mu.Unlock()
+	if err := p.persist(false); err != nil {
 		p.kickFlush()
 		return Store{}, err
 	}
@@ -417,12 +505,13 @@ func (p *Pool) ensureLoadedLocked() error {
 	}
 	p.mem = store
 	p.loaded = true
-	p.dirty = false
+	p.gen = 0
+	p.persistedGen = 0
 	return nil
 }
 
 func (p *Pool) readDisk() (Store, error) {
-	data, err := os.ReadFile(p.path)
+	data, err := poolReadFile(p.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return EmptyStore(), nil
 	}
@@ -436,9 +525,8 @@ func (p *Pool) readDisk() (Store, error) {
 	return NormalizeStore(raw), nil
 }
 
-func (p *Pool) writeDisk(store Store) error {
-	p.persistMu.Lock()
-	defer p.persistMu.Unlock()
+// writeDiskLocked 写盘；调用方必须持有 persistMu，保证写入顺序与 p.path 一致。
+func (p *Pool) writeDiskLocked(store Store) error {
 	if !p.dirReady {
 		if err := os.MkdirAll(filepath.Dir(p.path), 0o700); err != nil {
 			return err
@@ -450,11 +538,11 @@ func (p *Pool) writeDisk(store Store) error {
 		return err
 	}
 	payload = append(payload, '\n')
-	return atomicwrite.Write(p.path, payload, 0o600)
+	return poolWriteFile(p.path, payload, 0o600)
 }
 
 func (p *Pool) markDirtyLocked() {
-	p.dirty = true
+	p.gen++
 	p.kickFlush()
 }
 
@@ -465,38 +553,111 @@ func (p *Pool) kickFlush() {
 	}
 }
 
-func (p *Pool) Flush() error {
+// persist 串行化所有写盘，并在持锁后重新读取最新内存快照，
+// 保证旧快照永远不会晚于新快照落盘。merge=true 用于 Flush：
+// 吸收磁盘上本进程未持有的账号，但绝不把本进程已删除的账号合并回来。
+func (p *Pool) persist(merge bool) error {
+	p.persistMu.Lock()
+	defer p.persistMu.Unlock()
+
 	p.mu.Lock()
 	if err := p.ensureLoadedLocked(); err != nil {
 		p.mu.Unlock()
 		return err
 	}
-	if !p.dirty {
+	if p.gen <= p.persistedGen {
 		p.mu.Unlock()
 		return nil
 	}
 	snap := cloneStore(p.mem)
-	p.dirty = false
+	snapGen := p.gen
 	p.mu.Unlock()
 
-	disk, err := p.readDisk()
+	var (
+		disk     Store
+		diskRead bool
+	)
 	merged := snap
-	if err == nil {
-		merged = mergeByID(disk, snap)
+	if merge {
+		if d, err := p.readDisk(); err == nil {
+			disk, diskRead = d, true
+			merged = mergeByID(disk, snap)
+		}
 	}
-
-	if err := p.writeDisk(merged); err != nil {
-		p.mu.Lock()
-		p.dirty = true
-		p.mu.Unlock()
+	if err := p.writeDiskLocked(merged); err != nil {
 		return err
 	}
+
 	p.mu.Lock()
-	p.mem = mergeByID(merged, p.mem)
-	p.loaded = true
+	if snapGen > p.persistedGen {
+		p.persistedGen = snapGen
+	}
+	if diskRead {
+		// 只吸收快照里本来就没有的磁盘独有账号；快照里存在但内存已删除的账号
+		// 不能被 mergeByID 复活。
+		snapIDs := make(map[string]struct{}, len(snap.Accounts))
+		for _, acc := range snap.Accounts {
+			snapIDs[acc.ID] = struct{}{}
+		}
+		index := make(map[string]struct{}, len(p.mem.Accounts))
+		for _, acc := range p.mem.Accounts {
+			index[acc.ID] = struct{}{}
+		}
+		for _, acc := range disk.Accounts {
+			if acc.ID == "" || !HasCredentials(acc) {
+				continue
+			}
+			if _, existed := snapIDs[acc.ID]; existed {
+				continue
+			}
+			if _, exists := index[acc.ID]; exists {
+				continue
+			}
+			index[acc.ID] = struct{}{}
+			p.mem.Accounts = append(p.mem.Accounts, cloneAccount(acc))
+		}
+		p.loaded = true
+	}
 	p.mu.Unlock()
 	return nil
 }
+
+// persistSnapshot writes a previously captured snapshot without cloning the
+// whole store again. If a newer in-memory generation exists by the time the
+// persist lock is acquired, it falls back to the latest state so an older
+// snapshot can never overwrite newer updates.
+func (p *Pool) persistSnapshot(snap Store, snapGen uint64) error {
+	if snapGen == 0 {
+		return nil
+	}
+	p.persistMu.Lock()
+	defer p.persistMu.Unlock()
+	p.mu.Lock()
+	if err := p.ensureLoadedLocked(); err != nil {
+		p.mu.Unlock()
+		return err
+	}
+	if p.gen <= p.persistedGen {
+		p.mu.Unlock()
+		return nil
+	}
+	if p.gen != snapGen {
+		snap = cloneStore(p.mem)
+		snapGen = p.gen
+	}
+	p.mu.Unlock()
+	if err := p.writeDiskLocked(snap); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	if snapGen > p.persistedGen {
+		p.persistedGen = snapGen
+	}
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *Pool) Flush() error { return p.persist(true) }
 
 func (p *Pool) Close() error {
 	var err error
@@ -626,7 +787,7 @@ func NormalizeAccount(raw Account, now int64) Account {
 	}
 	label := strutil.Compact(raw.Label)
 	if label == "" {
-		label = strutil.First(auth.UserName, auth.UserID, "CodeBuddy "+id[:min(6, len(id))])
+		label = strutil.First(SanitizeIdentityValue(auth.UserName), SanitizeIdentityValue(auth.UserID), "CodeBuddy "+id[:min(6, len(id))])
 	}
 	enabled := raw.Enabled
 	if !raw.enabledSet && raw.ID == "" && raw.CreatedAt == 0 {
@@ -644,6 +805,11 @@ func NormalizeAccount(raw Account, now int64) Account {
 	proxy := strings.TrimSpace(raw.Proxy)
 
 	expiresAt := raw.TokenExpiresAt
+	enterpriseID := profile.NormalizeEnterpriseID(strutil.Compact(raw.EnterpriseID))
+	tenantID := profile.NormalizeEnterpriseID(strutil.Compact(raw.TenantID))
+	if tenantID == "" {
+		tenantID = enterpriseID
+	}
 	account := Account{
 		ID:                   id,
 		Provider:             "codebuddy",
@@ -656,8 +822,8 @@ func NormalizeAccount(raw Account, now int64) Account {
 		APIEndpoint:          strings.TrimRight(strutil.Compact(raw.APIEndpoint), "/"),
 		ChatCompletionsPath:  strutil.Compact(raw.ChatCompletionsPath),
 		Domain:               strutil.Compact(raw.Domain),
-		EnterpriseID:         strutil.Compact(raw.EnterpriseID),
-		TenantID:             strutil.First(strutil.Compact(raw.TenantID), strutil.Compact(raw.EnterpriseID)),
+		EnterpriseID:         enterpriseID,
+		TenantID:             tenantID,
 		DepartmentFullName:   strutil.Compact(raw.DepartmentFullName),
 		Transport:            transport,
 		Proxy:                proxy,
@@ -668,6 +834,8 @@ func NormalizeAccount(raw Account, now int64) Account {
 		TokenExpiresAt:       expiresAt,
 		CredentialHash:       credHash,
 		AuthStatus:           auth,
+		Profile:              profile.Normalize(raw.Profile),
+		IdentityGuard:        normalizeIdentityGuard(raw.IdentityGuard),
 		CreatedAt:            created,
 		UpdatedAt:            updated,
 		LastUsedAt:           raw.LastUsedAt,
@@ -707,6 +875,99 @@ func CreateAccount(raw Account) Account {
 
 func HasCredentials(account Account) bool {
 	return strutil.Compact(account.BearerToken) != "" || strutil.Compact(account.APIKey) != ""
+}
+
+// AccountEffectiveUserID returns the authoritative WorkBuddy uid for the
+// account: Profile.UID wins when present, otherwise the legacy
+// authStatus.UserID is used as a fallback.
+func AccountEffectiveUserID(account Account) string {
+	if account.Profile != nil {
+		if uid := strings.TrimSpace(account.Profile.UID); uid != "" {
+			return uid
+		}
+	}
+	return strings.TrimSpace(account.AuthStatus.UserID)
+}
+
+// ProfileIdentityDriftFields compares a locally bound account identity with a
+// freshly fetched profile and returns the safe field names that conflict.
+// Empty/unknown values on either side never count as drift. The field order
+// is stable: uid, type, enterpriseId, departmentFullName, idp.
+func ProfileIdentityDriftFields(account Account, fetched profile.Profile) []string {
+	var fields []string
+	localUID := ""
+	if account.Profile != nil {
+		localUID = strings.TrimSpace(account.Profile.UID)
+	}
+	if localUID == "" {
+		if legacy := strings.TrimSpace(account.AuthStatus.UserID); profile.IsWorkBuddyUID(legacy) {
+			localUID = legacy
+		}
+	}
+	freshUID := strings.TrimSpace(fetched.UID)
+	if localUID != "" && freshUID != "" && localUID != freshUID {
+		fields = append(fields, "uid")
+	}
+	localType := ""
+	if account.Profile != nil {
+		localType = strings.ToLower(strings.TrimSpace(strutil.First(account.Profile.AccountType, account.Profile.Type)))
+	}
+	freshType := strings.ToLower(strings.TrimSpace(strutil.First(fetched.AccountType, fetched.Type)))
+	if localType != "" && freshType != "" && localType != freshType {
+		fields = append(fields, "type")
+	}
+	localEnt := ""
+	if account.Profile != nil {
+		localEnt = profile.NormalizeEnterpriseID(account.Profile.EnterpriseID)
+	}
+	if localEnt == "" {
+		localEnt = profile.NormalizeEnterpriseID(account.EnterpriseID)
+	}
+	freshEnt := profile.NormalizeEnterpriseID(fetched.EnterpriseID)
+	if localEnt != "" && freshEnt != "" && localEnt != freshEnt {
+		fields = append(fields, "enterpriseId")
+	}
+	localDept := ""
+	if account.Profile != nil {
+		localDept = strings.TrimSpace(account.Profile.DepartmentFullName)
+	}
+	if localDept == "" {
+		localDept = strings.TrimSpace(account.DepartmentFullName)
+	}
+	freshDept := strings.TrimSpace(fetched.DepartmentFullName)
+	if localDept != "" && freshDept != "" && localDept != freshDept {
+		fields = append(fields, "departmentFullName")
+	}
+	localIDP := ""
+	if account.Profile != nil {
+		localIDP = strings.TrimSpace(account.Profile.IDP)
+	}
+	freshIDP := strings.TrimSpace(fetched.IDP)
+	if localIDP != "" && freshIDP != "" && !strings.EqualFold(localIDP, freshIDP) {
+		fields = append(fields, "idp")
+	}
+	return fields
+}
+
+var allowedIdentityDriftFields = []string{"uid", "type", "enterpriseId", "departmentFullName", "idp"}
+
+func normalizeIdentityGuard(g IdentityGuard) IdentityGuard {
+	out := IdentityGuard{VerifiedAt: g.VerifiedAt, DriftAt: g.DriftAt, LastError: strutil.Truncate(g.LastError, 300)}
+	if g.DriftAt > 0 {
+		seen := map[string]bool{}
+		for _, f := range g.DriftFields {
+			seen[strings.TrimSpace(f)] = true
+		}
+		for _, name := range allowedIdentityDriftFields {
+			if seen[name] {
+				out.DriftFields = append(out.DriftFields, name)
+			}
+		}
+		if len(out.DriftFields) == 0 {
+			out.DriftFields = []string{"identity"}
+		}
+	}
+	return out
 }
 
 func cloneFloatPtr(v *float64) *float64 {
@@ -771,8 +1032,18 @@ func quotaBlockedFloor(account Account, nowMillis int64, floor float64) bool {
 }
 
 func unavailableUntil(account Account, nowMillis int64, model string) int64 {
-	until := max(account.CooldownUntil, account.ModelCooldowns[model])
-	if QuotaBlocked(account, nowMillis) {
+	return unavailableUntilForModel(account, nowMillis, model, false)
+}
+
+// unavailableUntilForModel 与 unavailableUntil 相同，但免费模型忽略 quota 来源
+// 冷却与额度耗尽阻塞（上游/模型级冷却仍然生效）。
+func unavailableUntilForModel(account Account, nowMillis int64, model string, freeModel bool) int64 {
+	cooldown := account.CooldownUntil
+	if freeModel && account.CooldownSource == CooldownSourceQuota {
+		cooldown = 0
+	}
+	until := max(cooldown, account.ModelCooldowns[model])
+	if !freeModel && QuotaBlocked(account, nowMillis) {
 		until = max(until, account.QuotaResetAt)
 	}
 	return until
@@ -789,13 +1060,22 @@ func unavailableUntil(account Account, nowMillis int64, model string) int64 {
 // 注意：这里不包含 Select 的「全冷却兜底」——那个兜底只在确实无号时降级，
 // 不属于「有可用候选」的语义。
 func UsableForModel(account Account, nowMillis int64, model string, floor float64) bool {
+	return UsableForModelEx(account, nowMillis, model, floor, false)
+}
+
+// UsableForModelEx 是 UsableForModel 的免费模型感知版本：freeModel=true 时
+// 忽略积分下限、额度耗尽阻塞与 quota 来源冷却保护。
+func UsableForModelEx(account Account, nowMillis int64, model string, floor float64, freeModel bool) bool {
 	if !account.Enabled || !HasCredentials(account) {
 		return false
 	}
-	if QuotaBelowFloor(account, nowMillis, floor) {
+	if account.IdentityGuard.DriftAt > 0 {
 		return false
 	}
-	return unavailableUntil(account, nowMillis, model) <= nowMillis
+	if !freeModel && QuotaBelowFloor(account, nowMillis, floor) {
+		return false
+	}
+	return unavailableUntilForModel(account, nowMillis, model, freeModel) <= nowMillis
 }
 
 // deductQuotaLocked 按上游实际扣费扣减余额并累计记账。
@@ -937,10 +1217,10 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 			if opts.Site != "" && config.NormalizeSite(account.Site) != config.NormalizeSite(opts.Site) {
 				return Selection{}, fmt.Errorf("CodeBuddy account site mismatch: account=%s, configured=%s", account.Site, config.NormalizeSite(opts.Site))
 			}
-			if QuotaBelowFloor(account, now, floor) {
+			if !opts.FreeModel && QuotaBelowFloor(account, now, floor) {
 				return Selection{}, fmt.Errorf("%w: %s", ErrQuotaBelowFloor, opts.AccountID)
 			}
-			if opts.CheckCooldown && unavailableUntil(account, now, opts.Model) > now {
+			if opts.CheckCooldown && unavailableUntilForModel(account, now, opts.Model, opts.FreeModel) > now {
 				return Selection{}, fmt.Errorf("%w: %s", ErrAccountCoolingDown, opts.AccountID)
 			}
 			store.Accounts[i].LastSelectedAt = now
@@ -958,7 +1238,7 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 				Chosen:     store.Accounts[i].ID,
 				Source:     SelSourcePin,
 			})
-			return Selection{Source: "pool", Account: cloneAccount(store.Accounts[i]), Index: i, Store: cloneStore(store), Model: opts.Model, RequestID: opts.RequestID}, nil
+			return Selection{Source: "pool", Account: cloneAccount(store.Accounts[i]), Index: i, FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
 		}
 		return Selection{}, fmt.Errorf("%w: %s", ErrAccountNotFound, opts.AccountID)
 	}
@@ -974,7 +1254,7 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 		exclude[id] = struct{}{}
 	}
 	if opts.PreferQuota {
-		if sel, ok := p.pickHighestQuotaLocked(&store, now, opts.Site, opts.Model, opts.RequestID, exclude); ok {
+		if sel, ok := p.pickHighestQuotaLocked(&store, now, opts.Site, opts.Model, opts.RequestID, exclude, opts.FreeModel); ok {
 			p.mem = store
 			p.markDirtyLocked()
 			return sel, nil
@@ -1018,6 +1298,10 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 			skipped[SkipExcluded]++
 			continue
 		}
+		if account.IdentityGuard.DriftAt > 0 {
+			skipped[SkipIdentityDrift]++
+			continue
+		}
 		// 上游已明确限制该模型：不能借「全冷却降级」提前再打一次上游，
 		// 只记录解除时刻，供调用方返回 Retry-After。
 		if until := account.ModelCooldowns[opts.Model]; until > now {
@@ -1033,15 +1317,15 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 		// 这类号成为「全冷却兜底」候选的唯一后果就是白打一次上游换 429，
 		// 更糟的是它一旦侥幸成功（免费模型）就会触发 clearQuotaCache，
 		// 把「额度耗尽」这个事实抹掉。
-		if QuotaBelowFloor(account, now, floor) {
+		if !opts.FreeModel && QuotaBelowFloor(account, now, floor) {
 			skipped[SkipQuotaFloor]++
 			continue
 		}
-		if QuotaBlocked(account, now) {
+		if !opts.FreeModel && QuotaBlocked(account, now) {
 			skipped[SkipQuotaBlocked]++
 			continue
 		}
-		if blockedUntil := unavailableUntil(account, now, opts.Model); blockedUntil > now {
+		if blockedUntil := unavailableUntilForModel(account, now, opts.Model, opts.FreeModel); blockedUntil > now {
 			if blockedUntil > 0 && (fallbackIdx < 0 || blockedUntil < fallbackUntil) {
 				fallbackIdx = idx
 				fallbackUntil = blockedUntil
@@ -1054,7 +1338,7 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 		p.mem = store
 		p.markDirtyLocked()
 		p.emitSelection(SelectionEvent{RequestID: opts.RequestID, Site: opts.Site, Model: opts.Model, Candidates: candidates, Examined: examined, Chosen: store.Accounts[idx].ID, Skipped: cloneCounts(skipped), Source: SelSourceRotation})
-		return Selection{Source: "pool", Account: cloneAccount(store.Accounts[idx]), Index: idx, Store: cloneStore(store), Model: opts.Model, RequestID: opts.RequestID}, nil
+		return Selection{Source: "pool", Account: cloneAccount(store.Accounts[idx]), Index: idx, FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
 	}
 	// 全部候选都只是「这个模型」在限流窗口内 ⇒ 不降级、明确报错。
 	if modelResetAt > 0 && fallbackIdx < 0 {
@@ -1080,8 +1364,8 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 			Source:           "pool",
 			Account:          cloneAccount(store.Accounts[fallbackIdx]),
 			Index:            fallbackIdx,
-			Store:            cloneStore(store),
 			BypassedCooldown: true,
+			FreeModel:        opts.FreeModel,
 			Model:            opts.Model,
 			RequestID:        opts.RequestID,
 		}, nil
@@ -1145,7 +1429,7 @@ func quotaScore(account Account) (float64, bool) {
 	return *account.QuotaRemaining, true
 }
 
-func (p *Pool) pickHighestQuotaLocked(store *Store, now int64, site, model, requestID string, exclude map[string]struct{}) (Selection, bool) {
+func (p *Pool) pickHighestQuotaLocked(store *Store, now int64, site, model, requestID string, exclude map[string]struct{}, freeModel bool) (Selection, bool) {
 	floor := p.QuotaFloor()
 	bestIdx := -1
 	var bestRemaining float64
@@ -1160,7 +1444,13 @@ func (p *Pool) pickHighestQuotaLocked(store *Store, now int64, site, model, requ
 		if _, skip := exclude[account.ID]; skip {
 			continue
 		}
-		if QuotaBelowFloor(account, now, floor) || unavailableUntil(account, now, model) > now {
+		if account.IdentityGuard.DriftAt > 0 {
+			continue
+		}
+		if !freeModel && QuotaBelowFloor(account, now, floor) {
+			continue
+		}
+		if unavailableUntilForModel(account, now, model, freeModel) > now {
 			continue
 		}
 		remaining, ok := quotaScore(account)
@@ -1189,7 +1479,7 @@ func (p *Pool) pickHighestQuotaLocked(store *Store, now int64, site, model, requ
 	})
 	return Selection{
 		Source: "pool", Account: cloneAccount(store.Accounts[bestIdx]),
-		Index: bestIdx, Store: cloneStore(*store), Model: model,
+		Index: bestIdx, FreeModel: freeModel, Model: model,
 		RequestID: requestID,
 	}, true
 }
@@ -1202,6 +1492,9 @@ type SelectOptions struct {
 	Model         string
 	RequestID     string // 代理请求 ID，透传进 Selection 供额度对账
 	CheckCooldown bool   // 会话软钉号检查冷却；显式固定账号仍可直接请求。
+	// FreeModel 表示本次请求使用不计费（0 credit）的免费模型：不应用积分下限、
+	// 额度耗尽阻塞与 quota 来源冷却保护，但仍尊重普通/模型级上游冷却。
+	FreeModel bool
 }
 
 // InCooldown reports whether the account is temporarily excluded from pool rotation.
@@ -1239,8 +1532,15 @@ func (p *Pool) MarkResult(selection Selection, ok bool, errMsg string, cooldown 
 		if ok {
 			p.mem.Accounts[i].SuccessRequests++
 			p.mem.Accounts[i].LastError = ""
-			p.mem.Accounts[i].CooldownUntil = 0
-			p.mem.Accounts[i].CooldownSource = ""
+			// 只有免费模型请求（selection.FreeModel）且 credit<=0 的成功不能证明
+			// 额度冷却已恢复；保留 quota 来源冷却，避免免费请求把付费模型的积分
+			// 保护清掉。付费模型缺失 billing credit（credit=0）仍按原逻辑清除。
+			preserveQuotaCooldown := selection.FreeModel && credit <= 0 &&
+				p.mem.Accounts[i].CooldownSource == CooldownSourceQuota
+			if !preserveQuotaCooldown {
+				p.mem.Accounts[i].CooldownUntil = 0
+				p.mem.Accounts[i].CooldownSource = ""
+			}
 			p.mem.Accounts[i].ModelCooldowns = maps.Clone(p.mem.Accounts[i].ModelCooldowns)
 			delete(p.mem.Accounts[i].ModelCooldowns, selection.Model)
 			// 全冷却降级打成功且原本是「额度耗尽阻塞」快照时，说明旧快照已过期，清空它；
@@ -1402,7 +1702,24 @@ func (p *Pool) Upsert(account Account) (Account, Store, error) {
 		p.mu.Unlock()
 		return Account{}, Store{}, err
 	}
-	store := p.mem
+	saved := upsertAccountInStore(&p.mem, normalized)
+	p.gen++
+	snap := cloneStore(p.mem)
+	p.mu.Unlock()
+	if err := p.persist(false); err != nil {
+		p.kickFlush()
+		return Account{}, Store{}, err
+	}
+	for _, item := range snap.Accounts {
+		if item.ID == saved.ID {
+			return item, cloneStore(snap), nil
+		}
+	}
+	return saved, cloneStore(snap), nil
+}
+
+// upsertAccountInStore applies Upsert's matching/merge rules to store.
+func upsertAccountInStore(store *Store, normalized Account) Account {
 	replaced := false
 	for i, existing := range store.Accounts {
 		if existing.ID == normalized.ID ||
@@ -1429,6 +1746,14 @@ func (p *Pool) Upsert(account Account) (Account, Store, error) {
 			if strings.TrimSpace(normalized.Proxy) == "" {
 				normalized.Proxy = existing.Proxy
 			}
+			// Re-importing a credential snapshot must not erase the cached safe
+			// profile; only an explicit profile payload replaces it.
+			if normalized.Profile == nil {
+				normalized.Profile = profile.Clone(existing.Profile)
+			}
+			if normalized.IdentityGuard.DriftAt == 0 && normalized.IdentityGuard.VerifiedAt == 0 && normalized.IdentityGuard.LastError == "" {
+				normalized.IdentityGuard = normalizeIdentityGuard(existing.IdentityGuard)
+			}
 			store.Accounts[i] = normalized
 			replaced = true
 			break
@@ -1437,23 +1762,96 @@ func (p *Pool) Upsert(account Account) (Account, Store, error) {
 	if !replaced {
 		store.Accounts = append(store.Accounts, normalized)
 	}
-	store = NormalizeStore(store)
-	p.mem = store
-	p.dirty = false
-	snap := cloneStore(store)
-	p.mu.Unlock()
-	if err := p.writeDisk(snap); err != nil {
-		p.mu.Lock()
-		p.dirty = true
-		p.mu.Unlock()
-		return Account{}, Store{}, err
-	}
-	for _, item := range snap.Accounts {
+	*store = NormalizeStore(*store)
+	for _, item := range store.Accounts {
 		if item.ID == normalized.ID {
-			return item, cloneStore(snap), nil
+			return item
 		}
 	}
-	return normalized, cloneStore(snap), nil
+	return normalized
+}
+
+// AccountBatch is a transactional workspace for applying several account
+// writes under a single pool lock. Successful operations accumulate in memory
+// and EditAccounts persists them with one disk write. Callbacks passed to
+// EditAccounts must not call Pool methods (the pool lock is already held).
+type AccountBatch struct {
+	store   *Store
+	changed bool
+}
+
+// Upsert applies the same validation, normalization and matching rules as
+// Pool.Upsert against the batch's working store.
+func (b *AccountBatch) Upsert(account Account) (Account, error) {
+	if !HasCredentials(account) {
+		return Account{}, ErrNoCredentials
+	}
+	if _, err := egress.Parse(account.Proxy); err != nil {
+		return Account{}, err
+	}
+	normalized := CreateAccount(account)
+	saved := upsertAccountInStore(b.store, normalized)
+	b.changed = true
+	return cloneAccount(saved), nil
+}
+
+// UpdateAccount applies a local field update with the same semantics as
+// Pool.UpdateAccount (latest account under lock, credentials required).
+func (b *AccountBatch) UpdateAccount(id string, update func(Account) Account) (Account, error) {
+	for i := range b.store.Accounts {
+		if b.store.Accounts[i].ID != id {
+			continue
+		}
+		prevTotal := b.store.Accounts[i].quotaSpentTotal
+		account := update(cloneAccount(b.store.Accounts[i]))
+		if !HasCredentials(account) {
+			return Account{}, ErrNoCredentials
+		}
+		account.ID = id
+		account.UpdatedAt = time.Now().UnixMilli()
+		if account.quotaSpentTotal == 0 {
+			account.quotaSpentTotal = prevTotal
+		}
+		b.store.Accounts[i] = account
+		*b.store = NormalizeStore(*b.store)
+		b.changed = true
+		return cloneAccount(account), nil
+	}
+	return Account{}, fmt.Errorf("%w: %s", ErrAccountNotFound, id)
+}
+
+// EditAccounts runs fn while holding the pool lock and persists all successful
+// writes as a single atomic transaction. Per-operation validation errors are
+// returned by AccountBatch methods and do not abort the batch; an error from fn
+// rolls the whole batch back (nothing is committed or written).
+func (p *Pool) EditAccounts(fn func(*AccountBatch) error) (Store, error) {
+	p.mu.Lock()
+	if err := p.ensureLoadedLocked(); err != nil {
+		p.mu.Unlock()
+		return Store{}, err
+	}
+	working := cloneStore(p.mem)
+	batch := &AccountBatch{store: &working}
+	if fn != nil {
+		if err := fn(batch); err != nil {
+			p.mu.Unlock()
+			return Store{}, err
+		}
+	}
+	if !batch.changed {
+		out := cloneStore(p.mem)
+		p.mu.Unlock()
+		return out, nil
+	}
+	p.mem = working
+	p.gen++
+	snap := cloneStore(p.mem)
+	p.mu.Unlock()
+	if err := p.persist(false); err != nil {
+		p.kickFlush()
+		return Store{}, err
+	}
+	return snap, nil
 }
 
 func (p *Pool) Delete(id string) (Store, error) {
@@ -1480,13 +1878,11 @@ func (p *Pool) Delete(id string) (Store, error) {
 	store.Accounts = next
 	store = NormalizeStore(store)
 	p.mem = store
-	p.dirty = false
+	p.gen++
 	snap := cloneStore(store)
 	p.mu.Unlock()
-	if err := p.writeDisk(snap); err != nil {
-		p.mu.Lock()
-		p.dirty = true
-		p.mu.Unlock()
+	if err := p.persist(false); err != nil {
+		p.kickFlush()
 		return Store{}, err
 	}
 	return cloneStore(snap), nil
@@ -1505,13 +1901,11 @@ func (p *Pool) SetEnabled(id string, enabled bool) (Account, Store, error) {
 		p.mem.Accounts[i].Enabled = enabled
 		p.mem.Accounts[i].UpdatedAt = time.Now().UnixMilli()
 		acc := cloneAccount(p.mem.Accounts[i])
-		p.dirty = false
+		p.gen++
 		snap := cloneStore(p.mem)
 		p.mu.Unlock()
-		if err := p.writeDisk(snap); err != nil {
-			p.mu.Lock()
-			p.dirty = true
-			p.mu.Unlock()
+		if err := p.persist(false); err != nil {
+			p.kickFlush()
 			return Account{}, Store{}, err
 		}
 		return acc, cloneStore(snap), nil
@@ -1569,13 +1963,11 @@ func (p *Pool) AssignProxies(proxies map[string]string) (Account, Store, error) 
 		p.mu.Unlock()
 		return Account{}, out, fmt.Errorf("%w: %s", ErrAccountNotFound, "no matching account")
 	}
-	p.dirty = false
+	p.gen++
 	snap := cloneStore(p.mem)
 	p.mu.Unlock()
-	if err := p.writeDisk(snap); err != nil {
-		p.mu.Lock()
-		p.dirty = true
-		p.mu.Unlock()
+	if err := p.persist(false); err != nil {
+		p.kickFlush()
 		return Account{}, Store{}, err
 	}
 	return first, cloneStore(snap), nil
@@ -1583,6 +1975,221 @@ func (p *Pool) AssignProxies(proxies map[string]string) (Account, Store, error) 
 
 func (p *Pool) ReplaceAccount(account Account) (Account, Store, error) {
 	return p.UpdateAccount(account.ID, func(Account) Account { return account })
+}
+
+// ApplyProfile stores a freshly fetched sanitized profile with the same
+// concurrency and persistence rules as UpdateAccount (gen + persist). It
+// refuses to overwrite an account whose authStatus.UserID disagrees with the
+// fetched uid, and never clears existing identity fields with empty values.
+func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, error) {
+	fresh = *profile.Normalize(&fresh)
+	freshUID := strings.TrimSpace(fresh.UID)
+	if freshUID == "" {
+		return Account{}, Store{}, fmt.Errorf("%w: profile has no uid", ErrProfileIdentityMismatch)
+	}
+	p.mu.Lock()
+	if err := p.ensureLoadedLocked(); err != nil {
+		p.mu.Unlock()
+		return Account{}, Store{}, err
+	}
+	for i := range p.mem.Accounts {
+		if p.mem.Accounts[i].ID != id {
+			continue
+		}
+		current := cloneAccount(p.mem.Accounts[i])
+		oldProfileUID := ""
+		currentFetched := int64(0)
+		if current.Profile != nil {
+			oldProfileUID = strings.TrimSpace(current.Profile.UID)
+			currentFetched = current.Profile.FetchedAt
+		}
+		legacyUID := strings.TrimSpace(current.AuthStatus.UserID)
+		if oldProfileUID != "" {
+			if oldProfileUID != freshUID {
+				out := cloneStore(p.mem)
+				p.mu.Unlock()
+				return Account{}, out, fmt.Errorf("%w: account=%s", ErrProfileIdentityMismatch, id)
+			}
+		} else if legacyUID != "" && profile.IsWorkBuddyUID(legacyUID) && legacyUID != freshUID {
+			// A legacy authStatus.UserID is authoritative only when it already
+			// has the WorkBuddy UUID shape; email/phone/login names are ignored.
+			out := cloneStore(p.mem)
+			p.mu.Unlock()
+			return Account{}, out, fmt.Errorf("%w: account=%s", ErrProfileIdentityMismatch, id)
+		}
+		if fields := ProfileIdentityDriftFields(current, fresh); len(fields) > 0 {
+			out := cloneStore(p.mem)
+			p.mu.Unlock()
+			return Account{}, out, fmt.Errorf("%w: account=%s fields=%s", ErrProfileIdentityMismatch, id, strings.Join(fields, ","))
+		}
+		// Monotonic fetchedAt protection: an older snapshot must not overwrite
+		// a newer cached profile; return the current account unchanged.
+		if current.Profile != nil && fresh.FetchedAt > 0 && fresh.FetchedAt < currentFetched {
+			out := cloneStore(p.mem)
+			p.mu.Unlock()
+			return cloneAccount(current), out, fmt.Errorf("%w: account=%s", ErrProfileStale, id)
+		}
+		if fresh.FetchedAt <= 0 {
+			fresh.FetchedAt = time.Now().UnixMilli()
+		}
+		merged := profile.MergeProfiles(current.Profile, fresh)
+		if merged.FetchedAt == 0 {
+			merged.FetchedAt = time.Now().UnixMilli()
+		}
+		if strings.TrimSpace(merged.UID) == "" {
+			merged.UID = freshUID
+		}
+		// Never persist email/phone-shaped nicknames, even if a caller bypassed
+		// profile.Parse.
+		if IsPIIIdentifier(merged.Nickname) {
+			merged.Nickname = ""
+		}
+		for i := range merged.Identities {
+			if IsPIIIdentifier(merged.Identities[i].Nickname) {
+				merged.Identities[i].Nickname = ""
+			}
+		}
+		for i := range merged.Accounts {
+			if IsPIIIdentifier(merged.Accounts[i].Nickname) {
+				merged.Accounts[i].Nickname = ""
+			}
+		}
+		updated := current
+		updated.Profile = &merged
+		// authStatus.UserID/UserName and the custom label stay untouched: the
+		// WorkBuddy uid is authoritative only inside Profile.UID.
+		if merged.Nickname != "" {
+			updated.AuthStatus.UserNickname = merged.Nickname
+		} else if IsPIIIdentifier(updated.AuthStatus.UserNickname) {
+			updated.AuthStatus.UserNickname = ""
+		}
+		if strings.TrimSpace(updated.EnterpriseID) == "" && strings.TrimSpace(merged.EnterpriseID) != "" {
+			updated.EnterpriseID = strings.TrimSpace(merged.EnterpriseID)
+			if strings.TrimSpace(updated.TenantID) == "" {
+				updated.TenantID = updated.EnterpriseID
+			}
+		}
+		if strings.TrimSpace(updated.DepartmentFullName) == "" && strings.TrimSpace(merged.DepartmentFullName) != "" {
+			updated.DepartmentFullName = merged.DepartmentFullName
+		}
+		// No-op refresh (same profile content and already verified): avoid
+		// rewriting accounts.json. Drift clearing still persists below.
+		if reflect.DeepEqual(current, updated) && current.IdentityGuard.DriftAt == 0 && current.IdentityGuard.VerifiedAt > 0 {
+			out := cloneStore(p.mem)
+			p.mu.Unlock()
+			return cloneAccount(current), out, nil
+		}
+		updated.UpdatedAt = time.Now().UnixMilli()
+		// A successful identity-matched profile refresh clears any recorded
+		// drift and marks the account as verified.
+		now := updated.UpdatedAt
+		updated.IdentityGuard.VerifiedAt = now
+		updated.IdentityGuard.DriftAt = 0
+		updated.IdentityGuard.DriftFields = nil
+		updated.IdentityGuard.LastError = ""
+		previous := cloneAccount(p.mem.Accounts[i])
+		// Only the updated account needs normalization; re-normalizing the whole
+		// pool here is O(N × identities) on every profile refresh.
+		updated = NormalizeAccount(updated, now)
+		if !HasCredentials(updated) {
+			out := cloneStore(p.mem)
+			p.mu.Unlock()
+			return Account{}, out, ErrNoCredentials
+		}
+		p.mem.Accounts[i] = updated
+		p.gen++
+		updatedGen := p.gen
+		snap := cloneStore(p.mem)
+		p.mu.Unlock()
+		if err := p.persistSnapshot(snap, updatedGen); err != nil {
+			p.kickFlush()
+			// Roll back the in-memory update when persistence fails so the
+			// caller does not observe a profile that was never written to disk.
+			p.mu.Lock()
+			if p.gen == updatedGen {
+				for j := range p.mem.Accounts {
+					if p.mem.Accounts[j].ID == id {
+						p.mem.Accounts[j] = previous
+						break
+					}
+				}
+				p.gen++
+			}
+			p.mu.Unlock()
+			return Account{}, Store{}, err
+		}
+		for _, item := range snap.Accounts {
+			if item.ID == id {
+				return item, snap, nil
+			}
+		}
+		return Account{}, snap, nil
+	}
+	out := cloneStore(p.mem)
+	p.mu.Unlock()
+	return Account{}, out, fmt.Errorf("%w: %s", ErrAccountNotFound, id)
+}
+
+// RecordIdentityDrift persists a detected identity mismatch without touching
+// the cached Profile or credentials. Only field names are stored.
+func (p *Pool) RecordIdentityDrift(id string, fields []string, lastErr string) (Account, Store, error) {
+	if p == nil {
+		return Account{}, Store{}, ErrAccountNotFound
+	}
+	p.mu.Lock()
+	if err := p.ensureLoadedLocked(); err != nil {
+		p.mu.Unlock()
+		return Account{}, Store{}, err
+	}
+	for i := range p.mem.Accounts {
+		if p.mem.Accounts[i].ID != id {
+			continue
+		}
+		previous := cloneAccount(p.mem.Accounts[i])
+		guard := normalizeIdentityGuard(IdentityGuard{
+			VerifiedAt:  previous.IdentityGuard.VerifiedAt,
+			DriftAt:     time.Now().UnixMilli(),
+			DriftFields: fields,
+			LastError:   lastErr,
+		})
+		if len(guard.DriftFields) == 0 {
+			guard.DriftFields = []string{"identity"}
+		}
+		updated := previous
+		updated.IdentityGuard = guard
+		updated.UpdatedAt = time.Now().UnixMilli()
+		p.mem.Accounts[i] = updated
+		p.mem = NormalizeStore(p.mem)
+		p.gen++
+		snap := cloneStore(p.mem)
+		p.mu.Unlock()
+		if err := p.persist(false); err != nil {
+			// Drift marking is security-critical: never roll it back from memory
+			// just because the disk write failed. Keep routing fail-closed and let
+			// the background flush retry; callers still receive the drifted account.
+			p.kickFlush()
+			var returned Account
+			for _, item := range snap.Accounts {
+				if item.ID == id {
+					returned = item
+					break
+				}
+			}
+			if returned.ID == "" {
+				returned = cloneAccount(updated)
+			}
+			return returned, snap, err
+		}
+		for _, item := range snap.Accounts {
+			if item.ID == id {
+				return item, snap, nil
+			}
+		}
+		return cloneAccount(updated), snap, nil
+	}
+	out := cloneStore(p.mem)
+	p.mu.Unlock()
+	return Account{}, out, fmt.Errorf("%w: %s", ErrAccountNotFound, id)
 }
 
 // UpdateAccount applies a local field update to the latest account under the pool lock.
@@ -1610,13 +2217,11 @@ func (p *Pool) UpdateAccount(id string, update func(Account) Account) (Account, 
 		}
 		p.mem.Accounts[i] = account
 		p.mem = NormalizeStore(p.mem)
-		p.dirty = false
+		p.gen++
 		snap := cloneStore(p.mem)
 		p.mu.Unlock()
-		if err := p.writeDisk(snap); err != nil {
-			p.mu.Lock()
-			p.dirty = true
-			p.mu.Unlock()
+		if err := p.persist(false); err != nil {
+			p.kickFlush()
 			return Account{}, Store{}, err
 		}
 		return cloneAccount(account), cloneStore(snap), nil
@@ -1638,28 +2243,39 @@ type Summary struct {
 	APIEndpoint         string `json:"apiEndpoint,omitempty"`
 	ChatCompletionsPath string `json:"chatCompletionsPath,omitempty"`
 	Transport           string `json:"transport"`
-	// Proxy 回显为打码后的 URL（密码替换成 ***），前端据此显示「已绑出口」。
-	Proxy               string `json:"proxy,omitempty"`
-	AuthType            string `json:"authType"`
-	HasCredentials      bool   `json:"hasCredentials"`
-	LoggedIn            bool   `json:"loggedIn"`
-	UserID              string `json:"userId,omitempty"`
-	UserName            string `json:"userName,omitempty"`
-	UserNickname        string `json:"userNickname,omitempty"`
-	AuthMode            string `json:"authMode,omitempty"`
-	BearerTokenPreview  string `json:"bearerTokenPreview,omitempty"`
-	RefreshTokenPreview string `json:"refreshTokenPreview,omitempty"`
-	APIKeyPreview       string `json:"apiKeyPreview,omitempty"`
-	CreatedAt           int64  `json:"createdAt"`
-	UpdatedAt           int64  `json:"updatedAt"`
-	LastUsedAt          int64  `json:"lastUsedAt,omitempty"`
-	LastSelectedAt      int64  `json:"lastSelectedAt,omitempty"`
-	SuccessRequests     int64  `json:"successRequests"`
-	FailedRequests      int64  `json:"failedRequests"`
-	LastError           string `json:"lastError,omitempty"`
-	TokenExpiresAt      int64  `json:"tokenExpiresAt,omitempty"`
-	TokenExpired        bool   `json:"tokenExpired"`
-	CooldownUntil       int64  `json:"cooldownUntil,omitempty"`
+	// Proxy 回显为打码后的 URL（完整 userinfo 替换成 ***），前端据此显示「已绑出口」。
+	Proxy string `json:"proxy,omitempty"`
+	// ProxyID 是原始出口 URL 的稳定短 ID，前端用它匹配候选出口（打码 URL 无法区分同 host 不同凭据）。
+	ProxyID             string   `json:"proxyId,omitempty"`
+	AuthType            string   `json:"authType"`
+	HasCredentials      bool     `json:"hasCredentials"`
+	LoggedIn            bool     `json:"loggedIn"`
+	UserID              string   `json:"userId,omitempty"`
+	ProfileFetchedAt    int64    `json:"profileFetchedAt,omitempty"`
+	AccountType         string   `json:"accountType,omitempty"`
+	EnterpriseName      string   `json:"enterpriseName,omitempty"`
+	HasAvatar           bool     `json:"hasAvatar"`
+	Nickname            string   `json:"nickname,omitempty"`
+	IsEnterprise        bool     `json:"isEnterprise"`
+	UserName            string   `json:"userName,omitempty"`
+	UserNickname        string   `json:"userNickname,omitempty"`
+	IdentityDrift       bool     `json:"identityDrift"`
+	IdentityDriftFields []string `json:"identityDriftFields,omitempty"`
+	IdentityVerifiedAt  int64    `json:"identityVerifiedAt,omitempty"`
+	AuthMode            string   `json:"authMode,omitempty"`
+	BearerTokenPreview  string   `json:"bearerTokenPreview,omitempty"`
+	RefreshTokenPreview string   `json:"refreshTokenPreview,omitempty"`
+	APIKeyPreview       string   `json:"apiKeyPreview,omitempty"`
+	CreatedAt           int64    `json:"createdAt"`
+	UpdatedAt           int64    `json:"updatedAt"`
+	LastUsedAt          int64    `json:"lastUsedAt,omitempty"`
+	LastSelectedAt      int64    `json:"lastSelectedAt,omitempty"`
+	SuccessRequests     int64    `json:"successRequests"`
+	FailedRequests      int64    `json:"failedRequests"`
+	LastError           string   `json:"lastError,omitempty"`
+	TokenExpiresAt      int64    `json:"tokenExpiresAt,omitempty"`
+	TokenExpired        bool     `json:"tokenExpired"`
+	CooldownUntil       int64    `json:"cooldownUntil,omitempty"`
 	// CooldownSource 让管理台区分「额度冷却（会自动解除）」与「限流冷却」。
 	CooldownSource string   `json:"cooldownSource,omitempty"`
 	QuotaRemaining *float64 `json:"quotaRemaining,omitempty"`
@@ -1680,15 +2296,40 @@ type Summary struct {
 	ModelCooldowns map[string]int64 `json:"modelCooldowns,omitempty"`
 }
 
+func summarizeProxyID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:6])
+}
+
 func SummarizeAccount(account Account) Summary {
 	loggedIn := HasCredentials(account)
 	if account.AuthStatus.LoggedIn != nil {
 		loggedIn = *account.AuthStatus.LoggedIn && HasCredentials(account)
 	}
+	profileFetchedAt := int64(0)
+	accountType := ""
+	enterpriseName := ""
+	hasAvatar := false
+	nickname := ""
+	isEnterprise := false
+	if p := account.Profile; p != nil {
+		profileFetchedAt = p.FetchedAt
+		accountType = strutil.First(p.AccountType, p.Type)
+		enterpriseName = p.EnterpriseName
+		hasAvatar = p.HasAvatar
+		nickname = p.Nickname
+		isEnterprise = p.IsEnterprise || strings.TrimSpace(p.EnterpriseID) != ""
+	}
+	guard := normalizeIdentityGuard(account.IdentityGuard)
+	driftFields := append([]string(nil), guard.DriftFields...)
 	return Summary{
 		ID:                  account.ID,
 		Provider:            "codebuddy",
-		Label:               account.Label,
+		Label:               MaskPIIIdentifier(account.Label),
 		Enabled:             account.Enabled,
 		Source:              account.Source,
 		Site:                account.Site,
@@ -1698,12 +2339,22 @@ func SummarizeAccount(account Account) Summary {
 		ChatCompletionsPath: account.ChatCompletionsPath,
 		Transport:           account.Transport,
 		Proxy:               egress.Mask(account.Proxy),
+		ProxyID:             summarizeProxyID(account.Proxy),
 		AuthType:            account.AuthType,
 		HasCredentials:      HasCredentials(account),
 		LoggedIn:            loggedIn,
-		UserID:              account.AuthStatus.UserID,
-		UserName:            account.AuthStatus.UserName,
-		UserNickname:        account.AuthStatus.UserNickname,
+		UserID:              MaskPIIIdentifier(AccountEffectiveUserID(account)),
+		ProfileFetchedAt:    profileFetchedAt,
+		AccountType:         accountType,
+		EnterpriseName:      enterpriseName,
+		HasAvatar:           hasAvatar,
+		Nickname:            MaskPIIIdentifier(nickname),
+		IsEnterprise:        isEnterprise,
+		UserName:            MaskPIIIdentifier(account.AuthStatus.UserName),
+		UserNickname:        MaskPIIIdentifier(account.AuthStatus.UserNickname),
+		IdentityDrift:       guard.DriftAt > 0,
+		IdentityDriftFields: driftFields,
+		IdentityVerifiedAt:  guard.VerifiedAt,
 		AuthMode:            account.AuthStatus.AuthMode,
 		BearerTokenPreview:  strutil.MaskSecret(account.BearerToken, 6),
 		RefreshTokenPreview: strutil.MaskSecret(account.RefreshToken, 4),

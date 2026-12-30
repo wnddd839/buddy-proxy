@@ -14,6 +14,10 @@ import (
 // ImageFromPool 选号并调用出图接口；鉴权失败可刷新同号一次，临时故障可换号。
 // 固定账号 Key 禁止换号；普通出图请求不使用会话钉号。
 func (s *Service) ImageFromPool(ctx context.Context, opts ImageOptions) (ImageResult, error) {
+	if !opts.explicitAccountSet {
+		opts.explicitAccount = opts.AccountID != ""
+		opts.explicitAccountSet = true
+	}
 	if opts.FixedAccount && opts.AccountID == "" {
 		return ImageResult{}, errors.New("固定账号请求缺少账号约束")
 	}
@@ -21,7 +25,12 @@ func (s *Service) ImageFromPool(ctx context.Context, opts ImageOptions) (ImageRe
 		return ImageResult{}, fmt.Errorf("%w（max=%d）", errRetryDepthExceeded, defaultMaxAccountRetries)
 	}
 	site := s.requestSite(CompleteOptions{Site: opts.Site})
-	if opts.AccountID == "" && opts.RetryDepth == 0 && s.needsQuotaRefresh(opts.ExcludeIDs, site) {
+	product := s.ActiveProduct()
+	upstreamModel := s.resolveUpstreamModelFor(site, product, opts.Model)
+	// 出图接口不接受“免费聊天模型名”来豁免积分保护：图片计费口径独立，
+	// 客户端可控 body.model 若指向免费聊天模型会绕过 quota floor/耗尽保护。
+	freeModel := false
+	if !freeModel && opts.AccountID == "" && opts.RetryDepth == 0 && s.needsQuotaRefresh(opts.ExcludeIDs, site) {
 		s.refreshCandidateQuotas(ctx, opts.ExcludeIDs, true, site)
 	}
 	selection, err := s.Pool.Select(accounts.SelectOptions{
@@ -31,6 +40,7 @@ func (s *Service) ImageFromPool(ctx context.Context, opts ImageOptions) (ImageRe
 		PreferQuota: opts.AccountID == "",
 		Model:       strings.TrimSpace(opts.Model),
 		RequestID:   opts.RequestID,
+		FreeModel:   freeModel,
 	})
 	if err != nil {
 		return ImageResult{}, err
@@ -39,11 +49,24 @@ func (s *Service) ImageFromPool(ctx context.Context, opts ImageOptions) (ImageRe
 	if err != nil {
 		return ImageResult{}, err
 	}
+	if selection.Account.IdentityGuard.DriftAt > 0 {
+		driftedID := selection.Account.ID
+		fields := selection.Account.IdentityGuard.DriftFields
+		if opts.FixedAccount || opts.explicitAccount {
+			return ImageResult{}, driftError(driftedID, fields)
+		}
+		s.Log.Warn("account identity drift detected after token refresh; skipping account",
+			"accountId", driftedID, "fields", joinDriftFields(fields), "site", site)
+		opts.ExcludeIDs = append(append([]string{}, opts.ExcludeIDs...), driftedID)
+		opts.AccountID = ""
+		opts.RetryDepth++
+		return s.ImageFromPool(ctx, opts)
+	}
 	account := selection.Account
-	chatOpts := s.chatOptionsFromAccount(account, CompleteOptions{Model: opts.Model, Site: site})
+	chatOpts := s.chatOptionsFromAccount(account, CompleteOptions{Model: opts.Model, UpstreamModel: upstreamModel, Site: site})
 	endFlight := s.Concurrency.Begin(account.ID, account.Label)
 	result, err := s.Provider.Image(ctx, chatOpts, provider.ImageRequest{
-		Model:     opts.Model,
+		Model:     upstreamModel,
 		Prompt:    opts.Prompt,
 		ImageURLs: opts.ImageURLs,
 		ImageData: opts.ImageData,

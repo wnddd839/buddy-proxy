@@ -27,6 +27,7 @@ func doAdminRequestAuth(t *testing.T, srv *Server, method, path, body, user, pas
 	if user != "" || pass != "" {
 		req.SetBasicAuth(user, pass)
 	}
+	addSameOriginAdminHeaders(req)
 	rec := httptest.NewRecorder()
 	srv.HTTP.Handler.ServeHTTP(rec, req)
 	return rec
@@ -175,6 +176,7 @@ func TestAdminPasswordConcurrentRotation(t *testing.T) {
 		results[i] = result
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, adminPasswordPath, body)
 		req.SetBasicAuth("admin", "original-pass")
+		addSameOriginAdminHeaders(req)
 		go func() {
 			defer body.Close()
 			rec := httptest.NewRecorder()

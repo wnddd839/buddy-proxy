@@ -63,6 +63,7 @@ type UsageResult struct {
 	OK               bool           `json:"ok"`
 	Provider         string         `json:"provider"`
 	AccountID        string         `json:"accountId"`
+	Enterprise       bool           `json:"enterprise,omitempty"`
 	Site             string         `json:"site"`
 	Endpoint         string         `json:"endpoint"`
 	OfficialUsageURL string         `json:"officialUsageUrl"`
@@ -89,6 +90,49 @@ func BillingBaseURL(site string) string {
 	return "https://www.codebuddy.cn"
 }
 
+// normalizeEnterpriseID trims an enterprise id and maps upstream's "personal"
+// sentinel to an empty value. Enterprise ids are only meaningful when they are
+// non-empty and not "personal".
+func normalizeEnterpriseID(value string) string {
+	v := strings.TrimSpace(value)
+	if strings.EqualFold(v, "personal") {
+		return ""
+	}
+	return v
+}
+
+// IsEnterpriseAccount reports whether the account belongs to an enterprise
+// tenant. Consumer billing/checkin/growth endpoints do not apply to these
+// accounts. Account.EnterpriseID is the primary signal; the persisted profile
+// is only consulted when the account field is empty (an explicit "personal"
+// value always wins and keeps the account on the consumer path).
+func IsEnterpriseAccount(account accounts.Account) bool {
+	if normalizeEnterpriseID(account.EnterpriseID) != "" {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(account.EnterpriseID), "personal") {
+		return false
+	}
+	if account.Profile != nil && account.Profile.IsEnterprise {
+		return normalizeEnterpriseID(account.Profile.EnterpriseID) != ""
+	}
+	return false
+}
+
+func enterpriseAccountID(account accounts.Account) string {
+	if id := normalizeEnterpriseID(account.EnterpriseID); id != "" {
+		return id
+	}
+	if account.Profile != nil {
+		return normalizeEnterpriseID(account.Profile.EnterpriseID)
+	}
+	return ""
+}
+
+func enterpriseAccountUID(account accounts.Account) string {
+	return accounts.AccountHeaderUserID(account)
+}
+
 func FetchAccountUsage(ctx context.Context, client *provider.Client, account accounts.Account, cfg config.Config) (UsageResult, error) {
 	return fetchAccountUsage(ctx, client, account, cfg, true)
 }
@@ -110,13 +154,19 @@ func fetchAccountUsage(ctx context.Context, client *provider.Client, account acc
 		return UsageResult{}, fmt.Errorf("CodeBuddy account has no credentials: %s", account.ID)
 	}
 
+	// 企业成员调用个人积分端点会得到 HTTP 200 + 空 Accounts（或 10001），
+	// 必须走企业用量端点；企业号也没有消费者用量通知。
+	if IsEnterpriseAccount(account) {
+		return fetchEnterpriseAccountUsage(ctx, client, account, cfg, site, bearer)
+	}
+
 	billingHeaders := http.Header{}
 	billingHeaders.Set("Accept", "application/json")
 	billingHeaders.Set("Content-Type", "application/json")
 	billingHeaders.Set("Authorization", "Bearer "+bearer)
 	billingHeaders.Set("X-Requested-With", "XMLHttpRequest")
-	if account.EnterpriseID != "" {
-		billingHeaders.Set("X-Enterprise-Id", account.EnterpriseID)
+	if ent := normalizeEnterpriseID(account.EnterpriseID); ent != "" {
+		billingHeaders.Set("X-Enterprise-Id", ent)
 	}
 
 	resourceEndpoint := strings.TrimRight(billingBase, "/") + "/billing/meter/get-user-resource"
@@ -132,8 +182,7 @@ func fetchAccountUsage(ctx context.Context, client *provider.Client, account acc
 		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed: %w", err)
 	}
 	if code, ok := asNumber(resourcePayload["code"]); ok && code != 0 {
-		msg := strutil.First(fmt.Sprint(resourcePayload["msg"]), fmt.Sprint(resourcePayload["message"]), fmt.Sprint(resourcePayload["error"]), "unknown error")
-		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed: %s", strutil.Truncate(msg, 240))
+		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed (code %d)", int(code))
 	}
 
 	accountsRaw := digSlice(resourcePayload, "data", "Response", "Data", "Accounts")
@@ -143,7 +192,21 @@ func fetchAccountUsage(ctx context.Context, client *provider.Client, account acc
 	if accountsRaw == nil {
 		accountsRaw = digSlice(resourcePayload, "Accounts")
 	}
+	// 上游 200 但缺资源字段/列表为空时，绝不能把余额当成 0：那会被当作
+	// 「额度耗尽」写回账号池并冷却 5 小时，导致整池被封锁。
+	if accountsRaw == nil {
+		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed: response missing resource accounts")
+	}
+	if len(accountsRaw) == 0 {
+		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed: response has no resource accounts")
+	}
 	credits := summarizeResourceAccounts(accountsRaw)
+	if !credits.Unlimited && len(credits.Packages) == 0 {
+		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed: response has no usable resource packages")
+	}
+	if !credits.Unlimited && credits.Remaining == nil && credits.Total == nil && credits.Used == nil {
+		return UsageResult{}, fmt.Errorf("CodeBuddy credits query failed: response missing resource balance fields")
+	}
 
 	var notify *Notify
 	if includeNotify && client != nil {
@@ -162,7 +225,7 @@ func fetchAccountUsage(ctx context.Context, client *provider.Client, account acc
 			BaseURL:             strutil.First(account.BaseURL, cfg.BaseURL),
 			APIEndpoint:         provider.AlignAPIEndpoint(config.NormalizeProduct(cfg.Product), strutil.First(account.APIEndpoint, cfg.APIEndpoint)),
 			BearerToken:         bearer,
-			UserID:              strutil.First(account.AuthStatus.UserID, "anonymous"),
+			UserID:              strutil.First(accounts.AccountHeaderUserID(account), "anonymous"),
 			EnterpriseID:        account.EnterpriseID,
 			TenantID:            account.TenantID,
 			DepartmentFullName:  account.DepartmentFullName,
@@ -231,10 +294,261 @@ func fetchAccountUsage(ctx context.Context, client *provider.Client, account acc
 	}, nil
 }
 
+const enterpriseUsageBarePath = "/billing/meter/get-enterprise-user-usage"
+
+// fetchEnterpriseAccountUsage 调用企业成员积分接口。不同部署对 /v2 前缀的
+// 支持不一致：先试 /v2，仅 404/405 回退无前缀；401/403/429/5xx/网络错误不跨路径
+// 重试，避免重复请求或把鉴权失败当成路径问题。企业号不调用 get-dosage-notify。
+func fetchEnterpriseAccountUsage(ctx context.Context, client *provider.Client, account accounts.Account, cfg config.Config, site, bearer string) (UsageResult, error) {
+	enterpriseID := enterpriseAccountID(account)
+	if enterpriseID == "" {
+		return UsageResult{}, fmt.Errorf("CodeBuddy enterprise credits query failed: missing enterprise id")
+	}
+	tenantID := normalizeEnterpriseID(account.TenantID)
+	if tenantID == "" {
+		tenantID = enterpriseID
+	}
+
+	headers := http.Header{}
+	headers.Set("Accept", "application/json")
+	headers.Set("Content-Type", "application/json")
+	headers.Set("Authorization", "Bearer "+bearer)
+	headers.Set("X-Requested-With", "XMLHttpRequest")
+	headers.Set("X-Enterprise-Id", enterpriseID)
+	headers.Set("X-Tenant-Id", tenantID)
+	if uid := enterpriseAccountUID(account); uid != "" {
+		headers.Set("X-User-Id", uid)
+	}
+	if dept := strings.TrimSpace(account.DepartmentFullName); dept != "" {
+		headers.Set("X-Department-Info", dept)
+	}
+
+	base := strings.TrimRight(BillingBaseURL(site), "/")
+	paths := []string{"/v2" + enterpriseUsageBarePath, enterpriseUsageBarePath}
+	var payload map[string]any
+	endpoint := ""
+	var lastErr error
+	for i, path := range paths {
+		candidate := base + path
+		status, body, err := postJSONStatus(ctx, client.For(account.Proxy), candidate, headers, map[string]any{})
+		if err != nil && status == 0 {
+			return UsageResult{}, fmt.Errorf("CodeBuddy enterprise credits query failed: %w", err)
+		}
+		if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
+			lastErr = err
+			if lastErr == nil {
+				lastErr = fmt.Errorf("HTTP %d", status)
+			}
+			if i < len(paths)-1 {
+				continue
+			}
+			return UsageResult{}, fmt.Errorf("CodeBuddy enterprise credits query failed: %w", lastErr)
+		}
+		if status < 200 || status >= 300 {
+			if err == nil {
+				err = fmt.Errorf("HTTP %d", status)
+			}
+			return UsageResult{}, fmt.Errorf("CodeBuddy enterprise credits query failed: %w", err)
+		}
+		payload = body
+		endpoint = candidate
+		break
+	}
+	if payload == nil {
+		if lastErr == nil {
+			lastErr = fmt.Errorf("enterprise usage endpoint unavailable")
+		}
+		return UsageResult{}, fmt.Errorf("CodeBuddy enterprise credits query failed: %w", lastErr)
+	}
+
+	credits, data, err := parseEnterpriseUsagePayload(payload)
+	if err != nil {
+		return UsageResult{}, err
+	}
+
+	primary := credits.Packages[0]
+	credits.PackageName = primary.PackageName
+	credits.CycleStartTime = primary.CycleStartTime
+	credits.CycleEndTime = primary.CycleEndTime
+	remainingLabel := formatNumber(*credits.Remaining)
+	totalLabel := formatNumber(*credits.Total)
+	if credits.Unlimited {
+		remainingLabel = "不限量"
+		totalLabel = "不限量"
+	}
+	credits.Label = remainingLabel + " / " + totalLabel
+	if credits.Unlimited {
+		credits.Display = "剩余 不限量 Credits"
+	} else {
+		credits.Display = "剩余 " + remainingLabel + " / " + totalLabel + " Credits"
+	}
+
+	raw := map[string]any{"enterprise": data}
+	return UsageResult{
+		OK:               true,
+		Enterprise:       true,
+		Provider:         "codebuddy",
+		AccountID:        account.ID,
+		Site:             config.NormalizeSite(site),
+		Endpoint:         endpoint,
+		OfficialUsageURL: OfficialUsageURL(site),
+		Note:             "企业积分来自官网企业用量接口 /billing/meter/get-enterprise-user-usage。",
+		Credits:          credits,
+		Notify:           nil,
+		Raw:              raw,
+	}, nil
+}
+
+func parseEnterpriseUsagePayload(payload map[string]any) (Credits, map[string]any, error) {
+	candidates := enterpriseUsageMaps(payload)
+	for _, item := range candidates {
+		if code, ok := asNumber(item["code"]); ok && code != 0 {
+			return Credits{}, nil, fmt.Errorf("CodeBuddy enterprise credits query failed (code %d)", int(code))
+		}
+	}
+
+	sawUsed, sawLimit, invalidUsed, invalidLimit := false, false, false, false
+	for _, data := range candidates {
+		used, okUsed := enterpriseNumberField(data, "credit", "used_num", "usedNum")
+		limit, okLimit := enterpriseNumberField(data, "limitNum", "limit_num", "limit")
+		if okUsed {
+			sawUsed = true
+		} else if enterpriseHasField(data, "credit", "used_num", "usedNum") {
+			invalidUsed = true
+		}
+		if okLimit {
+			sawLimit = true
+		} else if enterpriseHasField(data, "limitNum", "limit_num", "limit") {
+			invalidLimit = true
+		}
+		if !okUsed || !okLimit {
+			continue
+		}
+		if used < 0 {
+			return Credits{}, nil, fmt.Errorf("CodeBuddy enterprise credits query failed: invalid credit/used_num")
+		}
+		if limit < 0 && limit != -1 {
+			return Credits{}, nil, fmt.Errorf("CodeBuddy enterprise credits query failed: invalid limitNum/limit_num")
+		}
+		unlimited := limit == -1
+		remaining := math.Max(0, limit-used)
+		var percent *int
+		if !unlimited && limit > 0 {
+			pct := int(math.Min(100, math.Round((used/limit)*100)))
+			percent = &pct
+		}
+		cycleStart := enterpriseTimeString(firstAny(data, "cycleStartTime", "cycle_start_time"))
+		cycleEnd := enterpriseTimeString(firstAny(data,
+			"cycleEndTime", "cycle_end_time", "cycleResetTime", "cycle_reset_time"))
+		pkg := Package{
+			PackageCode:    "enterprise",
+			PackageName:    "企业积分",
+			CapacityType:   1,
+			Status:         "active",
+			Unit:           "credits",
+			Remaining:      floatPtr(remaining),
+			Total:          floatPtr(limit),
+			Used:           floatPtr(used),
+			CycleStartTime: cycleStart,
+			CycleEndTime:   cycleEnd,
+			ExpiresAt:      ParseBillingTimeMillis(cycleEnd),
+		}
+		return Credits{
+			Remaining: floatPtr(remaining),
+			Total:     floatPtr(limit),
+			Used:      floatPtr(used),
+			Percent:   percent,
+			Unlimited: unlimited,
+			Unit:      "credits",
+			Packages:  []Package{pkg},
+		}, data, nil
+	}
+	if sawUsed && !sawLimit {
+		if invalidLimit {
+			return Credits{}, nil, fmt.Errorf("CodeBuddy enterprise credits query failed: invalid limitNum/limit_num")
+		}
+		return Credits{}, nil, fmt.Errorf("CodeBuddy enterprise credits query failed: response missing limitNum/limit_num")
+	}
+	if sawLimit && !sawUsed {
+		if invalidUsed {
+			return Credits{}, nil, fmt.Errorf("CodeBuddy enterprise credits query failed: invalid credit/used_num")
+		}
+		return Credits{}, nil, fmt.Errorf("CodeBuddy enterprise credits query failed: response missing credit/used_num")
+	}
+	if invalidUsed || invalidLimit {
+		return Credits{}, nil, fmt.Errorf("CodeBuddy enterprise credits query failed: invalid enterprise usage fields")
+	}
+	return Credits{}, nil, fmt.Errorf("CodeBuddy enterprise credits query failed: response missing enterprise usage fields")
+}
+
+// enterpriseUsageMaps 返回响应中可能承载用量字段的对象：根、data/信封、
+// 以及 data.Data 之类的双层/多层包裹（最多 4 层）。
+func enterpriseUsageMaps(payload map[string]any) []map[string]any {
+	out := make([]map[string]any, 0, 4)
+	var walk func(map[string]any, int)
+	walk = func(m map[string]any, depth int) {
+		if m == nil || depth > 4 {
+			return
+		}
+		out = append(out, m)
+		for _, key := range []string{"data", "Data", "Response", "Result", "result", "response", "body", "Body"} {
+			if child, ok := m[key].(map[string]any); ok {
+				walk(child, depth+1)
+			}
+		}
+	}
+	walk(payload, 0)
+	return out
+}
+
+func enterpriseNumberField(data map[string]any, keys ...string) (float64, bool) {
+	for _, key := range keys {
+		value, ok := data[key]
+		if !ok || value == nil {
+			continue
+		}
+		num, ok := asNumber(value)
+		if !ok || math.IsNaN(num) || math.IsInf(num, 0) {
+			return 0, false
+		}
+		return num, true
+	}
+	return 0, false
+}
+
+func enterpriseHasField(data map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		if value, ok := data[key]; ok && value != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func enterpriseTimeString(value any) string {
+	switch v := value.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case json.Number:
+		return strings.TrimSpace(v.String())
+	case float64:
+		return formatNumber(v)
+	case float32:
+		return formatNumber(float64(v))
+	case int:
+		return fmt.Sprintf("%d", v)
+	case int64:
+		return fmt.Sprintf("%d", v)
+	default:
+		return ""
+	}
+}
+
 func summarizeResourceAccounts(items []any) Credits {
 	packages := make([]Package, 0, len(items))
 	var remaining, total, used float64
 	hasUnlimited := false
+	hasMeasure := false
 
 	for _, raw := range items {
 		item, _ := raw.(map[string]any)
@@ -271,14 +585,18 @@ func summarizeResourceAccounts(items []any) Credits {
 			hasUnlimited = true
 		}
 		if left != nil && *left >= 0 {
+			hasMeasure = true
 			remaining += *left
 		}
 		if size != nil && *size >= 0 {
+			hasMeasure = true
 			total += *size
 		}
 		if usedAmount != nil && *usedAmount >= 0 {
+			hasMeasure = true
 			used += *usedAmount
 		} else if left != nil && size != nil && *size >= 0 && *left >= 0 {
+			hasMeasure = true
 			used += math.Max(0, *size-*left)
 		}
 		packages = append(packages, Package{
@@ -306,7 +624,8 @@ func summarizeResourceAccounts(items []any) Credits {
 		Unit:      "credits",
 		Packages:  packages,
 	}
-	if !hasUnlimited {
+	// 没有任何有效余额字段时保持未知（nil），不能伪造 0 余额。
+	if !hasUnlimited && hasMeasure {
 		out.Remaining = floatPtr(remaining)
 		out.Total = floatPtr(total)
 		out.Used = floatPtr(used)
@@ -345,16 +664,21 @@ func mapDosageNotify(data map[string]any) Notify {
 }
 
 func postJSON(ctx context.Context, httpClient *http.Client, endpoint string, headers http.Header, body any) (map[string]any, error) {
+	_, payload, err := postJSONStatus(ctx, httpClient, endpoint, headers, body)
+	return payload, err
+}
+
+func postJSONStatus(ctx context.Context, httpClient *http.Client, endpoint string, headers http.Header, body any) (int, map[string]any, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 20 * time.Second}
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	for k, vals := range headers {
 		for _, v := range vals {
@@ -369,7 +693,7 @@ func postJSON(ctx context.Context, httpClient *http.Client, endpoint string, hea
 	}
 	res, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	defer res.Body.Close()
 	text, _ := io.ReadAll(io.LimitReader(res.Body, 2<<20))
@@ -383,10 +707,9 @@ func postJSON(ctx context.Context, httpClient *http.Client, endpoint string, hea
 		payload = map[string]any{}
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		msg := strutil.First(fmt.Sprint(payload["msg"]), fmt.Sprint(payload["message"]), fmt.Sprint(payload["error"]), fmt.Sprintf("HTTP %d", res.StatusCode))
-		return payload, fmt.Errorf("%s", strutil.Truncate(msg, 240))
+		return res.StatusCode, payload, fmt.Errorf("upstream HTTP %d", res.StatusCode)
 	}
-	return payload, nil
+	return res.StatusCode, payload, nil
 }
 
 func digSlice(root map[string]any, keys ...string) []any {

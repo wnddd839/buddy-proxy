@@ -272,8 +272,15 @@ func (c *Client) AgenticSearch(
 		return AgenticSearchResult{}, fmt.Errorf("CodeBuddy agentic search transport error: %w [region=%s site=%s endpoint=%s]", err, region, config.NormalizeSite(opts.Site), endpoint)
 	}
 	defer resp.Body.Close()
+	var guard *stallGuard
+	var respBody io.Reader = resp.Body
+	if g := newStallGuard(resp.Body, c.StallTimeout, c.StallTimeoutAfterFirstByte); g != nil {
+		guard = g
+		defer g.timer.Stop()
+		respBody = g
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		raw, _ := io.ReadAll(io.LimitReader(respBody, 64<<10))
 		msg := extractErrorMessage(raw, resp.StatusCode)
 		return AgenticSearchResult{}, &ChatError{
 			Status:     resp.StatusCode,
@@ -285,7 +292,7 @@ func (c *Client) AgenticSearch(
 	result := AgenticSearchResult{Status: resp.StatusCode}
 	var synthesis strings.Builder
 	var streamErr error
-	scanner := bufio.NewScanner(resp.Body)
+	scanner := bufio.NewScanner(respBody)
 	scanner.Buffer(make([]byte, 64<<10), agentToolMaxSSEEventBytes)
 
 	var eventName string
@@ -352,7 +359,13 @@ func (c *Client) AgenticSearch(
 	}
 	dispatch()
 	if err := scanner.Err(); err != nil {
+		if guard != nil && guard.fired.Load() {
+			return AgenticSearchResult{}, fmt.Errorf("CodeBuddy agentic search stream stalled: %w [region=%s site=%s endpoint=%s]", err, region, config.NormalizeSite(opts.Site), endpoint)
+		}
 		return AgenticSearchResult{}, fmt.Errorf("CodeBuddy agentic search stream error: %w [region=%s site=%s endpoint=%s]", err, region, config.NormalizeSite(opts.Site), endpoint)
+	}
+	if guard != nil && guard.fired.Load() {
+		return AgenticSearchResult{}, fmt.Errorf("CodeBuddy agentic search stream stalled: %w [region=%s site=%s endpoint=%s]", io.ErrUnexpectedEOF, region, config.NormalizeSite(opts.Site), endpoint)
 	}
 	if streamErr != nil {
 		return AgenticSearchResult{}, streamErr
@@ -446,7 +459,20 @@ func (c *Client) postAgentToolJSON(
 		return 0, fmt.Errorf("CodeBuddy %s transport error: %w [region=%s site=%s endpoint=%s]", label, err, region, config.NormalizeSite(opts.Site), endpoint)
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, agentToolMaxResponseBytes))
+	var guard *stallGuard
+	var respBody io.Reader = resp.Body
+	if g := newStallGuard(resp.Body, c.StallTimeout, c.StallTimeoutAfterFirstByte); g != nil {
+		guard = g
+		defer g.timer.Stop()
+		respBody = g
+	}
+	raw, err := io.ReadAll(io.LimitReader(respBody, agentToolMaxResponseBytes))
+	if guard != nil && guard.fired.Load() {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		return 0, fmt.Errorf("CodeBuddy %s read stalled: %w [region=%s site=%s endpoint=%s]", label, err, region, config.NormalizeSite(opts.Site), endpoint)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("CodeBuddy %s read error: %w [region=%s site=%s endpoint=%s]", label, err, region, config.NormalizeSite(opts.Site), endpoint)
 	}

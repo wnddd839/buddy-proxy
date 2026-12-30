@@ -51,6 +51,10 @@ func TestStoreFileNameAndSingleLineWrites(t *testing.T) {
 	if err := s.Append(Event{At: at.UnixMilli(), Form: "keep", Status: 200, SystemLen: 42}); err != nil {
 		t.Fatal(err)
 	}
+	// Append 为异步有界写；直接读盘前需 Close/Read 触发 flush。
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(dir, "proxy-systemprompt-20261115.jsonl")
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -90,6 +94,9 @@ func TestStoreConcurrentAppendNoInterleaving(t *testing.T) {
 		}(w)
 	}
 	wg.Wait()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	path := filepath.Join(dir, "proxy-systemprompt-20261115.jsonl")
 	raw, err := os.ReadFile(path)

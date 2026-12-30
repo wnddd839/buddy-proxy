@@ -15,6 +15,13 @@ const (
 	maxPageSize     = 100
 )
 
+// journalNow 是时间源，测试可替换以验证跨日窗口；生产使用 time.Now。
+var journalNow = time.Now
+
+// beijingLocation 与 checkin 保持同一时区口径（固定 UTC+8，无夏令时，
+// 不依赖进程 TZ 或系统 tzdata）。usage 的自然日分桶与日窗口都按北京时间。
+var beijingLocation = time.FixedZone("UTC+8", 8*60*60)
+
 // Entry is one completed chat completion through the gateway.
 type Entry struct {
 	At int64 `json:"at"`
@@ -215,7 +222,7 @@ func (j *Journal) Record(e Entry) {
 		return
 	}
 	if e.At <= 0 {
-		e.At = time.Now().UnixMilli()
+		e.At = journalNow().UnixMilli()
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -225,7 +232,7 @@ func (j *Journal) Record(e Entry) {
 	}
 	j.entries = append(j.entries, e)
 
-	day := time.UnixMilli(e.At).Format("2006-01-02")
+	day := time.UnixMilli(e.At).In(beijingLocation).Format("2006-01-02")
 	b := j.byDay[day]
 	b.Requests++
 	if !e.Ok {
@@ -263,7 +270,7 @@ func (j *Journal) Query(q Query) View {
 	if offset < 0 {
 		offset = 0
 	}
-	now := time.Now()
+	now := journalNow().In(beijingLocation)
 	from, to := windowBounds(rangeName, now)
 
 	j.mu.Lock()
@@ -286,7 +293,6 @@ func (j *Journal) Query(q Query) View {
 	}
 
 	accounts, models := distinctFacets(windowed)
-	byModel := buildModelStats(windowed)
 
 	matched := windowed
 	if account != "" || model != "" {
@@ -297,6 +303,9 @@ func (j *Journal) Query(q Query) View {
 			}
 		}
 	}
+	// 按模型统计必须与明细/summary/series 使用同一过滤条件；
+	// accounts/models 两个 facet 仍取窗口全量，供筛选下拉继续可选。
+	byModel := buildModelStats(matched)
 
 	var sum Summary
 	var series []ChartPoint

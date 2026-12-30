@@ -26,6 +26,7 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/billing"
 	"github.com/wnddd839/codebuddy-proxy/internal/checkin"
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
+	"github.com/wnddd839/codebuddy-proxy/internal/egress"
 	"github.com/wnddd839/codebuddy-proxy/internal/gateway"
 	"github.com/wnddd839/codebuddy-proxy/internal/httputil"
 	"github.com/wnddd839/codebuddy-proxy/internal/invariant"
@@ -55,9 +56,23 @@ type Server struct {
 	// Checkin 是每账号自动签到规则与调度器（proxy-checkin.json）。
 	Checkin *checkin.Runner
 	// ModelRoutes 是跨区模型路由表（proxy-model-routes.json）。
-	ModelRoutes      *modelroute.File
+	ModelRoutes *modelroute.File
+	// modelRoutesMu 保护 model-routes 的读改写（Read → merge → Write）整段。
+	modelRoutesMu sync.Mutex
+	// checkinMu 串行化管理台的签到规则保存与自动同步（SyncDomesticRules）。
+	checkinMu        sync.Mutex
 	maxJSONBodyBytes int64
 	envMu            sync.Mutex
+	adminAuth        adminAuthLimiter
+	// oauthMu 串行化管理台 OAuth 的 start/poll/launch/callback，避免旧会话的
+	// 在途轮询或旧回调覆盖/污染新会话。
+	oauthMu sync.Mutex
+	// profileRefreshMu 记录每个账号在途的手工资料刷新，避免多标签页/并发请求
+	// 重复抓取上游并重复评估身份漂移。
+	profileRefreshMu       sync.Mutex
+	profileRefreshInFlight map[string]struct{}
+	// backfillMu 保证同一时间只有一个全局画像回填任务。
+	backfillMu sync.Mutex
 }
 
 func New(cfg config.Config, svc *gateway.Service) *Server {
@@ -125,7 +140,7 @@ func New(cfg config.Config, svc *gateway.Service) *Server {
 	mux.HandleFunc("/", s.handleFallback)
 	s.HTTP = &http.Server{
 		Addr:              cfg.Addr(),
-		Handler:           recoverHandler(svc.Log, mux),
+		Handler:           recoverHandler(svc.Log, adminSecurityHeaders(mux)),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       0,
 		WriteTimeout:      0,
@@ -285,8 +300,18 @@ func (s *Server) authorizeAdmin(w http.ResponseWriter, r *http.Request) bool {
 	if cfg.AdminPassword == "" {
 		return true
 	}
+	ip := adminClientIP(r)
+	if wait, blocked := s.adminAuth.blocked(ip); blocked {
+		w.Header().Set("Retry-After", retryAfterSeconds(wait))
+		httputil.WriteJSON(w, http.StatusTooManyRequests, map[string]any{
+			"ok":    false,
+			"error": "too many failed admin authentication attempts; retry later",
+		})
+		return false
+	}
 	user, pass, ok := r.BasicAuth()
 	if ok && secretEqual(pass, cfg.AdminPassword) && (user == "" || user == "admin") {
+		s.adminAuth.succeed(ip)
 		return true
 	}
 	token := httputil.BearerToken(r)
@@ -295,8 +320,10 @@ func (s *Server) authorizeAdmin(w http.ResponseWriter, r *http.Request) bool {
 	// read /direct-admin/api/client-config (which returns every key in
 	// plaintext) and mutate the account pool.
 	if token != "" && secretEqual(token, cfg.AdminPassword) {
+		s.adminAuth.succeed(ip)
 		return true
 	}
+	s.adminAuth.fail(ip)
 	// 故意不支持 ?password= 查询参数鉴权：URL 中的密钥会进入代理日志、
 	// 浏览器历史与 Referer。请用 Basic Auth 或 Bearer。
 	w.Header().Set("WWW-Authenticate", `Basic realm="CodeBuddy Admin"`)
@@ -361,8 +388,8 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request, keySite st
 		if model.CreditMultiplier != nil {
 			item["credit_multiplier"] = *model.CreditMultiplier
 		}
-		if model.Free != nil {
-			item["free"] = *model.Free
+		if model.Free != nil || model.CreditMultiplier != nil {
+			item["free"] = model.IsFree()
 		}
 		if model.Description != "" {
 			item["description"] = model.Description
@@ -416,7 +443,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 		Thinking            map[string]any   `json:"thinking"`
 		PromptCacheKey      string           `json:"prompt_cache_key"`
 	}
-	if err := httputil.ReadJSONLimited(r, &body, s.maxJSONBodyBytes); err != nil {
+	rawBody, err := httputil.ReadJSONRawLimited(r, s.maxJSONBodyBytes)
+	if err != nil {
 		if errors.Is(err, httputil.ErrBodyTooLarge) {
 			httputil.WriteJSON(w, http.StatusRequestEntityTooLarge, openai.NewError(s.bodyTooLargeMessage(), "invalid_request_error"))
 			return
@@ -424,6 +452,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 		httputil.WriteJSON(w, http.StatusBadRequest, openai.NewError("Invalid JSON body", "invalid_request_error"))
 		return
 	}
+	if err := decodeJSONUseNumber(rawBody, &body); err != nil {
+		httputil.WriteJSON(w, http.StatusBadRequest, openai.NewError("Invalid JSON body", "invalid_request_error"))
+		return
+	}
+	extraVars, extraFields, rawPromptCacheKey := extractPassthroughFields(rawBody, chatBodyKnownKeys)
+	promptCacheKey := strutil.First(body.PromptCacheKey, rawPromptCacheKey)
 	tools, searchRequested, err := openai.ChatSearchTools(body.Tools, body.WebSearchOptions != nil, body.ToolChoice)
 	if err != nil {
 		httputil.WriteJSON(w, http.StatusBadRequest, openai.NewError(err.Error(), "invalid_request_error"))
@@ -452,7 +486,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 	}
 	// 会话键必须在任何 system 改写之前算好：strip 档会剥掉身份句，
 	// 若在剥离后再算，不同客户端的空 system 会撞成同一个键。
-	sessionKey, sessionKeySource := sessionpin.Key(r.Header, body.PromptCacheKey, body.Messages)
+	sessionKey, sessionKeySource := sessionpin.Key(r.Header, promptCacheKey, body.Messages)
 	completeOpts := gateway.CompleteOptions{
 		AccountID:           requestBinding(r).AccountID,
 		FixedAccount:        requestBinding(r).AccountID != "",
@@ -466,6 +500,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 		ReasoningEffort:     reasoningEffort,
 		Reasoning:           body.Reasoning,
 		Thinking:            body.Thinking,
+		ExtraVars:           extraVars,
+		ExtraFields:         extraFields,
+		PromptCacheKey:      promptCacheKey,
 		SessionKey:          sessionKey,
 		SessionKeySource:    sessionKeySource,
 		ClientHint:          sessionpin.ClientHint(r.Header),
@@ -720,7 +757,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 	if !s.authorizeAdmin(w, r) {
 		return
 	}
-	if !httputil.AdminMutationAllowed(r) {
+	if !httputil.AdminMutationAllowedFor(r, s.Svc.Config().PublicBaseURL) {
 		httputil.WriteJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "cross-origin admin mutation blocked"})
 		return
 	}
@@ -731,17 +768,38 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		return
 	case path == "/direct-admin/api/status" && r.Method == http.MethodGet:
 		fresh := queryTruthy(r.URL.Query().Get("fresh"))
-		_ = s.Svc.ProbeUpstream(r.Context(), fresh)
-		payload := s.Svc.Status()
+		if fresh && !httputil.AdminSideEffectAllowedFor(r, s.Svc.Config().PublicBaseURL) {
+			httputil.WriteJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "cross-origin admin mutation blocked"})
+			return
+		}
+		var payload map[string]any
+		var usages []gateway.PoolUsageItem
 		if fresh {
-			usages := s.Svc.RefreshPoolUsage(r.Context(), "")
+			// fresh=1 必须真实刷新上游探活与账号额度；两者互不依赖，并行执行后
+			// 再统一取一次 Status，响应字段与串行版本保持一致但不再串行等待。
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_ = s.Svc.ProbeUpstream(r.Context(), true)
+			}()
+			go func() {
+				defer wg.Done()
+				usages = s.Svc.RefreshPoolUsage(r.Context(), "")
+			}()
+			wg.Wait()
 			payload = s.Svc.Status()
-			payload["accountUsages"] = usages
-			payload["creditsRefreshed"] = true
+		} else {
+			_ = s.Svc.ProbeUpstream(r.Context(), false)
+			payload = s.Svc.Status()
 		}
 		if summary, ok := payload["accounts"].(accounts.StoreSummary); ok {
 			s.injectCheckinSummary(&summary)
 			payload["accounts"] = summary
+		}
+		if fresh {
+			payload["accountUsages"] = usages
+			payload["creditsRefreshed"] = true
 		}
 		httputil.WriteJSON(w, http.StatusOK, payload)
 		return
@@ -749,6 +807,19 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
 			"ok":          true,
 			"concurrency": s.Svc.ConcurrencyStatus(),
+		})
+		return
+	case path == "/direct-admin/api/wire-profile" && r.Method == http.MethodGet:
+		// 只读诊断：只返回配置/生效 WireProfile 与可能发送的头名列表，绝不返回任何头值/凭据。
+		cfg := s.Svc.Config()
+		configured := config.NormalizeWireProfile(cfg.WireProfile)
+		effective := provider.EffectiveWireProfile(configured, cfg.Product)
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{
+			"ok":                true,
+			"wireProfile":       effective,
+			"effectiveProfile":  effective,
+			"configuredProfile": configured,
+			"headerNames":       provider.WireHeaderNames(effective),
 		})
 		return
 	case path == "/direct-admin/api/usage" && r.Method == http.MethodGet:
@@ -795,8 +866,16 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		var body struct {
 			Site string `json:"site"`
 		}
-		_ = httputil.ReadJSON(r, &body)
-		payload, err := s.Svc.SetPoolSite(body.Site)
+		if err := httputil.ReadJSONLimited(r, &body, s.maxJSONBodyBytes); err != nil {
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体必须是合法 JSON：" + err.Error()})
+			return
+		}
+		site, ok := normalizeAdminPoolSite(body.Site)
+		if !ok {
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "site 必须是 domestic 或 global"})
+			return
+		}
+		payload, err := s.Svc.SetPoolSite(site)
 		if err != nil {
 			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -807,8 +886,16 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		var body struct {
 			Product string `json:"product"`
 		}
-		_ = httputil.ReadJSON(r, &body)
-		payload, err := s.Svc.SetPoolProduct(body.Product)
+		if err := httputil.ReadJSONLimited(r, &body, s.maxJSONBodyBytes); err != nil {
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体必须是合法 JSON：" + err.Error()})
+			return
+		}
+		product, ok := normalizeAdminPoolProduct(body.Product)
+		if !ok {
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "product 必须是 codebuddy 或 workbuddy"})
+			return
+		}
+		payload, err := s.Svc.SetPoolProduct(product)
 		if err != nil {
 			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -838,7 +925,9 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			"CODEBUDDY_PROXY_API_KEY":         key,
 			"CODEBUDDY_PROXY_REQUIRE_API_KEY": "true",
 		}
+		s.envMu.Lock()
 		if err := config.UpsertEnvFile(envPath, values); err != nil {
+			s.envMu.Unlock()
 			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{
 				"ok":    false,
 				"error": "API Key 已生成但写入 .env 失败: " + err.Error(),
@@ -846,6 +935,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			return
 		}
 		s.Svc.SetAPIKey(key)
+		s.envMu.Unlock()
 		payload := s.clientConfigPayload(publicOrigin)
 		payload["generated"] = true
 		payload["envFile"] = envPath
@@ -907,7 +997,10 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		var body struct {
 			Key string `json:"key"`
 		}
-		_ = httputil.ReadJSON(r, &body)
+		if err := httputil.ReadJSONLimited(r, &body, s.maxJSONBodyBytes); err != nil {
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "无效的请求体：" + err.Error()})
+			return
+		}
 		target := strings.TrimSpace(body.Key)
 		if target == "" {
 			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "缺少要删除的绑定 Key"})
@@ -967,8 +1060,17 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			Label         string `json:"label"`
 			ReuseExisting bool   `json:"reuseExisting"`
 		}
-		_ = httputil.ReadJSON(r, &body)
+		if err := s.readOptionalAdminJSON(r, &body); err != nil {
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体必须是合法 JSON：" + err.Error()})
+			return
+		}
+		if _, ok := normalizeAdminPoolSite(body.Site); strings.TrimSpace(body.Site) != "" && !ok {
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "site 必须是 domestic 或 global"})
+			return
+		}
+		s.oauthMu.Lock()
 		payload, err := s.Svc.StartOAuth(r.Context(), body.Site, body.Label, publicOrigin, body.ReuseExisting)
+		s.oauthMu.Unlock()
 		if err != nil {
 			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -976,7 +1078,9 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		httputil.WriteJSON(w, http.StatusOK, payload)
 		return
 	case path == "/direct-admin/api/codebuddy/oauth/poll" && r.Method == http.MethodPost:
+		s.oauthMu.Lock()
 		payload, err := s.Svc.PollOAuth(r.Context(), publicOrigin)
+		s.oauthMu.Unlock()
 		if err != nil {
 			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -984,7 +1088,9 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		httputil.WriteJSON(w, http.StatusOK, payload)
 		return
 	case path == "/direct-admin/api/codebuddy/oauth/callback" && r.Method == http.MethodPost:
+		s.oauthMu.Lock()
 		payload, err := s.Svc.PollOAuth(r.Context(), publicOrigin)
+		s.oauthMu.Unlock()
 		if err != nil {
 			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -1000,9 +1106,14 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		httputil.WriteJSON(w, http.StatusOK, s.summarizeStore(store, s.Svc.Pool.Path()))
 		return
 	case path == "/direct-admin/api/codebuddy/models" && r.Method == http.MethodGet:
-		fresh := true
+		// 默认走 60s 缓存；只有显式 fresh=1 才回源，避免普通 GET 触发上游请求。
+		fresh := false
 		if q := r.URL.Query().Get("fresh"); q != "" {
 			fresh = queryTruthy(q)
+		}
+		if fresh && !httputil.AdminSideEffectAllowedFor(r, s.Svc.Config().PublicBaseURL) {
+			httputil.WriteJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "cross-origin admin mutation blocked"})
+			return
 		}
 		// site 缺省时沿用当前号池站点，保持老调用方行为不变。
 		// 传 domestic / global 可分别拉取两站的模型编目（两站模型集不同）。
@@ -1029,6 +1140,12 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 	case path == "/direct-admin/api/codebuddy/accounts/import" && r.Method == http.MethodPost:
 		s.handleAccountsImport(w, r)
 		return
+	case path == "/direct-admin/api/codebuddy/accounts/backfill-profiles" && r.Method == http.MethodPost:
+		s.handleAccountsBackfillProfiles(w, r)
+		return
+	case path == "/direct-admin/api/codebuddy/accounts/sanitize-identities" && r.Method == http.MethodPost:
+		s.handleAccountsSanitizeIdentities(w, r)
+		return
 	// Batch check-in for enabled accounts. Defaults to the active pool site so the
 	// button follows CODEBUDDY_SITE; optional body {"site":"domestic"} overrides it.
 	case path == "/direct-admin/api/codebuddy/checkin" && r.Method == http.MethodPost:
@@ -1038,11 +1155,33 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			return
 		}
 		var body struct {
-			Site string `json:"site"`
+			Site      string `json:"site"`
+			AccountID string `json:"accountId"`
 		}
-		_ = httputil.ReadJSON(r, &body)
-		poolSite := config.NormalizeSite(strutil.First(body.Site, s.Svc.ActivePoolSite()))
-		result := billing.RunPoolCheckin(r.Context(), s.Svc.Provider, store, s.Svc.Config(), poolSite)
+		if err := s.readOptionalAdminJSON(r, &body); err != nil {
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体必须是合法 JSON：" + err.Error()})
+			return
+		}
+		if _, ok := normalizeAdminPoolSite(body.Site); strings.TrimSpace(body.Site) != "" && !ok {
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "site 必须是 domestic 或 global"})
+			return
+		}
+		var result billing.CheckinBatchResult
+		if strings.TrimSpace(body.AccountID) != "" {
+			var err error
+			result, err = billing.RunAccountCheckin(r.Context(), s.Svc.Provider, store, s.Svc.Config(), body.AccountID)
+			if err != nil {
+				code := http.StatusBadRequest
+				if errors.Is(err, billing.ErrCheckinAccountNotFound) {
+					code = http.StatusNotFound
+				}
+				httputil.WriteJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+		} else {
+			poolSite := config.NormalizeSite(strutil.First(body.Site, s.Svc.ActivePoolSite()))
+			result = billing.RunPoolCheckin(r.Context(), s.Svc.Provider, store, s.Svc.Config(), poolSite)
+		}
 		// 手动签到也写结果日志：否则用户点完「每日签到」后徽章仍显示「未签到」，
 		// 前端看不出这一轮到底成没成。
 		s.recordCheckinBatch(result)
@@ -1050,35 +1189,49 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		return
 	// 跨区模型路由：列表（附当前可用模型，供前端下拉选择）。
 	case path == "/direct-admin/api/model-routes" && r.Method == http.MethodGet:
+		if !httputil.AdminSideEffectAllowedFor(r, s.Svc.Config().PublicBaseURL) {
+			httputil.WriteJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "cross-origin admin mutation blocked"})
+			return
+		}
 		store, err := s.ModelRoutes.Read()
 		if err != nil {
 			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		// 附带两站模型编目（缓存优先，不强制刷新），前端下拉直接用。
-		catalog := map[string][]string{}
+		// 附带两站模型编目（缓存优先，不强制刷新）：两站并发、每站只取一次，
+		// catalog 与 freeModels 复用同一份结果，避免冷调用串行 4 次编目拉取。
+		type siteModelCatalog struct {
+			names []string
+			free  []string
+		}
+		bySite := make(map[string]siteModelCatalog, 2)
+		var catalogMu sync.Mutex
+		var wg sync.WaitGroup
 		for _, site := range []string{"domestic", "global"} {
-			if listed, err := s.Svc.ListModelsForSite(r.Context(), site, false); err == nil {
+			site := site
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				listed, err := s.Svc.ListModelsForSite(r.Context(), site, false)
+				if err != nil {
+					return
+				}
 				names := make([]string, 0, len(listed.Models))
 				for _, m := range listed.Models {
 					names = append(names, m.ModelID)
 				}
-				catalog[site] = names
-			}
+				catalogMu.Lock()
+				bySite[site] = siteModelCatalog{names: names, free: modelspkg.FreeModelIDs(listed.Models)}
+				catalogMu.Unlock()
+			}()
 		}
-		// 标题改写可选的「免费模型」：creditMultiplier==0 的那些。
-		// 只列免费模型是刻意的：这个功能的全部收益来自「不花积分」，
-		// 选一个付费模型就失去意义。
+		wg.Wait()
+		catalog := map[string][]string{}
 		freeModels := map[string][]string{}
 		for _, site := range []string{"domestic", "global"} {
-			if listed, err := s.Svc.ListModelsForSite(r.Context(), site, false); err == nil {
-				names := make([]string, 0, 4)
-				for _, m := range listed.Models {
-					if m.CreditMultiplier != nil && *m.CreditMultiplier == 0 {
-						names = append(names, m.ModelID)
-					}
-				}
-				freeModels[site] = names
+			if entry, ok := bySite[site]; ok {
+				catalog[site] = entry.names
+				freeModels[site] = entry.free
 			}
 		}
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
@@ -1103,6 +1256,8 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			})
 			return
 		}
+		s.modelRoutesMu.Lock()
+		defer s.modelRoutesMu.Unlock()
 		before, err := s.ModelRoutes.Read()
 		if err != nil {
 			// 读不到现有表就不能合并写入：把损坏/不可读的文件当空表覆盖，
@@ -1153,10 +1308,22 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		httputil.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "entries": entries})
+		masked := make([]checkin.Entry, len(entries))
+		for i, entry := range entries {
+			entry.Egress = egress.Mask(entry.Egress)
+			masked[i] = entry
+		}
+		httputil.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "entries": masked})
 		return
 	// 每账号自动签到：总开关写 .env，规则写 proxy-checkin.json，保存后立即生效。
 	case path == "/direct-admin/api/checkin-config" && r.Method == http.MethodGet:
+		if !httputil.AdminSideEffectAllowedFor(r, s.Svc.Config().PublicBaseURL) {
+			httputil.WriteJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "cross-origin admin mutation blocked"})
+			return
+		}
+		if err := s.syncDomesticCheckinRules(); err != nil && s.Svc != nil && s.Svc.Log != nil {
+			s.Svc.Log.Warn("checkin: 同步国内账号规则失败", "error", err)
+		}
 		store, err := s.Checkin.Rules()
 		if err != nil {
 			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
@@ -1168,36 +1335,12 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			"allowDirectFallback": cfg.CheckinAllowDirectFallback,
 			"checkinRetryMin":     int(cfg.CheckinRetryInterval / time.Minute),
 			"checkinRetryMax":     cfg.CheckinRetryMax,
+			"growthRedeem":        s.Checkin.GrowthRedeem(),
+			"growthActivity":      s.Checkin.GrowthActivity(),
 		})
 		return
 	case path == "/direct-admin/api/checkin-config" && r.Method == http.MethodPost:
-		var body struct {
-			Auto  bool           `json:"auto"`
-			Rules []checkin.Rule `json:"rules"`
-			// 用指针区分「没传」与「传了 false」：只在真的传了时才写 .env，
-			// 避免老前端不带这些字段就把开关静默关掉。
-			AllowDirectFallback *bool `json:"allowDirectFallback"`
-			// 重试参数：分钟 + 次数。0 分钟 = 不重试。
-			CheckinRetryMin *int `json:"checkinRetryMin"`
-			CheckinRetryMax *int `json:"checkinRetryMax"`
-		}
-		if err := httputil.ReadJSONLimited(r, &body, s.maxJSONBodyBytes); err != nil {
-			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		if err := s.Checkin.SetRules(checkin.Store{Rules: body.Rules}); err != nil {
-			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		if err := s.Checkin.SetAuto(body.Auto); err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		if err := s.saveBehaviorSwitches(body.AllowDirectFallback, body.CheckinRetryMin, body.CheckinRetryMax); err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		httputil.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "auto": body.Auto})
+		s.handleCheckinConfigUpdate(w, r)
 		return
 	// system 提示词面板：模式热切换 / 实时事件流 / 按天历史回溯。
 	// 三个都是只读观测 + 一个模式开关，不碰账号与请求路径。
@@ -1286,7 +1429,14 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			Site  string `json:"site"`
 			Model string `json:"model"`
 		}
-		_ = httputil.ReadJSON(r, &body)
+		if err := s.readOptionalAdminJSON(r, &body); err != nil {
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体必须是合法 JSON：" + err.Error()})
+			return
+		}
+		if _, ok := normalizeAdminPoolSite(body.Site); strings.TrimSpace(body.Site) != "" && !ok {
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "site 必须是 domestic 或 global"})
+			return
+		}
 		poolSite := config.NormalizeSite(strutil.First(body.Site, s.Svc.ActivePoolSite()))
 		model, err := s.Svc.ResolveChatTestModel(r.Context(), poolSite, body.Model)
 		if err != nil {
@@ -1374,54 +1524,56 @@ func (s *Server) handleAccountsImport(w http.ResponseWriter, r *http.Request) {
 	}
 	results := make([]importResult, 0, len(parsed))
 	added, updated, failed := 0, 0, 0
-	var latest accounts.Store
-	for _, candidate := range parsed {
-		if candidate.Err != nil {
-			failed++
-			results = append(results, importResult{Index: candidate.Index, Status: "failed", Error: candidate.Err.Error()})
-			continue
+	// 整批导入放进一个批量事务：逐条校验/去重/合并语义不变，但内存只提交一次、
+	// 磁盘只落盘一次，避免 N 条账号触发 N 次整库序列化与原子写。
+	latest, err := s.Svc.Pool.EditAccounts(func(batch *accounts.AccountBatch) error {
+		for _, candidate := range parsed {
+			if candidate.Err != nil {
+				failed++
+				results = append(results, importResult{Index: candidate.Index, Status: "failed", Error: candidate.Err.Error()})
+				continue
+			}
+			existing := known[candidate.ID]
+			if existing.ID == "" && candidate.CredentialHash != "" {
+				existing = known["h:"+candidate.CredentialHash]
+			}
+			if existing.ID == "" && candidate.AuthStatus.UserID != "" {
+				existing = known["u:"+candidate.AuthStatus.UserID+"|"+config.NormalizeSite(candidate.Site)]
+			}
+			existed := existing.ID != ""
+			var saved accounts.Account
+			var upsertErr error
+			if existed {
+				saved, upsertErr = batch.UpdateAccount(existing.ID, candidate.Merge)
+			} else {
+				saved, upsertErr = batch.Upsert(candidate.Account)
+			}
+			if upsertErr != nil {
+				failed++
+				results = append(results, importResult{Index: candidate.Index, Status: "failed", Error: upsertErr.Error()})
+				continue
+			}
+			status := "added"
+			if existed {
+				status = "updated"
+				updated++
+			} else {
+				added++
+			}
+			remember(saved)
+			results = append(results, importResult{
+				Index:  candidate.Index,
+				ID:     saved.ID,
+				Label:  saved.Label,
+				Site:   config.NormalizeSite(saved.Site),
+				Status: status,
+			})
 		}
-		existing := known[candidate.ID]
-		if existing.ID == "" && candidate.CredentialHash != "" {
-			existing = known["h:"+candidate.CredentialHash]
-		}
-		if existing.ID == "" && candidate.AuthStatus.UserID != "" {
-			existing = known["u:"+candidate.AuthStatus.UserID+"|"+config.NormalizeSite(candidate.Site)]
-		}
-		existed := existing.ID != ""
-		var saved accounts.Account
-		var snapshot accounts.Store
-		var upsertErr error
-		if existed {
-			saved, snapshot, upsertErr = s.Svc.Pool.UpdateAccount(existing.ID, candidate.Merge)
-		} else {
-			saved, snapshot, upsertErr = s.Svc.Pool.Upsert(candidate.Account)
-		}
-		if upsertErr != nil {
-			failed++
-			results = append(results, importResult{Index: candidate.Index, Status: "failed", Error: upsertErr.Error()})
-			continue
-		}
-		latest = snapshot
-		status := "added"
-		if existed {
-			status = "updated"
-			updated++
-		} else {
-			added++
-		}
-		remember(saved)
-		results = append(results, importResult{
-			Index:  candidate.Index,
-			ID:     saved.ID,
-			Label:  saved.Label,
-			Site:   config.NormalizeSite(saved.Site),
-			Status: status,
-		})
-	}
-
-	if latest.Accounts == nil {
-		latest, _ = s.Svc.Pool.Read()
+		return nil
+	})
+	if err != nil {
+		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":       failed == 0,
@@ -1497,6 +1649,10 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 		})
 		return
 	case r.Method == http.MethodGet && action == "usage":
+		if !httputil.AdminSideEffectAllowedFor(r, s.Svc.Config().PublicBaseURL) {
+			httputil.WriteJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "cross-origin admin mutation blocked"})
+			return
+		}
 		store, err := s.Svc.Pool.Read()
 		if err != nil {
 			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
@@ -1531,6 +1687,7 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 		}
 		payload := map[string]any{
 			"ok":               usage.OK,
+			"enterprise":       usage.Enterprise,
 			"provider":         usage.Provider,
 			"accountId":        usage.AccountID,
 			"site":             usage.Site,
@@ -1579,11 +1736,27 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		verified, verifyStore, verifyErr := s.Svc.VerifyRefreshedIdentity(r.Context(), saved)
+		if verifyErr != nil {
+			s.Svc.Log.Warn("codebuddy identity verification failed after admin refresh", "accountId", saved.ID, "error", verifyErr.Error())
+		}
+		if verified.ID != "" {
+			saved = verified
+		}
+		if len(verifyStore.Accounts) > 0 {
+			store = verifyStore
+		}
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
 			"ok":       true,
 			"account":  accounts.SummarizeAccount(saved),
 			"accounts": s.summarizeStore(store, s.Svc.Pool.Path()),
 		})
+		return
+	case r.Method == http.MethodGet && action == "profile" && len(parts) == 2:
+		s.handleAccountProfileGet(w, r, id)
+		return
+	case r.Method == http.MethodPost && action == "profile" && len(parts) == 3 && parts[2] == "refresh":
+		s.handleAccountProfileRefresh(w, r, id)
 		return
 	case r.Method == http.MethodPost && action == "test":
 		store, err := s.Svc.Pool.Read()
@@ -1611,7 +1784,10 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 		var body struct {
 			Model string `json:"model"`
 		}
-		_ = httputil.ReadJSON(r, &body)
+		if err := s.readOptionalAdminJSON(r, &body); err != nil {
+			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求体必须是合法 JSON：" + err.Error()})
+			return
+		}
 		site := config.NormalizeSite(strutil.First(selected.Site, s.Svc.ActivePoolSite()))
 		model, err := s.Svc.ResolveChatTestModel(r.Context(), site, body.Model)
 		if err != nil {
@@ -1626,16 +1802,33 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 	}
 }
 
+// safeOAuthCookieToken 限制进 Cookie 的 token 字符集，防止 ;/CRLF 注入额外
+// Cookie 属性；同时避免在鉴权前就把它写入响应头。
+func safeOAuthCookieToken(token string) bool {
+	if token == "" || len(token) > 256 {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleOAuthLaunch(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	token := strings.TrimSpace(r.URL.Query().Get("token"))
-	setCookie := fmt.Sprintf("cursor_codebuddy_oauth=%s; Path=/; Max-Age=900; HttpOnly; SameSite=Lax", token)
 	// 在 service 锁内鉴权；禁止对共享 *OAuthSession 产生竞态。
-	if !s.Svc.OAuthLaunchAuthorized(id, token) {
-		w.Header().Set("Set-Cookie", setCookie)
+	s.oauthMu.Lock()
+	defer s.oauthMu.Unlock()
+	if !safeOAuthCookieToken(token) || !s.Svc.OAuthLaunchAuthorized(id, token) {
 		httputil.WriteHTML(w, http.StatusForbidden, admin.LaunchPage("登录入口已失效或参数不正确，请回到管理台重新生成 CodeBuddy 登录入口。", false))
 		return
 	}
+	setCookie := fmt.Sprintf("cursor_codebuddy_oauth=%s; Path=/; Max-Age=900; HttpOnly; SameSite=Lax", token)
 	session := s.Svc.CurrentOAuth()
 	if session.URL != "" && session.Status == "waiting" {
 		w.Header().Set("Set-Cookie", setCookie)
@@ -1651,12 +1844,15 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	token := strings.TrimSpace(r.URL.Query().Get("token"))
 	publicOrigin := httputil.PublicOrigin(r, s.Svc.Config().PublicBaseURL)
-	setCookie := fmt.Sprintf("cursor_codebuddy_oauth=%s; Path=/; Max-Age=900; HttpOnly; SameSite=Lax", token)
-	w.Header().Set("Set-Cookie", setCookie)
-	if !s.Svc.OAuthLaunchAuthorized(id, token) {
+	// 鉴权 + 轮询必须是同一临界区：否则旧回调可能通过鉴权后，新 start
+	// 重置会话，随后 PollOAuth 把新会话误标为 success/failed。
+	s.oauthMu.Lock()
+	defer s.oauthMu.Unlock()
+	if !safeOAuthCookieToken(token) || !s.Svc.OAuthLaunchAuthorized(id, token) {
 		httputil.WriteHTML(w, http.StatusForbidden, admin.LaunchPage("登录回调无效，请回到管理台重试。", false))
 		return
 	}
+	w.Header().Set("Set-Cookie", fmt.Sprintf("cursor_codebuddy_oauth=%s; Path=/; Max-Age=900; HttpOnly; SameSite=Lax", token))
 	payload, err := s.Svc.PollOAuth(r.Context(), publicOrigin)
 	if err != nil {
 		httputil.WriteHTML(w, http.StatusBadGateway, admin.LaunchPage("CodeBuddy 登录回调失败："+err.Error(), false))
@@ -1804,19 +2000,26 @@ func (s *Server) injectCheckinSummary(payload *accounts.StoreSummary) {
 	if payload == nil || s.Checkin == nil {
 		return
 	}
+	// 账号新增/导入后状态接口会立刻走到这里：顺手把国内账号自动加入自动签到规则并落盘，
+	// 这样用户加入账号后无需再去签到页手动勾选保存。
+	if err := s.syncDomesticCheckinRules(); err != nil && s.Svc != nil && s.Svc.Log != nil {
+		s.Svc.Log.Warn("checkin: 同步国内账号规则失败", "error", err)
+	}
 	logStore := s.Checkin.Log()
 	if logStore == nil {
 		return
 	}
 	now := time.Now()
 	day := now.In(checkinTimezone()).Format("2006-01-02")
+	entries, _ := logStore.Read()
+	summary := buildCheckinLogSummary(entries, now, day)
 	for i := range payload.Accounts {
 		item := &payload.Accounts[i]
-		item.CheckinCount48h = logStore.Count48h(item.ID, now)
+		item.CheckinCount48h = summary.count48[item.ID]
 		if next, ok := s.Checkin.NextRun(item.ID, now); ok {
 			item.CheckinNextAt = next.UnixMilli()
 		}
-		entry, found := logStore.Today(item.ID, day)
+		entry, found := summary.today[item.ID]
 		if !found {
 			item.CheckinToday = "none"
 			continue
@@ -1844,6 +2047,11 @@ func checkinTimezone() *time.Location { return time.FixedZone("UTC+8", 8*60*60) 
 func (s *Server) saveBehaviorSwitches(allowDirectFallback *bool, retryMin, retryMax *int) error {
 	s.envMu.Lock()
 	defer s.envMu.Unlock()
+	return s.saveBehaviorSwitchesLocked(allowDirectFallback, retryMin, retryMax)
+}
+
+// saveBehaviorSwitchesLocked 要求调用方已持有 s.envMu。
+func (s *Server) saveBehaviorSwitchesLocked(allowDirectFallback *bool, retryMin, retryMax *int) error {
 	type binding struct {
 		envKey  string
 		value   *bool
@@ -2269,6 +2477,10 @@ func (s *Server) handleAdminPasswordUpdate(w http.ResponseWriter, r *http.Reques
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "密码最多 1024 字节，不能包含首尾空白或控制字符"})
 		return
 	}
+	if err := config.ValidateAdminPassword(pw); err != nil {
+		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
 
 	s.envMu.Lock()
 	// 读请求体或等锁期间密码可能已轮换；旧凭证不能再提交修改。
@@ -2518,7 +2730,7 @@ func (s *Server) recordCheckinBatch(batch billing.CheckinBatchResult) {
 			Already:   item.AlreadyCheckedIn,
 			Credits:   item.RewardCredits,
 			Message:   item.Message,
-			Egress:    s.accountEgress(item.AccountID),
+			Egress:    egress.Mask(s.accountEgress(item.AccountID)),
 		}
 		if err := logStore.Append(entry); err != nil {
 			s.Svc.Log.Warn("checkin: 手动签到结果落盘失败", "accountId", item.AccountID, "error", err.Error())

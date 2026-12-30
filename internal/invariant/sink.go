@@ -388,15 +388,12 @@ func (s *Sink) backfillTokBaseline(from, to time.Time) {
 		return
 	}
 	for _, rec := range recs {
-		if rec.TokRatio <= 0 || rec.TokBucket == "" {
+		model, bucket, ratio, ok := tokSampleFromRecord(rec)
+		if !ok {
 			continue
 		}
-		model := rec.RoutedModel
-		if model == "" {
-			model = rec.Model
-		}
 		// ObserveTokRatio 会自然累积 Fast/Slow，与在线路径完全同一套逻辑。
-		s.state.ObserveTokRatio(model, rec.TokBucket, rec.TokRatio)
+		s.state.ObserveTokRatio(model, bucket, ratio)
 	}
 }
 

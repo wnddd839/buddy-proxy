@@ -245,6 +245,25 @@ func ReadJSONLimited(r *http.Request, dst any, limit int64) error {
 	return err
 }
 
+// ReadJSONRawLimited reads the raw request body under the same limit rules as
+// ReadJSONLimited. Callers that need both a typed view and unknown passthrough
+// fields can decode the returned bytes more than once without consuming the body.
+func ReadJSONRawLimited(r *http.Request, limit int64) ([]byte, error) {
+	defer r.Body.Close()
+	if r.ContentLength > limit {
+		return nil, ErrBodyTooLarge
+	}
+	lr := &countedLimitReader{r: r.Body, left: limit + 1, limit: limit}
+	raw, err := io.ReadAll(lr)
+	if lr.over {
+		return nil, ErrBodyTooLarge
+	}
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
 func BearerToken(r *http.Request) string {
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if auth == "" {

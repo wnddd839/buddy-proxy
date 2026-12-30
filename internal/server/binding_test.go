@@ -83,6 +83,7 @@ func TestCreateAccountBindingPersistsAndReloads(t *testing.T) {
 	}
 	raw, _ := json.Marshal(map[string]any{"accountId": account.ID})
 	req := httptest.NewRequest("POST", "/direct-admin/api/client-config/bound-keys", strings.NewReader(string(raw)))
+	addSameOriginAdminHeaders(req)
 	rec := httptest.NewRecorder()
 	srv.HTTP.Handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -103,6 +104,7 @@ func TestCreateAccountBindingPersistsAndReloads(t *testing.T) {
 	// 相同账号显式指定冲突区域时，不应创建第二把 Key。
 	raw, _ = json.Marshal(map[string]any{"accountId": account.ID, "site": "global"})
 	req = httptest.NewRequest("POST", "/direct-admin/api/client-config/bound-keys", strings.NewReader(string(raw)))
+	addSameOriginAdminHeaders(req)
 	rec = httptest.NewRecorder()
 	srv.HTTP.Handler.ServeHTTP(rec, req)
 	if rec.Code != 400 || len(srv.Svc.Config().APIKeys) != 1 {
@@ -131,6 +133,7 @@ func TestBoundKeyCreateWaitsForEnvLock(t *testing.T) {
 	go func() {
 		req := httptest.NewRequest(http.MethodPost, "/direct-admin/api/client-config/bound-keys", strings.NewReader(string(raw)))
 		req.Header.Set("Content-Type", "application/json")
+		addSameOriginAdminHeaders(req)
 		rec := httptest.NewRecorder()
 		srv.HTTP.Handler.ServeHTTP(rec, req)
 		done <- rec
@@ -182,6 +185,7 @@ func TestConcurrentBoundKeyCreatesDoNotLoseBindings(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost,
 				"/direct-admin/api/client-config/bound-keys", strings.NewReader(string(body)))
 			req.Header.Set("Content-Type", "application/json")
+			addSameOriginAdminHeaders(req)
 			rec := httptest.NewRecorder()
 			srv.HTTP.Handler.ServeHTTP(rec, req)
 			codes[i] = rec.Code

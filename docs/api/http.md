@@ -65,7 +65,7 @@ Query：
 |------|------|
 | `fresh` | `1` / `true` / `yes` / `on` 强制回源，忽略 60s 缓存 |
 
-返回 OpenAI `list` 形状。模型来源优先级：上游控制台目录 `/console/enterprises/personal/models`（对话可用模型，带 `credits`）拼合 **CLI 身份** `/v3/config` 补缺（console 元数据优先，例如 `glm-5.0-turbo` / `minimax-m2.7` / `hunyuan-image-alpha-edit` 只出现在 CLI 目录）→ console 失败时回落 `/v3/config` → 配置中的 `CODEBUDDY_PROXY_MODELS`（默认 `auto`）。不并 IDE/WorkBuddy 目录，避免混入 `codewise-*`。补缺只加新 id，不覆盖 console 已有行（`default` 与 CLI `auto` 同为对外 `auto` 时保留 console 行，避免丢 `credits`）。Desktop 试用别名（如 `hy4-preview-f`）在上游 Console 目录里就没有，因此也不出现在结果里。
+返回 OpenAI `list` 形状。模型来源优先级：上游控制台目录 `/console/enterprises/personal/models`（对话可用模型，带 `credits`）拼合 **CLI 身份** `/v3/config` 补缺（console 元数据优先，例如 `glm-5.0-turbo` / `minimax-m2.7` / `hunyuan-image-alpha-edit` 只出现在 CLI 目录）→ console 失败时回落 `/v3/config` → 配置中的 `CODEBUDDY_PROXY_MODELS`（默认 `auto`）。国际站另用 WorkBuddy 桌面身份 `/v3/config` 覆盖同 ID 行的 `credits`，并读取 `modelPromotions`（当前生效的整日折扣；分时/夜间促销不标免费）与 `productFeaturesConfig.ModelTrialBanner`（如 `hy4-preview-f`，继承 target 能力但定价保持未知）；`modelPromotions` 里夹带的出图/视频模型定义也会补入目录。不并 IDE/VSCode 目录，避免混入 `codewise-*`。补缺只加新 id，不覆盖 console 已有行；桌面行覆盖同 ID 的 console/CLI 行以保证国际站真实生效倍率。
 
 ```json
 {
@@ -89,7 +89,21 @@ Query：
 }
 ```
 
-`credits` / `credit_multiplier` / `free` / `description` 为可选字段，仅当上游提供时出现。
+`credits` / `credit_multiplier` / `free` / `description` 为可选字段，仅当上游提供时出现。定价字段口径：
+
+- `credits`：上游返回的原始信元倍率字符串，存在即保留（如国内站 `"1"`、国际站 `"x0.00 credits"` / `"x0.29 credits"`）。
+- `credit_multiplier`：严格解析 `credits` 得到的数值倍率；接受 `x0.00 credits`、`x0.00`、`x0`、`0`、`0.00` 等写法（忽略大小写与空白），空串、`<nil>`、`NaN`、`Inf`、负数及尾部多余 token 均视为无法解析。
+- `free` 为三态：`true` = 生效倍率为 `0`；`false` = 生效倍率大于 `0`；**省略** = 没有 `credits` 或无法解析（定价未知）。生效倍率来自原始 `credits` 叠加当前生效的整日 `modelPromotions`（`enabled`、validFrom/validUntil 内、无 `daily` 分时窗；`discountedCredits` 可解析时优先，其次 `factor * 基础倍率`；折扣后为 0 时标记免费）。分时/夜间促销（带 `daily`）不标免费；试用横幅模型不继承 target 的牌价，保持未知。客户端不得把省略当作 `false`。
+- **免费模型豁免积分保护**：0 credit 免费模型（规范公开名带 `-free` 且 `free=true`）选号时不受选号积分下限（`quotaFloor`）、额度耗尽阻塞与 quota 来源冷却保护影响；仍遵守普通/模型级上游冷却。免费请求的成功（credit=0）也不会清除账号的 quota 冷却快照。付费/未知定价模型仍按原保护选号；出图接口不按聊天免费模型名豁免。免费表 5 分钟过期（fail-closed），后台每 2 分钟刷新编目，带 `-free` 后缀的请求在冷启动/过期时会做一次有界同步刷新；切换站点/产品会清空别名与免费表。
+
+**生效零倍率是免费的权威口径**：`free` 由 `credits` 与当前生效整日 `modelPromotions` 计算出的生效倍率决定；上游原始 ID 的 `-free` / `-paid` / `-sg` 等后缀以及 `tags` 都不是定价依据（例如 `*-free` 但生效倍率为正时 `free` 仍为 `false`；无后缀且生效倍率为 `0` 时为 `true`）。同一模型 ID 在不同站点可以有不同倍率与 `free` 值。
+
+**公开模型 ID 规范**：上游目录里的定价/区域副本后缀（`-paid`、`-sg`、`-free`）会被归并为模型族，公开列表不再暴露这些原始副本名：
+
+- 零消耗（`free=true`）的副本统一命名为 `<base>-free`（例如上游 `hy4.1-flash` 的 0 倍率行对外是 `hy4.1-flash-free`，`quick-answer` 对外是 `quick-answer-free`）。
+- 非零消耗或定价未知的副本对外使用正常基础名 `<base>`，优先保留无后缀行，其次 `-paid`、`-sg`；同族同价的付费副本只保留一个（例如 `hy4.1-flash-paid` 对外为 `hy4.1-flash`，`deepseek-v4.1-flash-sg` 对外为 `deepseek-v4.1-flash`，重复的 `kimi-k3.2-flash-paid` 被合并掉）。
+- `/v1/models` 的 `id` 与管理台模型目录的 `id`/`modelId` 都是上述规范公开名；管理台 JSON 的 `upstreamId` 保留真实上游 ID。客户端用公开 ID 请求对话/出图等接口时，代理按站点自动映射回真实上游 ID，用量记录里的 `routedModel` 体现实际发送名（例如请求 `hy4.1-flash-free` 时 `routedModel` 为 `hy4.1-flash`）。
+- 免费判定来自生效倍率（`credits` + 当前整日促销，见上），规范的 `-free` 后缀只是对外展示标记，不会反过来影响定价。
 
 `context_length` / `max_input_tokens` / `max_output_tokens` / `limit` 透传上游 `/v3/config` 的 `maxInputTokens`（缺省回落 `maxAllowedSize`）与 `maxOutputTokens`。客户端应使用这些值作为上下文窗与输出预算，而不是把 1M 窗口再按比例预留一大块输出（例如 DeepSeek V4 Flash 上游输出上限是 5 万）。
 
@@ -418,6 +432,8 @@ usage chunk 形如：
 - **Basic Auth**：用户名 `admin` 或留空，密码为 admin 密码
 - **Bearer**：`Authorization: Bearer <admin 密码>`。网关 API Key 只用于 `/v1`，不再授予管理台权限：管理台会返回所有 Key 的明文，API Key 是分发给每个客户端的凭据，不能凭它读取或改动账号池
 
+> 认证失败按来源 IP 限速（连续失败 5 次后指数退避 2s→5min，返回 `429` + `Retry-After`；成功重置）。仅当连接来自本机回环反代（nginx/cloudflared）时采信 `X-Real-IP` / `X-Forwarded-For` 最右项作为真实客户端 IP；公网直连不信任代理头，避免共享代理 IP 导致限速锁死管理员。设置新管理密码要求至少 8 字符且拒绝常见弱口令/重复字符（空字符串仍表示关闭密码）；旧短密码仍可登录，仅新设置校验。OAuth start/poll/callback/launch 已在服务端串行化，旧在途轮询/回调不能覆盖新会话，Cookie token 仅接受安全字符集且鉴权通过后才下发。
+
 > 已移除 `?password=` query 认证——密钥会泄进代理日志、浏览器历史与 Referer。
 
 ---
@@ -426,11 +442,15 @@ usage chunk 形如：
 
 统一前缀 `/direct-admin/api/`。鉴权同 Admin UI。
 
-**CSRF**：跨域的写请求（非 GET/HEAD，`Origin` 与本站不一致）返回 `403`：
+**安全响应头**：`/direct-admin`、`/direct-admin/api/*` 与 OAuth 页面/401/403 统一返回 `X-Frame-Options: DENY`、`Content-Security-Policy: frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-store`。
+
+**CSRF**：浏览器写请求（非 GET/HEAD）需满足：`Sec-Fetch-Site` 不得为跨站；`Origin`/`Referer` 必须匹配请求 `Host` 或配置的 `CODEBUDDY_PROXY_PUBLIC_BASE_URL`（**不信任 `X-Forwarded-Host`**，拒绝 `Origin: null`）。无 Origin/Referer 的本地回环（CLI/curl）、显式 Bearer 客户端，或 **Basic + `Content-Type: application/json`** 的脚本客户端仍可用（表单/跨站 fetch 无法携带 JSON 类型）；带副作用的 GET（`status?fresh=1`、`codebuddy/models?fresh=1`、`model-routes`、`checkin-config`）也要求同源证明、Bearer 或回环。不满足时返回 `403`：
 
 ```json
 {"ok":false,"error":"cross-origin admin mutation blocked"}
 ```
+
+**输入校验**：`/pool-site`、`/pool-product`、`/checkin-config`、`/model-routes` 等配置保存接口对坏 JSON、空 body、`{}` 或缺失必填字段返回 `400`，不会静默清空/改写配置；`model-routes` 与 `checkin-config` 的读改写与多步落盘已在服务端串行化/带回滚。
 
 ### 运行态
 
@@ -438,7 +458,7 @@ usage chunk 形如：
 |--------|------|------|
 | GET | `/direct-admin/api/concurrency` | 按账号并发观测完整快照：`globalInFlight`、各账号 `inFlight` / `rpm1` / `rpm5` / `rpm60` / `peakInFlight`（RPM 为最近 1/5/60 分钟请求数除以窗口分钟数，JSON 数字可带小数；秒级分桶，启动不足窗口也按完整窗口计算）、最近一小时限流事件（含触发瞬间在途数）。仅内存计数，进程重启后清空 |
 | GET | `/direct-admin/api/status` | 运行状态 + 账号摘要 + 配置快照；含 `version`、`build`（`version` / 可选 `commit` / `builtAt`）、进程级 `stats`、`concurrency` 数字汇总（`globalInFlight` / `accounts` / `rateLimits`，**均为数字**）。`?fresh=1` 时强制探活上游，并对两站已启用且有凭据的账号并行拉取最新 Credits（写入额度快照，响应带 `accountUsages`）；只有余额恢复证据才解除 `quota` 冷却，真实账号级和模型级限流保留。15 秒轮询不要带 `fresh` |
-| GET | `/direct-admin/api/usage` | 用量汇总 + 分页明细 + 趋势 `series`；默认落盘 `proxy-usage.json`（约 400 条环形缓冲 + 90 日汇总） |
+| GET | `/direct-admin/api/usage` | 用量汇总 + 分页明细 + 趋势 `series`；按 `account` / `model` 过滤时 `summary`、`series`、`byModel` 与明细共用过滤条件（`accounts`/`models` 下拉 facet 保持全量）；日期分桶与趋势固定按北京时间（UTC+8）；默认落盘 `proxy-usage.json`（约 400 条环形缓冲 + 90 日汇总） |
 | GET | `/direct-admin/api/client-config` | 前端配置（baseUrl / apiKey / site / requireApiKey） |
 | POST | `/direct-admin/api/client-config/generate-key` | 生成 `cbp_...` Key，写入 `~/.codebuddy/proxy.env`（或已有 `.env`）并立即生效 |
 | GET | `/direct-admin/api/admin-password` | 管理台密码状态 `{"ok":true,"enabled":bool}`，绝不返回密码本身 |
@@ -447,10 +467,10 @@ usage chunk 形如：
 | POST · PUT | `/direct-admin/api/pool-product` | 切换上游产品 `codebuddy` / `workbuddy`，回写 `.env`；国内国际账号共用同一选择 |
 | GET | `/direct-admin/api/checkin-config` | 返回每账号自动签到配置：`auto`（总开关）、`allowDirectFallback`、`checkinRetryMin` / `checkinRetryMax`（失败重试）、`rules[]`、`path`（规则文件路径） |
 | POST | `/direct-admin/api/checkin-config` | 保存 `{"auto":bool,"allowDirectFallback":bool,"checkinRetryMin":minutes,"checkinRetryMax":count,"rules":[{"accountId","enabled","start","end","mode","offset"}]}`；写 `proxy-checkin.json` 并把行为开关回写 `.env`，立即生效。非法时间、重复账号、跨零点窗口返回 `400` |
-| GET | `/direct-admin/api/checkin-log` | 最近签到结果（48 小时，按站点分桶）：`entries[]` 含 `accountId` / `day` / `at`（计划时刻）/ 可选 `ranAt`（执行时刻，旧记录回退 `at`）/ `ok` / `already` / `credits` / `message`，供管理台签到徽章与日志表使用 |
-| GET | `/direct-admin/api/model-routes` | 返回跨区模型路由表：`rules[]`（每条含 `fromSite` / `match` / 可选 `mode` / `site` / `target` / `note`）、`catalog`（两站可选模型，下拉用）、`path` |
+| GET | `/direct-admin/api/checkin-log` | 最近签到结果（48 小时，按站点分桶）：`entries[]` 含 `accountId` / `day` / `at`（计划时刻）/ 可选 `ranAt`（执行时刻，旧记录回退 `at`）/ `ok` / `already` / `credits` / `message` / `egress`（出口 URL 的 userinfo 已脱敏为 `***`，历史日志读取时自动脱敏并迁移）；供管理台签到徽章与日志表使用 |
+| GET | `/direct-admin/api/model-routes` | 返回跨区模型路由表：`rules[]`（每条含 `fromSite` / `match` / 可选 `mode` / `site` / `target` / `note`）、`catalog`（两站可选模型，下拉用）、`path`、`titleRoute`、`freeModels`（按 `domestic` / `global` 两站分别计算的已知免费模型 ID 列表；判定口径同 `GET /v1/models`，仅零倍率且解析成功者计入，后缀与 `tags` 不参与） |
 | POST | `/direct-admin/api/model-routes` | 保存 `{"rules":[...]}`。`fromSite` 必填（`domestic` / `global`），缺失的旧规则一律不生效且在写回时被 `400` 拒绝；`mode` 可选 `always`（默认，命中即改写）或 `onExhausted`（源区域该模型无候选、额度低于下限或所有候选限流时才改写）；同源站/源模型的多条规则按文件顺序构成备用链，实际上游额度失败且同区无可换账号时也会推进；显式站点及固定账号不套用路由 |
-| GET | `/direct-admin/api/quota-floor` | 返回选号积分下限 `{"quotaFloor":<credits>}`，`0` = 不启用 |
+| GET | `/direct-admin/api/quota-floor` | 返回选号积分下限 `{"quotaFloor":<credits>}`，`0` = 不启用；低于下限仅拦截付费/未知定价模型，0 credit 免费模型豁免 |
 | POST | `/direct-admin/api/quota-floor` | 保存 `{"quotaFloor":<credits>}`；负数返回 `400`，热更新立即作用于选号并回写 `.env` |
 
 状态中的 `accounts.activeEnabledCount` 仅表示当前区域已启用数量；
@@ -472,6 +492,10 @@ usage chunk 形如：
 | GET | `/direct-admin/api/codebuddy/accounts/{id}/usage` | 拉取该账号 Credits（剩余/总额） |
 | POST | `/direct-admin/api/codebuddy/accounts/{id}/refresh-token` | 强制刷新 token |
 | POST | `/direct-admin/api/codebuddy/accounts/{id}/test` | 钉死该账号发最小 chat，验证可用性与延迟；body 可选 `{"model":"..."}`，省略时取缓存目录最低倍率模型 |
+| GET | `/direct-admin/api/codebuddy/accounts/{id}/profile` | 返回该账号缓存的脱敏 WorkBuddy 画像（无缓存时 `profile: null`，**不请求上游**）。画像仅含脱敏手机/邮箱、联系方式布尔、头像存在标记 `hasAvatar`（不返回头像 URL）与企业身份字段与 `identities[]` 多身份列表；不返回原始 token/手机号/邮箱/uin/wechatOpenId/mpOpenId/oneidAccountId/uniqueUserId |
+| POST | `/direct-admin/api/codebuddy/accounts/{id}/profile/refresh` | 拉取 WorkBuddy 资料接口（CN/GL 主路径 `GET /v2/plugin/accounts`，CN 404/405/501 或结构不含/空 `accounts[]` 时回退 `GET /v2/plugin/account`；使用账号 Bearer、出口与 APIEndpoint/BaseURL/Domain 规则），校验 uid 一致性后持久化安全画像并返回。上游错误返回 `502` JSON（可带 `code`/`upstreamStatus`/缓存 `profile` 与 `warning`），uid 不一致返回 `409`；受现有 admin 鉴权与 CSRF 保护 |
+| POST | `/direct-admin/api/codebuddy/accounts/backfill-profiles` | 为存量账号顺序回填 WorkBuddy 画像（可选 body `{"limit":N}`，默认全量；每号 6s 超时、支持取消，跳过禁用账号）。返回 `{ok,attempted,updated,failed,skipped}`，不返回账号 PII；受 admin 鉴权与 CSRF 保护 |
+| POST | `/direct-admin/api/codebuddy/accounts/sanitize-identities` | 清理旧 accounts.json 中的原始邮箱/手机：`authStatus.userId` 为 PII 且有 `Profile.UID` 时替换为 UID，否则跳过并计入 `skipped`/`needsProfile`；`userName`/`userNickname` 为 PII 时用安全的 `Profile.Nickname` 替换否则清空；`label`/昵称 PII 用掩码脱敏。body 默认 dry-run（`{"dryRun":true}`），仅 `{"confirm":true}` 才一次落盘（两者同时为真返回 400）。返回 `{ok,dryRun,scanned,updated,skipped,needsProfile,changes:[{accountId,fields}]}`，不返回值；受 admin 鉴权与 CSRF 保护 |
 | POST | `/direct-admin/api/codebuddy/checkin` | 对指定号池内已启用账号批量每日签到；body 可选 `{"site":"domestic"}`，省略时跟随当前激活号池（`CODEBUDDY_SITE`） |
 | POST | `/direct-admin/api/codebuddy/test` | 对指定号池内已启用账号批量 chat 测试（串行 + 小间隔）；body 可选 `{"site":"...","model":"..."}`，路径与 `checkin` 同级以免被 `accounts/{id}` 吞掉 |
 

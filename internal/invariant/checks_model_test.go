@@ -31,6 +31,17 @@ func TestI8ModelSubstitution(t *testing.T) {
 		{"真被换成别的模型", "deepseek-v4.1-flash", "", "glm-5.3-flash", true},
 		{"路由改写后与回显一致", "alias", "deepseek-v4.1-flash", "deepseek-v4.1-flash", false},
 		{"路由改写后上游又换了", "alias", "deepseek-v4.1-flash", "glm-5.3-flash", true},
+		{"目录别名翻译后上游回显规范名", "hy4.1-flash-free", "hy4.1-flash", "hy4.1-flash-free", false},
+		{"目录别名翻译后上游回显真实名", "hy4.1-flash-free", "hy4.1-flash", "hy4.1-flash", false},
+		{"别名目标上游回显公开变体名", "deepseek-v4.1-flash", "hy4.1-flash", "hy4.1-flash-free", false},
+		{"别名目标上游回显付费变体名", "deepseek-v4.1-flash", "hy4.1-flash", "hy4.1-flash-paid", false},
+		// 与 gateway modelMismatch 对齐：真正跨模型路由/标题改写后，即使上游
+		// 回显原请求名，也说明跑的不是我们发的模型，仍必须报 I8。
+		{"路由改写后上游回显原请求名", "hy4std", "glm-5.3-flash", "hy4std", true},
+		{"标题改写后上游回显原请求名", "deepseek-v4.1-flash", "hy4flash-free", "deepseek-v4.1-flash", true},
+		// 不带连字符的 -free 结尾不是变体后缀，不能按同族放行。
+		{"非变体后缀不误判同族", "hy4free", "", "hy4", true},
+		{"hy4std 与 hy4 仍不是已知别名", "hy4std", "", "hy4", true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

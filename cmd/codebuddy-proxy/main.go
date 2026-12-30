@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -57,6 +58,36 @@ func main() {
 	}
 	srv := server.New(cfg, svc)
 	go srv.Checkin.Run(watchCtx)
+	// 启动后后台预热两站公开模型目录，并周期刷新：既填充 60s 缓存，也建立/更新
+	// 公开模型名 → 真实上游 ID 的别名与免费表（有 5min TTL，避免上游限免结束
+	// 后长期错误豁免积分保护）。两站独立超时，避免一站卡住拖死另一站。
+	go func() {
+		warmAll := func() {
+			var wg sync.WaitGroup
+			for _, site := range []string{"domestic", "global"} {
+				site := site
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					warmCtx, cancel := context.WithTimeout(watchCtx, 15*time.Second)
+					defer cancel()
+					_, _ = svc.ListModelsForSite(warmCtx, site, false)
+				}()
+			}
+			wg.Wait()
+		}
+		warmAll()
+		ticker := time.NewTicker(2 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				warmAll()
+			}
+		}
+	}()
 
 	printStartupBanner(cfg, generatedKey)
 	logger.Debug("codebuddy proxy starting",
@@ -118,6 +149,7 @@ func main() {
 type updateHandoff interface {
 	Commit() error
 	RestartOriginal(string) error
+	Recover(string) error
 }
 
 // finishUpdate 在排空失败时保留助手，让它等本进程退出后重启原版本。
@@ -125,12 +157,21 @@ type updateHandoff interface {
 func finishUpdate(ctx context.Context, shutdown func(context.Context) error, handoff updateHandoff) error {
 	if err := shutdown(ctx); err != nil {
 		message := fmt.Sprintf("更新排空失败，已取消更新并重新启动原程序：%v", err)
-		if restartErr := handoff.RestartOriginal(message); restartErr != nil {
+		if restartErr := handoff.Recover(message); restartErr != nil {
 			return fmt.Errorf("更新排空失败：%w；重启原程序交接失败：%v", err, restartErr)
 		}
 		return nil
 	}
-	return handoff.Commit()
+	if err := handoff.Commit(); err != nil {
+		// 监听已关闭且 Commit 未送达：不能直接 exit 让服务永久消失。
+		// 先尝试经助手重启原程序；助手已死时 Recover 会直接拉起原二进制。
+		message := fmt.Sprintf("更新交接失败，已取消更新并重新启动原程序：%v", err)
+		if restartErr := handoff.Recover(message); restartErr != nil {
+			return fmt.Errorf("更新交接失败：%w；重启原程序交接失败：%v", err, restartErr)
+		}
+		return nil
+	}
+	return nil
 }
 
 func logLevel() slog.Level {

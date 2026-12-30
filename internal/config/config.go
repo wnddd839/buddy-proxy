@@ -48,6 +48,19 @@ const (
 	SystemPromptModeFold  = "fold"
 	SystemPromptModeStrip = "strip"
 
+	// WireProfile* 控制出站请求的线协议身份（见 docs/WORKBUDDY-WIRE-PROFILE.md）。
+	// legacy 是默认值：保持现有出站字节完全不变。
+	// workbuddy-cli 对齐 WorkBuddy 桌面端 5.13.x + 内置 CLI 2.185.0 的请求头/体/ID。
+	WireProfileLegacy       = "legacy"
+	WireProfileWorkBuddyCLI = "workbuddy-cli"
+
+	// WorkBuddy Wire 平台画像。
+	WirePlatformMacOSARM64  = "macos-arm64"
+	WirePlatformWindowsX64  = "windows-x64"
+	WirePrivateDataTrue     = "true"
+	WirePrivateDataFalse    = "false"
+	WirePrivateDataOfficial = "official"
+
 	DefaultIdleConnTimeout     = 90 * time.Second
 	DefaultMaxIdleConns        = 100
 	DefaultMaxIdleConnsPerHost = 20
@@ -113,6 +126,10 @@ type Config struct {
 	CheckinRetryInterval time.Duration
 	// CheckinRetryMax 是当天最多重试几次（不含首次尝试，默认 1）。
 	CheckinRetryMax int
+	// CheckinGrowthRedeem 每天自动兑换可领的连签成长档位（默认关闭，CN/国际均支持）。
+	CheckinGrowthRedeem bool
+	// CheckinGrowthActivity 每天自动通过控制台会话点亮「今日活跃」（默认关闭；会消耗少量积分）。
+	CheckinGrowthActivity bool
 	// SystemPromptMode 是 system 提示词处理策略，取值 auto / keep / fold / strip。
 	SystemPromptMode string
 	// SystemStripDisabled 是「首试前剥掉已知指纹」的总开关（**跳过式**）。
@@ -129,7 +146,8 @@ type Config struct {
 	// 零值 = 回传。DeepSeek 规范要求带 tools 时回传 reasoning_content，
 	// LiteLLM / OpenRouter / vLLM 也都回传；置 true 才退回旧的「一律删除」。
 	ReasoningReplayDisabled bool
-	// QuotaFloorCredits 是账号积分低于该值时不再参与选号（0 = 不启用）。
+	// QuotaFloorCredits 是账号积分低于该值时不再参与付费模型选号（0 = 不启用；
+	// 0 credit 免费模型豁免该保护）。
 	// 数据源是缓存的 billing credits（QuotaRemaining），与配额耗尽同一口径。
 	QuotaFloorCredits float64
 	// SystemEchoUser 为 true 时，在透传 system 的同时把同一份内容复制一份
@@ -144,6 +162,27 @@ type Config struct {
 	// 默认开启：token 数来自上游 usage（本来就有），字符成分是本地纯算术，
 	// 实测每请求 < 0.1ms。关闭的场景：怀疑它造成误报、或想彻底去掉这部分开销。
 	TokFingerprintDisabled bool
+
+	// WireProfile 是出站线协议画像：legacy（默认）或 workbuddy-cli。
+	// 未知值按 fail-safe 回退 legacy（NormalizeWireProfile）。
+	WireProfile string
+	// WirePlatform 是 WorkBuddy CLI 平台画像：macos-arm64（默认）或 windows-x64。
+	WirePlatform string
+	// WirePrivateDataMode 控制 X-Private-Data：true（默认）| false | official。
+	// official = CN 个人号 false，GL 个人号/企业号 true，企业号始终 true。
+	WirePrivateDataMode string
+	// WireGzipDisabled 关闭 workbuddy-cli 聊天请求体的 gzip（默认开启 gzip）。
+	// 用「disabled」保持零值=启用，避免未走 Load 的构造路径意外退回明文。
+	WireGzipDisabled bool
+	// WireEmitStainlessTimeout 发送抓包中默认缺席的第 8 个 x-stainless 头（X-Stainless-Timeout: 1200）。
+	WireEmitStainlessTimeout bool
+	// WireGrowthEvent 在 GL 用户发言时补 extra_vars.growthEvent（默认关闭）。
+	WireGrowthEvent bool
+	// WireHTTP2Disabled 关闭出站 HTTP/2 协商（ALPN 仅 http/1.1）；零值=保持现有 HTTP/2 行为。
+	WireHTTP2Disabled bool
+	// WirePromptCacheKeyPassthrough 开关 workbuddy-cli 的客户端显式 prompt_cache_key 透传。
+	// 默认关闭：官方 CLI 不发该字段，文档 §3.4 推荐默认不补也不透传。
+	WirePromptCacheKeyPassthrough bool
 
 	adminPasswordEnvFiles dotEnvFiles // 启动时的 env 文件搜索顺序
 }
@@ -197,6 +236,8 @@ func Load() Config {
 		CheckinAllowDirectFallback: envBool("CODEBUDDY_PROXY_CHECKIN_ALLOW_DIRECT_FALLBACK", "", false),
 		CheckinRetryInterval:       envDuration("CODEBUDDY_PROXY_CHECKIN_RETRY_INTERVAL_MS", "", DefaultCheckinRetryInterval),
 		CheckinRetryMax:            envInt("CODEBUDDY_PROXY_CHECKIN_RETRY_MAX", "", DefaultCheckinRetryMax),
+		CheckinGrowthRedeem:        envBool("CODEBUDDY_PROXY_CHECKIN_GROWTH_REDEEM", "", false),
+		CheckinGrowthActivity:      envBool("CODEBUDDY_PROXY_CHECKIN_GROWTH_ACTIVITY", "", false),
 		QuotaFloorCredits:          envFloat("CODEBUDDY_PROXY_QUOTA_FLOOR_CREDITS", 0),
 		SystemEchoUser:             envBool("CODEBUDDY_PROXY_SYSTEM_ECHO_USER", "", false),
 		TokFingerprintDisabled:     envBool("CODEBUDDY_PROXY_TOK_FP_OFF", "", false),
@@ -204,8 +245,16 @@ func Load() Config {
 		ReasoningReplayDisabled:    envBool("CODEBUDDY_PROXY_REASONING_REPLAY_OFF", "", false),
 		// 两个都是「跳过式」开关：只有显式写 0/false 才关闭剥离。
 		// 不配置 = 开启，与 v0.7.7 行为一致。
-		SystemStripDisabled:          envBool("CODEBUDDY_PROXY_SYSTEM_STRIP_OFF", "", false),
-		SystemStripAssistantDisabled: envBool("CODEBUDDY_PROXY_SYSTEM_STRIP_ASSISTANT_OFF", "", false),
+		SystemStripDisabled:           envBool("CODEBUDDY_PROXY_SYSTEM_STRIP_OFF", "", false),
+		SystemStripAssistantDisabled:  envBool("CODEBUDDY_PROXY_SYSTEM_STRIP_ASSISTANT_OFF", "", false),
+		WireProfile:                   NormalizeWireProfile(firstEnv("CODEBUDDY_WIRE_PROFILE")),
+		WirePlatform:                  NormalizeWirePlatform(firstEnv("CODEBUDDY_WIRE_PLATFORM")),
+		WirePrivateDataMode:           NormalizeWirePrivateDataMode(firstEnv("CODEBUDDY_WIRE_PRIVATE_DATA_MODE")),
+		WireGzipDisabled:              !envBoolDefault("CODEBUDDY_WIRE_GZIP", true),
+		WireEmitStainlessTimeout:      envBool("CODEBUDDY_WIRE_STAINLESS_TIMEOUT", "", false),
+		WireGrowthEvent:               envBool("CODEBUDDY_WIRE_GROWTH_EVENT", "", false),
+		WireHTTP2Disabled:             !envBoolDefault("CODEBUDDY_WIRE_HTTP2", true),
+		WirePromptCacheKeyPassthrough: envBool("CODEBUDDY_WIRE_PROMPT_CACHE_KEY", "", false),
 	}
 
 	// 管理台密码为空则开放管理页（本地友好）。
@@ -329,6 +378,16 @@ func envInt(primary, fallback string, def int) int {
 
 func envBool(primary, fallback string, def bool) bool {
 	raw := strings.ToLower(firstEnv(primary, fallback))
+	if raw == "" {
+		return def
+	}
+	return raw == "1" || raw == "true" || raw == "yes" || raw == "on"
+}
+
+// envBoolDefault 与 envBool 相同，但允许调用方指定缺省值；显式设置为假值
+// （0/false/no/off）时返回 false。
+func envBoolDefault(primary string, def bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv(primary)))
 	if raw == "" {
 		return def
 	}
@@ -530,6 +589,37 @@ func NormalizeProduct(value string) string {
 		return "workbuddy"
 	default:
 		return "codebuddy"
+	}
+}
+
+// NormalizeWireProfile 归一 wire profile；空值/未知值一律 fail-safe 回退 legacy。
+// 选择回退而非启动报错：配置拼写错误不能让网关拒绝启动，且 legacy 是已验证的安全默认。
+func NormalizeWireProfile(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), WireProfileWorkBuddyCLI) {
+		return WireProfileWorkBuddyCLI
+	}
+	return WireProfileLegacy
+}
+
+// NormalizeWirePlatform 归一出站平台画像；未知值回退 macos-arm64。
+func NormalizeWirePlatform(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case WirePlatformWindowsX64, "windows", "win", "win64", "x64":
+		return WirePlatformWindowsX64
+	default:
+		return WirePlatformMacOSARM64
+	}
+}
+
+// NormalizeWirePrivateDataMode 归一 X-Private-Data 策略；未知值回退 true（隐私保守）。
+func NormalizeWirePrivateDataMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case WirePrivateDataFalse, "0", "no", "off":
+		return WirePrivateDataFalse
+	case WirePrivateDataOfficial, "official-default":
+		return WirePrivateDataOfficial
+	default:
+		return WirePrivateDataTrue
 	}
 }
 

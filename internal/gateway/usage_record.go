@@ -163,6 +163,9 @@ func (s *Service) submitInvariantRecord(input ChatRecordInput) {
 	if sink == nil {
 		return
 	}
+	// 决策日志按 30 天 retention 惰性清理：请求路径上顺手触发（最多每小时一次），
+	// 与 systemprompt 的 maybePruneSystemPromptStore 同款做法，避免只在启动时清一次。
+	s.maybePruneInvariants(sink)
 	rec := decision.Record{
 		Kind:             decision.KindRequest,
 		At:               input.Started.UnixMilli(),
@@ -271,7 +274,46 @@ func modelMismatch(requested, routed, upstream string) bool {
 	if isAutoFamily(sent) {
 		return false
 	}
-	return normalizeModelName(sent) != normalizeModelName(upstream)
+	// 公开模型名可能经目录别名翻译后才发给上游（如 hy4.1-flash-free →
+	// hy4.1-flash）；上游可能回显真实 ID，也可能回显用户请求的规范名。
+	// 但仅当发送名与回显名同属一个模型族（别名关系）时才放行：模型路由/
+	// 标题改写真的换了模型时，上游回显原请求名仍必须判为替换。
+	if sameModelAliasFamily(sent, upstream) {
+		return false
+	}
+	return true
+}
+
+// modelVariantBase 去掉公开名/上游名上的定价/区域变体后缀（-paid/-sg/-free），
+// 得到用于判定「是否同一模型的目录别名」的基础名。
+func modelVariantBase(model string) string {
+	model = strings.ToLower(strings.TrimSpace(stripModelSitePrefix(strings.TrimSpace(model))))
+	for {
+		trimmed := false
+		for _, suffix := range []string{"-paid", "-sg", "-free"} {
+			if strings.HasSuffix(model, suffix) && len(model) > len(suffix) {
+				model = strings.TrimSuffix(model, suffix)
+				trimmed = true
+				break
+			}
+		}
+		if !trimmed {
+			break
+		}
+	}
+	return normalizeModelName(model)
+}
+
+// sameModelAliasFamily 判断两个名字是否指向同一模型（含目录别名变体后缀）。
+func sameModelAliasFamily(a, b string) bool {
+	na, nb := normalizeModelName(a), normalizeModelName(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	if na == nb {
+		return true
+	}
+	return modelVariantBase(a) == modelVariantBase(b)
 }
 
 // isAutoFamily：auto / auto-* / 空（先剥站点前缀，cn:auto 也是 auto）。
@@ -419,7 +461,12 @@ func (s *Service) recordWatchSample(input ChatRecordInput, durationMs int64) {
 		Ok:              input.Ok,
 		ReasoningAsked:  input.ReasoningRequested,
 		ReasoningTokens: reasoning,
-		DurationMs:      durationMs,
+		// 标题改写 / 网关主动清掉 reasoning_effort 时，上游本来就不被要求推理，
+		// 这类请求不能算「推理字段缺失」。客户端明确给了档位，但最终出站
+		// reasoning_effort 为空，正是「网关没向模型要求思考」的可观测证据。
+		ReasoningOptional: input.TitleRewrite ||
+			(input.ReasoningRequested && input.ReasoningEffort != "" && input.ReasoningTier == ""),
+		DurationMs: durationMs,
 	})
 }
 

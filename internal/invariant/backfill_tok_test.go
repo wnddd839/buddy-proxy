@@ -112,4 +112,64 @@ func TestBackfillSkipsSampledRecords(t *testing.T) {
 	}
 }
 
+// 回扫必须与在线 observeTokOnce 用同一套跳过条件：HasTools / SystemEchoed /
+// Tiny/None 桶 / 失败或取消 / 空模型都不能污染 I9 基线。
+func TestBackfillSkipsRecordsExcludedOnline(t *testing.T) {
+	st, err := decision.OpenStore(t.TempDir(), 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	appendRec := func(offset int, rec decision.Record) {
+		t.Helper()
+		rec.Kind = decision.KindRequest
+		rec.At = now.Add(-time.Hour).UnixMilli() + int64(offset)
+		if err := st.Append(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 3 条干净基线样本。
+	for i := 0; i < 3; i++ {
+		appendRec(i, decision.Record{Model: "m", Ok: true, TokBucket: tokfp.BucketCJK, TokRatio: 0.6371})
+	}
+	// 以下都不应进入基线（在线会跳过）。
+	for i := 0; i < 3; i++ {
+		appendRec(10+i, decision.Record{Model: "m", Ok: true, HasTools: true, TokBucket: tokfp.BucketCJK, TokRatio: 0.95})
+		appendRec(20+i, decision.Record{Model: "m", Ok: true, SystemEchoed: true, TokBucket: tokfp.BucketCJK, TokRatio: 0.31})
+	}
+	for i := 0; i < 3; i++ {
+		appendRec(30+i, decision.Record{Model: "m", Ok: true, TokBucket: tokfp.BucketTiny, TokRatio: 0.5})
+		appendRec(40+i, decision.Record{Model: "m", Ok: true, TokBucket: tokfp.BucketNone, TokRatio: 0.5})
+		appendRec(50+i, decision.Record{Model: "m", Ok: false, TokBucket: tokfp.BucketCJK, TokRatio: 0.2})
+		appendRec(60+i, decision.Record{Model: "m", Ok: true, Canceled: true, TokBucket: tokfp.BucketCJK, TokRatio: 0.2})
+		appendRec(70+i, decision.Record{Model: "failed-model", Ok: false, TokBucket: tokfp.BucketCJK, TokRatio: 0.5})
+	}
+
+	state := NewState(64, 64)
+	sink := NewSink(st, DefaultRegistry(), state, 50, 128)
+	if err := sink.Backfill(now); err != nil {
+		t.Fatal(err)
+	}
+
+	b, ok := state.TokBaseline("m", tokfp.BucketCJK)
+	if !ok {
+		t.Fatalf("干净样本应重建基线：%+v", state.TokBaselines())
+	}
+	if b.Samples != 3 {
+		t.Fatalf("基线样本应只有 3 条干净样本，实际 %d（被污染记录混入）", b.Samples)
+	}
+	if b.Fast < 0.63 || b.Fast > 0.64 || b.Slow < 0.63 || b.Slow > 0.64 {
+		t.Fatalf("基线区间被污染：%+v", b)
+	}
+	for _, key := range []struct{ model, bucket string }{
+		{"m", tokfp.BucketTiny},
+		{"m", tokfp.BucketNone},
+		{"failed-model", tokfp.BucketCJK},
+	} {
+		if got, exists := state.TokBaseline(key.model, key.bucket); exists {
+			t.Fatalf("%s|%s 不应进基线：%+v", key.model, key.bucket, got)
+		}
+	}
+}
+
 var _ = tokfp.MaxScanChars

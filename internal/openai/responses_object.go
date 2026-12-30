@@ -56,7 +56,12 @@ func NewResponseObject(id, model string, req *ResponsesRequest) ResponseObject {
 
 // ResponseFromTurn 把内部 Turn 渲染为完整 Response（非流式与 completed 帧共用）。
 func ResponseFromTurn(turn provider.Turn, id, model string, req *ResponsesRequest) ResponseObject {
-	output := OutputItemsFromTurn(turn)
+	return responseFromTurn(turn, id, model, req, streamItemIDs{})
+}
+
+// responseFromTurn 在流式 completed 帧里复用前面事件已发出的 item ID。
+func responseFromTurn(turn provider.Turn, id, model string, req *ResponsesRequest, ids streamItemIDs) ResponseObject {
+	output := outputItemsFromTurn(turn, ids)
 	usage := ResponsesUsageFromProvider(turn.Usage)
 	obj := responseObject(id, model, req, "completed", output, &usage, nil)
 	reason := ""

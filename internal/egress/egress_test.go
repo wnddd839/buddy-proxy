@@ -61,13 +61,16 @@ func TestParse(t *testing.T) {
 }
 
 func TestMaskHidesPassword(t *testing.T) {
-	if got := Mask("socks5://alice:s3cret@127.0.0.1:17083"); strings.Contains(got, "s3cret") {
-		t.Fatalf("Mask 泄露密码: %s", got)
-	} else if got != "socks5://alice:***@127.0.0.1:17083" {
+	if got := Mask("socks5://alice:s3cret@127.0.0.1:17083"); strings.Contains(got, "s3cret") || strings.Contains(got, "alice") {
+		t.Fatalf("Mask 泄露凭据: %s", got)
+	} else if got != "socks5://***@127.0.0.1:17083" {
 		t.Fatalf("Mask 格式不对: %s", got)
 	}
 	if got := Mask("http://127.0.0.1:19120"); got != "http://127.0.0.1:19120" {
 		t.Fatalf("无密码时不该改写: %s", got)
+	}
+	if got := Mask("http://user:pass@proxy.example:8080/?token=SECRET-QUERY-CRED#frag"); strings.Contains(got, "SECRET") || strings.Contains(got, "pass") || strings.Contains(got, "user") {
+		t.Fatalf("Mask 泄露 query/userinfo: %s", got)
 	}
 }
 

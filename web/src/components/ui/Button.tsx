@@ -42,6 +42,7 @@ export function Button({
     <button
       type={type}
       disabled={disabled || loading}
+      aria-busy={loading || undefined}
       className={[
         'inline-flex items-center justify-center rounded-[var(--radius-sm)] transition-all duration-150 select-none cursor-pointer whitespace-nowrap shrink-0',
         'disabled:opacity-45 disabled:cursor-not-allowed active:scale-[0.99]',

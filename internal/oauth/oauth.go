@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -118,22 +119,17 @@ func (c *Client) requestAuthState(ctx context.Context, baseURL, nonce string) (s
 	req.Header = buildStartHeaders(baseURL)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return "", "", err
+		return "", "", fmt.Errorf("CodeBuddy auth/state request failed")
 	}
 	defer resp.Body.Close()
 	payload, _ := readJSON(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, _ := json.Marshal(payload)
-		return "", "", fmt.Errorf("CodeBuddy auth/state failed with %d: %s", resp.StatusCode, strutil.Truncate(string(raw), 200))
+		return "", "", fmt.Errorf("CodeBuddy auth/state failed with HTTP %d", resp.StatusCode)
 	}
 	code, _ := payload["code"].(float64)
 	data, _ := payload["data"].(map[string]any)
 	if int(code) != 0 || data == nil {
-		msg, _ := payload["msg"].(string)
-		if msg == "" {
-			msg = fmt.Sprintf("CodeBuddy auth/state error (code %v)", payload["code"])
-		}
-		return "", "", fmt.Errorf("%s", msg)
+		return "", "", fmt.Errorf("CodeBuddy auth/state error (code %d)", int(code))
 	}
 	authState := strings.TrimSpace(fmt.Sprint(data["state"]))
 	authURL := strings.TrimSpace(fmt.Sprint(data["authUrl"]))
@@ -157,28 +153,31 @@ func (c *Client) Poll(ctx context.Context, site, authState string) (PollResult, 
 	req.Header = buildPollHeaders(baseURL)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return PollResult{}, err
+		return PollResult{Status: "error", Message: "token poll request failed"}, nil
 	}
 	defer resp.Body.Close()
 	payload, _ := readJSON(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return PollResult{Status: "error", Message: fmt.Sprintf("token poll HTTP %d", resp.StatusCode), Payload: payload}, nil
+		return PollResult{Status: "error", Message: fmt.Sprintf("token poll HTTP %d", resp.StatusCode)}, nil
 	}
 	if isPending(payload) {
 		return PollResult{
 			Status:  "pending",
-			Message: strutil.First(fmt.Sprint(payload["msg"]), "waiting for login"),
+			Message: "waiting for login",
 			Code:    payload["code"],
 		}, nil
 	}
 	if token := extractTokenData(payload); token != nil {
-		return PollResult{Status: "success", Message: "authenticated", TokenData: token, Payload: payload}, nil
+		return PollResult{Status: "success", Message: "authenticated", TokenData: token}, nil
+	}
+	msg := "unknown auth status"
+	if code, ok := asInt64(payload["code"]); ok {
+		msg = fmt.Sprintf("unknown auth status (code %d)", code)
 	}
 	return PollResult{
 		Status:  "unknown",
-		Message: strutil.First(fmt.Sprint(payload["msg"]), fmt.Sprint(payload["message"]), fmt.Sprintf("unknown auth status (code %v)", payload["code"])),
+		Message: msg,
 		Code:    payload["code"],
-		Payload: payload,
 	}, nil
 }
 
@@ -217,19 +216,20 @@ func (c *Client) Refresh(ctx context.Context, opts RefreshOptions) (*TokenData, 
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("CodeBuddy token refresh request failed")
 	}
 	defer resp.Body.Close()
 	payload, _ := readJSON(resp.Body)
 	token := extractTokenData(payload)
 	code, _ := payload["code"].(float64)
-	if (resp.StatusCode < 200 || resp.StatusCode >= 300) || (token == nil && code != 0) {
-		msg := strutil.First(fmt.Sprint(payload["error_description"]), fmt.Sprint(payload["error"]), fmt.Sprint(payload["msg"]), fmt.Sprint(payload["message"]), fmt.Sprintf("HTTP %d", resp.StatusCode))
-		return nil, fmt.Errorf("CodeBuddy token refresh failed with %d: %s", resp.StatusCode, strutil.Truncate(msg, 200))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("CodeBuddy token refresh failed with HTTP %d", resp.StatusCode)
+	}
+	if token == nil && code != 0 {
+		return nil, fmt.Errorf("CodeBuddy token refresh failed (code %d)", int(code))
 	}
 	if token == nil || token.BearerToken == "" {
-		msg := strutil.First(fmt.Sprint(payload["msg"]), fmt.Sprint(payload["message"]), "no access token")
-		return nil, fmt.Errorf("CodeBuddy token refresh returned no access token: %s", strutil.Truncate(msg, 200))
+		return nil, fmt.Errorf("CodeBuddy token refresh returned no access token")
 	}
 	if token.RefreshToken == "" {
 		token.RefreshToken = refreshToken
@@ -263,8 +263,15 @@ func AccountFromTokenData(token *TokenData, site, label string) accounts.Account
 		bearer = strings.TrimSpace(token.AccessToken)
 	}
 	claims := DecodeJWT(bearer)
-	userID := strutil.First(fmt.Sprint(claims["email"]), fmt.Sprint(claims["preferred_username"]), fmt.Sprint(claims["sub"]))
-	userName := strutil.First(fmt.Sprint(claims["name"]), fmt.Sprint(claims["preferred_username"]), fmt.Sprint(claims["email"]), userID)
+	// Never derive identity/display fields from email or preferred_username:
+	// only the non-PII JWT sub and nickname/name claims are eligible, and the
+	// label falls back to the product name.
+	userID := strutil.First(accounts.SanitizeIdentityValue(fmt.Sprint(claims["sub"])))
+	nickname := strutil.First(
+		accounts.SanitizeIdentityValue(fmt.Sprint(claims["nickname"])),
+		accounts.SanitizeIdentityValue(fmt.Sprint(claims["name"])),
+	)
+	userName := nickname
 	loggedIn := true
 	createdAt := time.Now().Unix()
 	expiresAt := int64(0)
@@ -274,7 +281,7 @@ func AccountFromTokenData(token *TokenData, site, label string) accounts.Account
 		expiresAt = exp * 1000
 	}
 	return accounts.CreateAccount(accounts.Account{
-		Label:          strutil.First(label, userName, userID, "CodeBuddy"),
+		Label:          strutil.First(accounts.SanitizeIdentityValue(label), "CodeBuddy"),
 		Enabled:        true,
 		Source:         "cli_credential",
 		Site:           config.NormalizeSite(site),
@@ -287,7 +294,7 @@ func AccountFromTokenData(token *TokenData, site, label string) accounts.Account
 			LoggedIn:     new(loggedIn),
 			UserID:       userID,
 			UserName:     userName,
-			UserNickname: strutil.First(fmt.Sprint(claims["nickname"]), fmt.Sprint(claims["name"])),
+			UserNickname: nickname,
 			AuthMode:     "cli_oauth",
 		},
 	})
@@ -400,11 +407,11 @@ func extractTokenData(payload map[string]any) *TokenData {
 		data = payload
 	}
 	access := strutil.First(
-		fmt.Sprint(data["accessToken"]),
-		fmt.Sprint(data["access_token"]),
-		fmt.Sprint(data["token"]),
-		fmt.Sprint(payload["accessToken"]),
-		fmt.Sprint(payload["access_token"]),
+		optionalString(data["accessToken"]),
+		optionalString(data["access_token"]),
+		optionalString(data["token"]),
+		optionalString(payload["accessToken"]),
+		optionalString(payload["access_token"]),
 		findBearerDeep(payload, 0),
 	)
 	if access == "" {
@@ -413,14 +420,35 @@ func extractTokenData(payload map[string]any) *TokenData {
 	return &TokenData{
 		BearerToken:      access,
 		AccessToken:      access,
-		TokenType:        strutil.First(fmt.Sprint(data["tokenType"]), fmt.Sprint(data["token_type"]), "Bearer"),
+		TokenType:        strutil.First(optionalString(data["tokenType"]), optionalString(data["token_type"]), "Bearer"),
 		ExpiresIn:        asInt64Default(data["expiresIn"], data["expires_in"]),
 		RefreshExpiresIn: asInt64Default(data["refreshExpiresIn"], data["refresh_expires_in"]),
-		RefreshToken:     strutil.First(fmt.Sprint(data["refreshToken"]), fmt.Sprint(data["refresh_token"]), fmt.Sprint(payload["refreshToken"]), fmt.Sprint(payload["refresh_token"])),
-		SessionState:     strutil.First(fmt.Sprint(data["sessionState"]), fmt.Sprint(data["session_state"])),
-		Scope:            strings.TrimSpace(fmt.Sprint(data["scope"])),
-		Domain:           strings.TrimSpace(fmt.Sprint(data["domain"])),
+		RefreshToken:     strutil.First(optionalString(data["refreshToken"]), optionalString(data["refresh_token"]), optionalString(payload["refreshToken"]), optionalString(payload["refresh_token"])),
+		SessionState:     strutil.First(optionalString(data["sessionState"]), optionalString(data["session_state"])),
+		Scope:            optionalString(data["scope"]),
+		Domain:           optionalString(data["domain"]),
 	}
+}
+
+// optionalString returns a trimmed scalar string or "" for missing/nil
+// values, so absent fields never become "<nil>".
+func optionalString(value any) string {
+	switch v := value.(type) {
+	case string:
+		if s := strings.TrimSpace(v); s != "" && s != "<nil>" {
+			return s
+		}
+	case json.Number:
+		return v.String()
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case bool:
+		if v {
+			return "true"
+		}
+		return "false"
+	}
+	return ""
 }
 
 func findBearerDeep(value any, depth int) string {
@@ -464,7 +492,7 @@ func readJSON(r io.Reader) (map[string]any, error) {
 	}
 	var out map[string]any
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return map[string]any{"raw": string(raw)}, nil
+		return map[string]any{}, nil
 	}
 	return out, nil
 }

@@ -58,6 +58,7 @@ func checkinAccount(id string) accounts.Account {
 func doAdminGet(t *testing.T, srv *Server, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	rec := httptest.NewRecorder()
 	srv.handleAdminAPIEntry(rec, req)
 	return rec

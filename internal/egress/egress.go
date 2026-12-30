@@ -103,32 +103,30 @@ func (p *Proxy) Addr() string {
 	return net.JoinHostPort(p.Host, p.Port)
 }
 
-// Mask 把 URL 里的密码换成 ***，用于日志与接口回显。
+// Mask 把 URL 里的完整 userinfo（用户名/密码可能都是 token）换成 ***，用于日志与接口回显。
+// query/fragment 一律丢弃：历史/旁路数据可能把凭据放在 ?token= 等参数里。
 func Mask(raw string) string {
 	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
 		return "[invalid proxy]"
 	}
-	if u.User == nil {
-		return trimmed
-	}
-	if _, hasPass := u.User.Password(); !hasPass {
-		return trimmed
+	if u.Scheme == "" || u.Host == "" {
+		return "[invalid proxy]"
 	}
 	// 手工拼回：url.String() 会把 *** 转义成 %2A%2A%2A，回显很难看。
 	var b strings.Builder
 	b.WriteString(u.Scheme)
 	b.WriteString("://")
-	b.WriteString(u.User.Username())
-	b.WriteString(":***@")
+	if u.User != nil {
+		b.WriteString("***@")
+	}
 	b.WriteString(u.Host)
 	if path := u.EscapedPath(); path != "" && path != "/" {
 		b.WriteString(path)
-	}
-	if u.RawQuery != "" {
-		b.WriteString("?")
-		b.WriteString(u.RawQuery)
 	}
 	return b.String()
 }

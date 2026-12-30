@@ -81,10 +81,27 @@ type ResponsesOutputItem struct {
 // OutputItemsFromTurn 把内部 Turn 渲染为 Responses output 数组。
 // 顺序：reasoning → message → function_call（与 OpenAI 实际输出一致）。
 func OutputItemsFromTurn(turn provider.Turn) []ResponsesOutputItem {
+	return outputItemsFromTurn(turn, streamItemIDs{})
+}
+
+// streamItemIDs 是流式事件里已经发给客户端的 item/call ID。
+// 非流式路径传零值，仍按需生成新 ID。
+type streamItemIDs struct {
+	reasoning string
+	message   string
+	tools     []streamToolID
+}
+
+type streamToolID struct {
+	callID string
+	itemID string
+}
+
+func outputItemsFromTurn(turn provider.Turn, ids streamItemIDs) []ResponsesOutputItem {
 	items := make([]ResponsesOutputItem, 0, 3)
 	if turn.Thinking != "" {
 		items = append(items, ResponsesOutputItem{
-			ID:      NewItemID("rs"),
+			ID:      strutil.First(ids.reasoning, NewItemID("rs")),
 			Type:    "reasoning",
 			Status:  "completed",
 			Summary: reasoningSummary(turn.Thinking),
@@ -92,7 +109,7 @@ func OutputItemsFromTurn(turn provider.Turn) []ResponsesOutputItem {
 	}
 	if turn.Text != "" || len(turn.ToolUses) == 0 {
 		items = append(items, ResponsesOutputItem{
-			ID:     NewItemID("msg"),
+			ID:     strutil.First(ids.message, NewItemID("msg")),
 			Type:   "message",
 			Status: "completed",
 			Role:   "assistant",
@@ -103,8 +120,28 @@ func OutputItemsFromTurn(turn provider.Turn) []ResponsesOutputItem {
 			}},
 		})
 	}
-	for _, tool := range turn.ToolUses {
-		items = append(items, FunctionCallOutputItem(tool))
+	for i, tool := range turn.ToolUses {
+		item := FunctionCallOutputItem(tool)
+		matched := false
+		if callID := strings.TrimSpace(tool.ID); callID != "" {
+			for _, streamed := range ids.tools {
+				if streamed.callID == callID && streamed.itemID != "" {
+					item.ID = streamed.itemID
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched && i < len(ids.tools) {
+			streamed := ids.tools[i]
+			if streamed.itemID != "" {
+				item.ID = streamed.itemID
+			}
+			if strings.TrimSpace(tool.ID) == "" && streamed.callID != "" {
+				item.CallID = streamed.callID
+			}
+		}
+		items = append(items, item)
 	}
 	return items
 }

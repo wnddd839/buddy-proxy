@@ -22,8 +22,11 @@ import type {
 import {
   computeModelAvailability,
   isAutoFamilyModel,
-  mergeModelLists,
+  isModelFree,
+  modelFreeSites,
+  modelPriceBadges,
   normalizeModelName,
+  resolveModelCatalogState,
   routeRuleKey,
   validateModelRoutes,
 } from '@/lib/domain';
@@ -79,7 +82,12 @@ interface ModelsPageProps {
   modelsRaw: string;
   /** 编目拉取失败的原因（空串 = 没失败）。失败时不能显示「暂无模型数据」。 */
   modelsError: string;
-  modelsScope: 'domestic' | 'global' | 'both';
+  /** null = 尚未成功加载过编目（首屏等 status 确定站点后再拉）。 */
+  modelsScope: 'domestic' | 'global' | 'both' | null;
+  /** 是否有拉取请求在途（首屏/切范围/重试）。 */
+  modelsLoading: boolean;
+  /** 最近一次发起拉取的目标范围，失败后用于「重试拉取」。 */
+  modelsRequestedScope: 'domestic' | 'global' | 'both' | null;
   onRefreshModels: (scope?: 'domestic' | 'global' | 'both') => Promise<void>;
   routesPayload: ModelRoutesPayload | null;
   routesError: string;
@@ -93,6 +101,8 @@ export function ModelsPage({
   modelsRaw,
   modelsError,
   modelsScope,
+  modelsLoading,
+  modelsRequestedScope,
   onRefreshModels,
   routesPayload,
   routesError,
@@ -257,10 +267,18 @@ export function ModelsPage({
   }, [rules, savedSnapshot]);
 
   const catalog = routesPayload?.catalog || { domestic: [], global: [] };
-  // 标题改写优先只列免费模型：后端 freeModels 就是为此算的。拿不到时
-  // 退回全量编目，避免下拉为空导致「看起来没配」。
-  const titleDomOptions = routesPayload?.freeModels?.domestic ?? catalog.domestic ?? [];
-  const titleGloOptions = routesPayload?.freeModels?.global ?? catalog.global ?? [];
+  // 标题改写优先只列免费模型：后端 freeModels 就是为此算的。缺失时只能
+  // 从当前已加载的 models 按站点计算，不能退回未过滤的全量 catalog。
+  const fallbackFreeModels = (site: 'domestic' | 'global'): string[] => {
+    const ids = models
+      .filter((m) => modelFreeSites(m, site).includes(site))
+      .map((m) => String(m.id || m.modelId || m.upstreamId || m.name || m.model || '').trim())
+      .filter(Boolean)
+      .map((raw) => bareModelId(raw));
+    return Array.from(new Set(ids));
+  };
+  const titleDomOptions = routesPayload?.freeModels?.domestic ?? fallbackFreeModels('domestic');
+  const titleGloOptions = routesPayload?.freeModels?.global ?? fallbackFreeModels('global');
 
   // 最近 7 天里带上游回显的请求。旧数据没有该字段，过滤掉以免把
   // 「没观测」混进「一致」。
@@ -356,18 +374,26 @@ export function ModelsPage({
 
   // 规范化展示用模型列表
   const normalizedModels = useMemo(() => {
+    const fallbackSite =
+      modelsScope === 'domestic' || modelsScope === 'global' ? modelsScope : undefined;
     return models.map((m) => {
-      const raw = m.modelId || m.upstreamId || m.id || m.name || m.model || 'model';
+      const raw = m.id || m.modelId || m.upstreamId || m.name || m.model || 'model';
       const id = bareModelId(raw);
       const displayName = bareModelId(m.displayName || m.name || id);
-      const credits = m.credits ? String(m.credits) : '';
-      const free = m.free === true || /x0(\.0+)?\s*credits/i.test(credits);
-      const mult = m.creditMultiplier ?? null;
-      const sites = Array.isArray(m.sites) ? m.sites : undefined;
-      const avail = computeModelAvailability(id, sites, accounts, quotaFloorSaved);
-      return { id, displayName, credits, free, mult, sites, description: m.description || '', avail };
+      const sites = Array.isArray(m.sites) && m.sites.length
+        ? m.sites
+        : fallbackSite
+          ? [fallbackSite]
+          : [];
+      const freeSites = modelFreeSites(m, fallbackSite);
+      const free = freeSites.length > 0 || isModelFree(m, fallbackSite);
+      const priceBadges = modelPriceBadges(m, fallbackSite);
+      // 免费模型（0 credit）不受积分下限/额度耗尽/quota 冷却保护影响；
+      // 按站点传入 freeSites，付费/未知站点仍按 quotaFloor 计算。
+      const avail = computeModelAvailability(id, sites, accounts, quotaFloorSaved, Date.now(), freeSites);
+      return { id, displayName, free, priceBadges, sites, description: m.description || '', avail };
     });
-  }, [models, accounts, quotaFloorSaved]);
+  }, [models, accounts, quotaFloorSaved, modelsScope]);
 
   const visibleModels = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -379,6 +405,14 @@ export function ModelsPage({
       return true;
     });
   }, [normalizedModels, search, onlyFree]);
+
+  const modelCatalogState = resolveModelCatalogState({
+    modelsCount: models.length,
+    modelsError,
+    modelsLoading,
+    hasLoadedOnce: modelsScope !== null,
+  });
+  const retryScope = modelsRequestedScope || modelsScope || 'global';
 
   // 路由序号计算（同一源区 + 源模型第 2 条起标备用 N）
   const routeMeta = useMemo(() => {
@@ -572,9 +606,6 @@ export function ModelsPage({
               ? '路由规则已保存'
               : '配置加载中…';
 
-  // Ensure helper export isn't unused even if merge happens in App
-  void mergeModelLists;
-
   return (
     <div id="tab-models" className="ds-page-enter space-y-5">
       <PageHeader
@@ -587,6 +618,7 @@ export function ModelsPage({
               variant="ghost"
               size="xs"
               loading={loadingScope === 'domestic'}
+              disabled={loadingScope !== null}
               onClick={() => handleFetchScope('domestic')}
             >
               <RefreshCw className="w-3 h-3" />
@@ -597,6 +629,7 @@ export function ModelsPage({
               variant="ghost"
               size="xs"
               loading={loadingScope === 'global'}
+              disabled={loadingScope !== null}
               onClick={() => handleFetchScope('global')}
             >
               <RefreshCw className="w-3 h-3" />
@@ -607,6 +640,7 @@ export function ModelsPage({
               variant="ghost"
               size="xs"
               loading={loadingScope === 'both'}
+              disabled={loadingScope !== null}
               onClick={() => handleFetchScope('both')}
             >
               两站都拉
@@ -624,12 +658,14 @@ export function ModelsPage({
       <Card className="p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 flex-wrap">
-            <SegmentedControl<'domestic' | 'global' | 'both'>
+            <SegmentedControl<'domestic' | 'global' | 'both' | ''>
               id="modelsScopeSeg"
               ariaLabel="模型编目范围"
               size="xs"
-              value={modelsScope}
-              onChange={(s) => handleFetchScope(s)}
+              value={modelsScope ?? ''}
+              onChange={(s) => {
+                if (s) handleFetchScope(s);
+              }}
               options={[
                 { value: 'domestic', label: '国内站', dataAttrs: { 'data-msite': 'domestic' } },
                 { value: 'global', label: '国际站', dataAttrs: { 'data-msite': 'global' } },
@@ -638,13 +674,25 @@ export function ModelsPage({
             />
             <span id="modelsScopeHint" className="text-xs text-[var(--fg-3)]">
               {modelsError ? (
-                <>最近一次拉取失败 · 上次成功：{modelsScope === 'both' ? '两站合并' : `${siteLabel(modelsScope)}站`}模型（{visibleModels.length}）</>
-              ) : (
+                modelsScope ? (
+                  <>最近一次拉取失败 · 上次成功：{modelsScope === 'both' ? '两站合并' : `${siteLabel(modelsScope)}站`}模型（{visibleModels.length}）</>
+                ) : (
+                  <>最近一次拉取失败 · 尚未成功加载模型编目</>
+                )
+              ) : modelsLoading ? (
+                modelsScope ? (
+                  <>正在拉取模型编目… · 当前显示：{modelsScope === 'both' ? '两站合并' : `${siteLabel(modelsScope)}站`}模型（{visibleModels.length}）</>
+                ) : (
+                  <>正在拉取模型编目…</>
+                )
+              ) : modelsScope ? (
                 <>
                   当前显示：
                   {modelsScope === 'both' ? '两站合并' : `${siteLabel(modelsScope)}站`}模型（
                   {visibleModels.length}）
                 </>
+              ) : (
+                <>尚未加载模型编目</>
               )}
             </span>
           </div>
@@ -675,21 +723,47 @@ export function ModelsPage({
         {modelsError && (
           <div
             role="alert"
-            className="ds-surface-2 px-3 py-2 text-xs leading-relaxed text-[var(--err)] bg-[var(--err-bg)] border-l-2 border-[var(--err)]"
+            className="ds-surface-2 px-3 py-2 text-xs leading-relaxed text-[var(--err)] bg-[var(--err-bg)] border-l-2 border-[var(--err)] flex flex-wrap items-center justify-between gap-2"
           >
-            模型编目拉取失败：{modelsError}
-            {models.length
-              ? '（下面显示的是上一次成功拉取的结果，不代表上游当前编目）'
-              : '（拉取失败不等于没有模型）'}
+            <span>
+              模型编目拉取失败：{modelsError}
+              {models.length
+                ? '（下面显示的是上一次成功拉取的结果，不代表上游当前编目）'
+                : '（拉取失败不等于没有模型）'}
+            </span>
+            <Button
+              variant="ghost"
+              size="xs"
+              loading={loadingScope !== null}
+              onClick={() => handleFetchScope(retryScope)}
+            >
+              重试拉取
+            </Button>
           </div>
         )}
 
-        <div id="modelChips">
+        <div id="modelChips" aria-busy={modelsLoading || undefined}>
           {!visibleModels.length ? (
-            modelsError && !models.length ? (
+            modelCatalogState === 'loading' ? (
+              <EmptyState
+                title="模型编目加载中…"
+                description="正在从上游拉取模型列表，请稍候。"
+                className="py-7"
+              />
+            ) : modelCatalogState === 'error' ? (
               <EmptyState
                 title="模型编目加载失败"
-                description={`${modelsError}。拉取失败不等于上游没有模型，请点右上角重试。`}
+                description={`${modelsError}。拉取失败不等于没有模型，请点击重试重新拉取。`}
+                action={
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    loading={loadingScope !== null}
+                    onClick={() => handleFetchScope(retryScope)}
+                  >
+                    重试拉取
+                  </Button>
+                }
                 className="py-7"
               />
             ) : models.length ? (
@@ -700,8 +774,18 @@ export function ModelsPage({
               />
             ) : (
               <EmptyState
-                title="暂无模型数据"
-                description="请确认当前站点有已授权账号，或点击右上角重新拉取上游编目。"
+                title="模型编目为空"
+                description="已成功拉取上游模型列表，但返回 0 个模型。请确认当前站点有已授权账号，或稍后重试。"
+                action={
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    loading={loadingScope !== null}
+                    onClick={() => handleFetchScope(retryScope)}
+                  >
+                    重试拉取
+                  </Button>
+                }
                 className="py-7"
               />
             )
@@ -713,7 +797,7 @@ export function ModelsPage({
                   type="button"
                   data-copy={m.id}
                   data-sites={(m.sites || []).join(',')}
-                  title={[m.id, m.credits ? `倍率 ${m.credits}` : '', m.description]
+                  title={[m.id, m.priceBadges.join(' · '), m.description]
                     .filter(Boolean)
                     .join(' | ')}
                   onClick={() =>
@@ -739,15 +823,15 @@ export function ModelsPage({
 
                   <div className="flex items-center justify-between gap-1.5 flex-wrap pt-1 border-t border-[var(--border)]">
                     <div className="flex items-center gap-1 flex-wrap">
-                      {m.free ? (
-                        <StatusBadge tone="ok" className="!text-[10px] !px-1.5 !py-0">
-                          免费
+                      {m.priceBadges.map((badge) => (
+                        <StatusBadge
+                          key={badge}
+                          tone={badge.includes('免费') ? 'ok' : 'info'}
+                          className="!text-[10px] !px-1.5 !py-0"
+                        >
+                          {badge}
                         </StatusBadge>
-                      ) : m.mult != null && m.credits ? (
-                        <StatusBadge tone="info" className="!text-[10px] !px-1.5 !py-0">
-                          {m.mult}x
-                        </StatusBadge>
-                      ) : null}
+                      ))}
                       {m.sites?.length === 1 && (
                         <StatusBadge tone="neutral" className="!text-[10px] !px-1.5 !py-0">
                           仅{m.sites[0] === 'domestic' ? '国内' : '国际'}

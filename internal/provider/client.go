@@ -5,12 +5,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +23,7 @@ import (
 
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
 	"github.com/wnddd839/codebuddy-proxy/internal/egress"
+	"github.com/wnddd839/codebuddy-proxy/internal/modelprice"
 	"github.com/wnddd839/codebuddy-proxy/internal/strutil"
 )
 
@@ -39,6 +44,17 @@ type Client struct {
 	// base 是直连用的 Transport，各出口按需 Clone（连接池互不干扰）。
 	base    *http.Transport
 	clients sync.Map // 出口 URL → *http.Client
+
+	// wire 是 WireProfile 配置快照（见 wire.go）；零值 = legacy。
+	wire wireSettings
+	// gzipDisabled 是运行期记忆：命中上游 gzip 解析失败后自动回退明文，避免每请求吃一次 400。
+	gzipDisabled atomic.Bool
+	// wireState 保存同号同轮发送时间与 prompt_cache_key 归属（进程内）。
+	wireState struct {
+		mu        sync.Mutex
+		sendTimes map[string]int64
+		steps     map[string]*wireStepEntry
+	}
 }
 
 // For returns the client for an account binding. Invalid bindings fail closed.
@@ -110,6 +126,12 @@ func NewClient(cfg config.Config) *Client {
 		ResponseHeaderTimeout: headerTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
+	if cfg.WireHTTP2Disabled {
+		// 低成本 Phase 2 预备：ALPN 仅 http/1.1，并关闭自动 h2。
+		transport.ForceAttemptHTTP2 = false
+		transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+		transport.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
+	}
 	return &Client{
 		HTTP: &http.Client{
 			Timeout:   0,
@@ -121,6 +143,7 @@ func NewClient(cfg config.Config) *Client {
 		Log:                        slog.Default(),
 		StallTimeout:               cfg.StallTimeout,
 		StallTimeoutAfterFirstByte: cfg.StallTimeoutAfterFirstByte,
+		wire:                       wireSettingsFromConfig(cfg, time.Now().UnixMilli()),
 	}
 }
 
@@ -188,6 +211,23 @@ type ChatOptions struct {
 	// 传 nil 时不做任何统计 —— 生产默认就是 nil 之外的值由 gateway 填，
 	// 但测试与其它调用方可以不管。
 	IOReport *MessagesIO
+
+	// WireIDs 非 nil 时覆盖 workbuddy-cli 的确定性 ID（fixture/网关注入用）。
+	WireIDs *WireIDs
+	// SessionKey 是网关计算的会话键（来自 inbound header / prompt_cache_key /
+	// 内容前缀）。workbuddy-cli 默认按 (uid, SessionKey) 派生稳定的
+	// X-Conversation-ID，避免同首句碰撞与跨账号复用。
+	SessionKey string
+	// ExtraVars 是客户端显式携带的 extra_vars；workbuddy-cli 只补缺不覆盖。
+	ExtraVars map[string]any
+	// PromptCacheKey 是客户端显式携带的 prompt_cache_key；默认不透传（文档 §3.4）。
+	PromptCacheKey string
+	// ExtraFields 是客户端原始请求 body 中保留的其余字段；workbuddy-cli 合并时只补缺。
+	ExtraFields map[string]any
+	// ModelDisplayName 是模型目录中的展示名，用于 GL growthEvent.requestModelName。
+	ModelDisplayName string
+	// DeviceToken 是外部提供的真实 X-Device-Token；为空时不发送、永不伪造。
+	DeviceToken string
 }
 
 type Event struct {
@@ -723,6 +763,10 @@ func randomUUID() string {
 }
 
 func (c *Client) BuildProtocolDirectHeaders(opts ChatOptions) (http.Header, RequestTrace) {
+	if c.effectiveWireProfile(opts) == config.WireProfileWorkBuddyCLI {
+		ids := c.resolveWireIDs(opts, time.Now())
+		return c.buildWorkBuddyCLIHeaders(opts, ids)
+	}
 	requestID := strutil.RandomHex(16)
 	messageID := strutil.RandomHex(16)
 	conversationID := strings.TrimSpace(opts.ConversationID)
@@ -1111,6 +1155,12 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 	if model == "" {
 		model = "auto"
 	}
+	wireProfile := c.effectiveWireProfile(opts)
+	var wireIDs WireIDs
+	if wireProfile == config.WireProfileWorkBuddyCLI {
+		// 用入站原始消息派生 ID/步序/轮次；重试（相同 opts）复用同一组 ID。
+		wireIDs = c.resolveWireIDs(opts, started)
+	}
 	// CodeBuddy protocol_direct 拒绝非流式 chat（11101）。始终上游流式；
 	// 需要 JSON 的调用方仍通过 readSSE 聚合成 Turn。
 	messages := EnsureUpstreamMessagesWithReplay(opts.Messages, opts.KeepSystem, opts.Strip, opts.StripReport, opts.ReasoningReplay)
@@ -1182,7 +1232,9 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 	if opts.MaxCompletionTokens > 0 {
 		// 上游协议只保证识别 max_tokens；保留同值的新字段以兼容其他网关。
 		body["max_tokens"] = opts.MaxCompletionTokens
-		body["max_completion_tokens"] = opts.MaxCompletionTokens
+		if wireProfile != config.WireProfileWorkBuddyCLI {
+			body["max_completion_tokens"] = opts.MaxCompletionTokens
+		}
 	}
 	if opts.Tools != nil {
 		// 客户端可能送来「裸属性字典」形状的 parameters（顶层直接是属性名、
@@ -1200,32 +1252,102 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 		body["tool_choice"] = choice
 	}
 	ApplyReasoningFields(body, opts)
-	payload, err := json.Marshal(body)
+	var payload []byte
+	var err error
+	if wireProfile == config.WireProfileWorkBuddyCLI {
+		// 保留调用方显式 extra_vars 与其它未归一字段（只补缺，不覆盖）。
+		if len(opts.ExtraVars) > 0 {
+			body["extra_vars"] = cloneAnyMap(opts.ExtraVars)
+		}
+		for k, v := range opts.ExtraFields {
+			if strings.TrimSpace(k) == "" {
+				continue
+			}
+			if _, exists := body[k]; !exists {
+				body[k] = v
+			}
+		}
+		if opts.PromptCacheKey != "" && c.wire.promptCacheKeyPassthrough {
+			if key := c.outboundPromptCacheKey(opts.UserID, opts.PromptCacheKey); key != "" {
+				body["prompt_cache_key"] = key
+			}
+		}
+		decorateWorkBuddyCLIBody(body, opts, wireIDs, RegionOf(opts), c.wire.growthEvent)
+		payload, err = marshalJSONNoEscape(body)
+	} else {
+		payload, err = json.Marshal(body)
+	}
 	if err != nil {
 		return Result{}, err
 	}
 	endpoint := ResolveProtocolDirectEndpoint(opts)
 	domain := ResolveProtocolDirectDomain(opts)
 	region := RegionOf(opts)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return Result{}, err
-	}
-	headers, trace := c.BuildProtocolDirectHeaders(opts)
-	req.Header = headers
 
 	if opts.IOReport != nil {
 		effort, _ := body["reasoning_effort"].(string)
 		opts.IOReport.UpstreamReasoningEfforts = append(opts.IOReport.UpstreamReasoningEfforts, effort)
 	}
-	resp, err := c.For(opts.Proxy).Do(req)
+	send := func(data []byte, gzipEncoding bool) (*http.Response, RequestTrace, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
+		if reqErr != nil {
+			return nil, RequestTrace{}, reqErr
+		}
+		var headers http.Header
+		var trace RequestTrace
+		if wireProfile == config.WireProfileWorkBuddyCLI {
+			headers, trace = c.buildWorkBuddyCLIHeaders(opts, wireIDs)
+			if gzipEncoding {
+				headers.Set("Content-Encoding", "gzip")
+			}
+		} else {
+			headers, trace = c.BuildProtocolDirectHeaders(opts)
+		}
+		req.Header = headers
+		resp, doErr := c.For(opts.Proxy).Do(req)
+		return resp, trace, doErr
+	}
+	useGzip := false
+	wirePayload := payload
+	if wireProfile == config.WireProfileWorkBuddyCLI && len(payload) > 0 && !c.wire.gzipDisabled && !c.gzipDisabled.Load() {
+		if compressed, gzErr := gzipCompress(payload); gzErr == nil {
+			wirePayload = compressed
+			useGzip = true
+		} else if logger := c.Log; logger != nil {
+			logger.Warn("workbuddy request body gzip failed; sending plaintext", "error", gzErr.Error())
+		}
+	}
+	resp, trace, err := send(wirePayload, useGzip)
 	if err != nil {
 		return Result{}, fmt.Errorf("CodeBuddy chat completion transport error: %w [region=%s site=%s endpoint=%s domain=%s model=%s]", err, region, config.NormalizeSite(opts.Site), endpoint, domain, model)
+	}
+	var preReadBody []byte
+	preRead := false
+	if useGzip && (resp.StatusCode == http.StatusUnsupportedMediaType || resp.StatusCode == http.StatusBadRequest) {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		if isGzipParseFailure(resp.StatusCode, raw) {
+			// 记住开关，后续请求直接走明文；仅重试一次。
+			c.gzipDisabled.Store(true)
+			if logger := c.Log; logger != nil {
+				logger.Warn("workbuddy upstream rejected gzip body; retrying plaintext", "status", resp.StatusCode, "endpoint", endpoint)
+			}
+			resp, trace, err = send(payload, false)
+			if err != nil {
+				return Result{}, fmt.Errorf("CodeBuddy chat completion transport error: %w [region=%s site=%s endpoint=%s domain=%s model=%s]", err, region, config.NormalizeSite(opts.Site), endpoint, domain, model)
+			}
+		} else {
+			preReadBody = raw
+			preRead = true
+		}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		raw := preReadBody
+		if !preRead {
+			raw, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		}
 		msg := extractErrorMessage(raw, resp.StatusCode)
 		c.logUpstreamFailure(msg, resp.StatusCode, body, opts, endpoint, domain, region, model)
 		return Result{}, &ChatError{
@@ -1269,11 +1391,18 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 	if opts.IOReport != nil {
 		opts.IOReport.PromptTokens = result.Turn.Usage.PromptTokens
 	}
+	if wireProfile == config.WireProfileWorkBuddyCLI && opts.WireIDs == nil {
+		// 成功完成后提交步状态：失败重试保持同一待提交 messageID/stepIndex，
+		// 后续工具续步才会推进到 stepIndex+1 并引用上一步实际发出的 messageID。
+		c.commitWireStep(strings.TrimSpace(opts.UserID), wireIDs.ConversationID, wireIDs.ConversationRequestID,
+			wireMessagesFingerprint(opts.Messages), wireIDs.MessageID, time.Now().UnixMilli())
+	}
 	return result, nil
 }
 
 // logUpstreamFailure 在上游拒绝（非 2xx）或流中报错时输出归一化请求指纹（WARN）。
-// 指纹脱敏：不含 token、无完整 prompt，只有字段形态与单条消息前 200 字预览；下游错误串保持不变。
+// 指纹脱敏：不含 token，也不输出任何消息/工具参数正文（只有字段形态、长度与哈希）；
+// 需要排障正文时通过 FailureDumpDir 显式 opt-in。下游错误串保持不变。
 func (c *Client) logUpstreamFailure(upstreamMsg string, status int, body map[string]any, opts ChatOptions, endpoint, domain, region, model string) {
 	logger := slog.Default()
 	if c != nil && c.Log != nil {
@@ -1289,8 +1418,8 @@ func (c *Client) logUpstreamFailure(upstreamMsg string, status int, body map[str
 		"model", model,
 		"request", DescribeUpstreamBody(body),
 	}
-	// 上游 4xx 常常只回一句「invalid function call parameters」，而日志里的
-	// 请求指纹只有 preview 前 200 字，看不到 tool_calls.arguments 原文。
+	// 上游 4xx 常常只回一句「invalid function call parameters」，而默认日志
+	// 刻意不包含消息与 tool_calls.arguments 正文。
 	// 需要排障时设 CODEBUDDY_PROXY_DUMP_FAILURES=<目录> 落一份完整请求体。
 	if c != nil && status >= 400 {
 		if dir := c.FailureDumpDir; dir != "" {
@@ -1359,8 +1488,9 @@ func DescribeUpstreamBody(body map[string]any) map[string]any {
 			totalChars += len(content)
 			detail["contentKind"] = "string"
 			detail["contentLen"] = len(content)
-			if preview := strutil.Truncate(content, 200); preview != "" {
-				detail["preview"] = preview
+			if content != "" {
+				sum := sha256.Sum256([]byte(content))
+				detail["contentHash"] = fmt.Sprintf("%x", sum[:8])
 			}
 		case []any:
 			detail["contentKind"] = "structured_array"
@@ -1559,17 +1689,31 @@ func (c *Client) readSSE(body io.Reader, opts ChatOptions) (Result, error) {
 		}
 	}
 	for {
-		line, err := reader.ReadString('\n')
+		line, err := readSSELine(reader, maxSSELineBytes)
 		bytesRead += int64(len(line))
+		if errors.Is(err, errSSELineTooLong) {
+			if !delivered {
+				return Result{}, fmt.Errorf("CodeBuddy chat completion stream: %w", err)
+			}
+			return Result{Turn: Turn{Delivered: delivered}}, fmt.Errorf("CodeBuddy chat completion stream after delivering content: %w", err)
+		}
 		if len(line) > 0 {
 			trimmed := strings.TrimRight(line, "\r\n")
 			if trimmed == "" {
 				flush()
 			} else if payload, ok := strings.CutPrefix(trimmed, "data:"); ok {
+				payload = strings.TrimSpace(payload)
+				if dataBuf.Len()+len(payload)+1 > maxSSEEventBytes {
+					err := fmt.Errorf("SSE event data exceeds %d bytes: %w", maxSSEEventBytes, errSSELineTooLong)
+					if !delivered {
+						return Result{}, fmt.Errorf("CodeBuddy chat completion stream: %w", err)
+					}
+					return Result{Turn: Turn{Delivered: delivered}}, fmt.Errorf("CodeBuddy chat completion stream after delivering content: %w", err)
+				}
 				if dataBuf.Len() > 0 {
 					dataBuf.WriteByte('\n')
 				}
-				dataBuf.WriteString(strings.TrimSpace(payload))
+				dataBuf.WriteString(payload)
 			}
 		}
 		if err == io.EOF {
@@ -1615,6 +1759,37 @@ func (c *Client) readSSE(body io.Reader, opts ChatOptions) (Result, error) {
 		DeltaCount:    deltaCount,
 		UpstreamModel: acc.upstreamModel,
 	}, nil
+}
+
+// SSE 单行/单事件上限。单行允许整段大工具参数随一个 chunk 到达，但拒绝病态无换行流。
+const (
+	maxSSELineBytes  = 16 << 20
+	maxSSEEventBytes = 64 << 20
+)
+
+var errSSELineTooLong = errors.New("SSE line exceeds limit")
+
+// readSSELine 读取一行，但累计长度不超过 limit 就立即报错，避免 ReadString
+// 把一条无换行的超大行完整读进内存。返回值与 bufio.Reader.ReadString 语义一致。
+func readSSELine(r *bufio.Reader, limit int) (string, error) {
+	frag, err := r.ReadSlice('\n')
+	if err == nil || err != bufio.ErrBufferFull {
+		if len(frag) > limit {
+			return "", fmt.Errorf("%w: exceeds %d bytes", errSSELineTooLong, limit)
+		}
+		return string(frag), err
+	}
+	var b strings.Builder
+	for {
+		if b.Len()+len(frag) > limit {
+			return "", fmt.Errorf("%w: exceeds %d bytes", errSSELineTooLong, limit)
+		}
+		b.Write(frag)
+		if err != bufio.ErrBufferFull {
+			return b.String(), err
+		}
+		frag, err = r.ReadSlice('\n')
+	}
 }
 
 // openAISSEChunk 覆盖 protocol_direct 主流式帧，避免每事件 Unmarshal(map)。
@@ -1806,10 +1981,10 @@ func mapOpenAIDelta(payload map[string]any) []Event {
 }
 
 type accumulator struct {
-	text       string
-	thinking   string
+	text       strings.Builder
+	thinking   strings.Builder
 	toolUses   []ToolUse
-	fragments  map[int]*ToolUse
+	fragments  map[int]*toolFragment
 	errors     []string
 	stopReason string
 	usage      Usage
@@ -1819,16 +1994,23 @@ type accumulator struct {
 	upstreamModel string
 }
 
+type toolFragment struct {
+	ID    string
+	Name  string
+	Input map[string]any
+	args  strings.Builder
+}
+
 func newAccumulator() *accumulator {
-	return &accumulator{fragments: map[int]*ToolUse{}}
+	return &accumulator{fragments: map[int]*toolFragment{}}
 }
 
 func (a *accumulator) push(event Event) {
 	switch event.Type {
 	case "text_delta":
-		a.text += event.Text
+		a.text.WriteString(event.Text)
 	case "thinking_delta":
-		a.thinking += event.Text
+		a.thinking.WriteString(event.Text)
 	case "tool_use":
 		a.toolUses = append(a.toolUses, ToolUse{
 			ID:     strutil.First(event.ID, "toolu_"+strutil.RandomHex(8)),
@@ -1839,7 +2021,7 @@ func (a *accumulator) push(event Event) {
 	case "tool_call_delta":
 		frag := a.fragments[event.Index]
 		if frag == nil {
-			frag = &ToolUse{Input: map[string]any{}}
+			frag = &toolFragment{Input: map[string]any{}}
 			a.fragments[event.Index] = frag
 		}
 		if event.ID != "" {
@@ -1849,11 +2031,7 @@ func (a *accumulator) push(event Event) {
 			frag.Name = event.Name
 		}
 		if event.ArgumentsDelta != "" {
-			if existing, ok := frag.Input["__args"].(string); ok {
-				frag.Input["__args"] = existing + event.ArgumentsDelta
-			} else {
-				frag.Input["__args"] = event.ArgumentsDelta
-			}
+			frag.args.WriteString(event.ArgumentsDelta)
 		}
 		for k, v := range event.Input {
 			frag.Input[k] = v
@@ -1877,11 +2055,19 @@ func (a *accumulator) push(event Event) {
 }
 
 func (a *accumulator) snapshot(promptFn func() string) Turn {
+	text := a.text.String()
+	thinking := a.thinking.String()
 	tools := append([]ToolUse{}, a.toolUses...)
 	truncatedTools := false
-	for _, frag := range a.fragments {
+	indexes := make([]int, 0, len(a.fragments))
+	for index := range a.fragments {
+		indexes = append(indexes, index)
+	}
+	sort.Ints(indexes)
+	for _, index := range indexes {
+		frag := a.fragments[index]
 		input := map[string]any{}
-		if args, ok := frag.Input["__args"].(string); ok && args != "" {
+		if args := frag.args.String(); args != "" {
 			// 上游流断在工具参数中途：把半截 JSON 包成 {"input":原文} 外发，
 			// 等于伪造一个参数残缺的"合法"工具调用，agent 会拿它去执行。
 			// 丢弃并记 WARN；若因此整轮变空，由空回合守卫接管。
@@ -1894,9 +2080,6 @@ func (a *accumulator) snapshot(promptFn func() string) Turn {
 			input = normalizeToolInput(args)
 		} else {
 			for k, v := range frag.Input {
-				if k == "__args" {
-					continue
-				}
 				input[k] = v
 			}
 		}
@@ -1931,11 +2114,11 @@ func (a *accumulator) snapshot(promptFn func() string) Turn {
 		if promptFn != nil {
 			prompt = promptFn()
 		}
-		usage = estimateUsage(prompt, a.text)
+		usage = estimateUsage(prompt, text)
 	}
 	return Turn{
-		Text:           a.text,
-		Thinking:       a.thinking,
+		Text:           text,
+		Thinking:       thinking,
 		ToolUses:       tools,
 		Errors:         append([]string{}, a.errors...),
 		StopReason:     stop,
@@ -2153,9 +2336,9 @@ func NormalizeModels(input any) []map[string]any {
 		}
 		if credits != "" {
 			item["credits"] = credits
-			if mult, ok := ParseCreditMultiplier(credits); ok {
+			if mult, free, ok := modelprice.Classify(credits); ok {
 				item["creditMultiplier"] = mult
-				item["free"] = mult == 0
+				item["free"] = free
 			}
 		}
 		if desc := strutil.First(fmt.Sprint(m["descriptionZh"]), fmt.Sprint(m["descriptionEn"])); desc != "" && desc != "<nil>" {
@@ -2176,24 +2359,9 @@ func NormalizeModels(input any) []map[string]any {
 }
 
 // ParseCreditMultiplier 解析上游标签，如 "x0.29 credits" / "x0.00 credits"。
+// 导出兼容入口；严格解析规则统一在 internal/modelprice。
 func ParseCreditMultiplier(raw string) (float64, bool) {
-	text := strings.ToLower(strings.TrimSpace(raw))
-	if text == "" || text == "<nil>" {
-		return 0, false
-	}
-	text = strings.TrimPrefix(text, "x")
-	text = strings.TrimSpace(text)
-	for _, suffix := range []string{" credits", " credit", "credits", "credit"} {
-		if strings.HasSuffix(text, suffix) {
-			text = strings.TrimSpace(strings.TrimSuffix(text, suffix))
-			break
-		}
-	}
-	n, err := strconv.ParseFloat(text, 64)
-	if err != nil {
-		return 0, false
-	}
-	return n, true
+	return modelprice.ParseCredits(raw)
 }
 
 func extractErrorMessage(raw []byte, status int) string {

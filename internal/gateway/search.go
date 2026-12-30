@@ -17,11 +17,13 @@ type SearchOptions struct {
 	Site      string
 	AccountID string
 	// RequestID 是本次代理请求的 ID，透传给 Pool.Select 供决策日志配对。
-	RequestID    string
-	FixedAccount bool
-	ExcludeIDs   []string
-	RefreshRetry bool
-	RetryDepth   int
+	RequestID          string
+	FixedAccount       bool
+	ExcludeIDs         []string
+	RefreshRetry       bool
+	RetryDepth         int
+	explicitAccount    bool
+	explicitAccountSet bool
 }
 
 // SearchResult is one pooled search / webfetch response plus the serving account.
@@ -119,6 +121,10 @@ func (s *Service) withSearchAccount(
 	label string,
 	call func(context.Context, accounts.Account, provider.ChatOptions) error,
 ) error {
+	if !opts.explicitAccountSet {
+		opts.explicitAccount = opts.AccountID != ""
+		opts.explicitAccountSet = true
+	}
 	if opts.FixedAccount && opts.AccountID == "" {
 		return errors.New("固定账号请求缺少账号约束")
 	}
@@ -142,6 +148,19 @@ func (s *Service) withSearchAccount(
 	selection, err = s.refreshSelected(ctx, selection, false)
 	if err != nil {
 		return err
+	}
+	if selection.Account.IdentityGuard.DriftAt > 0 {
+		driftedID := selection.Account.ID
+		fields := selection.Account.IdentityGuard.DriftFields
+		if opts.FixedAccount || opts.explicitAccount {
+			return driftError(driftedID, fields)
+		}
+		s.Log.Warn("account identity drift detected after token refresh; skipping account",
+			"accountId", driftedID, "fields", joinDriftFields(fields), "site", site)
+		opts.ExcludeIDs = append(append([]string{}, opts.ExcludeIDs...), driftedID)
+		opts.AccountID = ""
+		opts.RetryDepth++
+		return s.withSearchAccount(ctx, opts, label, call)
 	}
 	account := selection.Account
 	chatOpts := s.chatOptionsFromAccount(account, CompleteOptions{Site: site})
