@@ -392,6 +392,28 @@ func cloneAccount(a Account) Account {
 	return a
 }
 
+// cloneAccountForSelection returns a snapshot safe to hand to a request
+// handler without deep-copying every profile identity. Profile/Identity/slices
+// are treated as immutable after publication; we copy the Profile struct and
+// identity slice headers so caller-visible field changes cannot mutate the pool.
+func cloneAccountForSelection(a Account) Account {
+	a.AuthStatus.LoggedIn = cloneBoolPtr(a.AuthStatus.LoggedIn)
+	a.ModelCooldowns = maps.Clone(a.ModelCooldowns)
+	a.QuotaRemaining = cloneFloatPtr(a.QuotaRemaining)
+	a.IdentityGuard.DriftFields = append([]string(nil), a.IdentityGuard.DriftFields...)
+	if a.Profile != nil {
+		p := *a.Profile
+		if len(a.Profile.Identities) > 0 {
+			p.Identities = append([]profile.Identity(nil), a.Profile.Identities...)
+		}
+		if len(a.Profile.Accounts) > 0 {
+			p.Accounts = append([]profile.Identity(nil), a.Profile.Accounts...)
+		}
+		a.Profile = &p
+	}
+	return a
+}
+
 func cloneStore(store Store) Store {
 	out := store
 	if store.Accounts != nil {
@@ -1291,7 +1313,7 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 				Chosen:     store.Accounts[i].ID,
 				Source:     SelSourcePin,
 			})
-			return Selection{Source: "pool", Account: cloneAccount(store.Accounts[i]), Index: i, FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
+			return Selection{Source: "pool", Account: cloneAccountForSelection(store.Accounts[i]), Index: i, FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
 		}
 		return Selection{}, fmt.Errorf("%w: %s", ErrAccountNotFound, opts.AccountID)
 	}
@@ -1391,7 +1413,7 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 		p.mem = store
 		p.markDirtyLocked()
 		p.emitSelection(SelectionEvent{RequestID: opts.RequestID, Site: opts.Site, Model: opts.Model, Candidates: candidates, Examined: examined, Chosen: store.Accounts[idx].ID, Skipped: cloneCounts(skipped), Source: SelSourceRotation})
-		return Selection{Source: "pool", Account: cloneAccount(store.Accounts[idx]), Index: idx, FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
+		return Selection{Source: "pool", Account: cloneAccountForSelection(store.Accounts[idx]), Index: idx, FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
 	}
 	// 全部候选都只是「这个模型」在限流窗口内 ⇒ 不降级、明确报错。
 	if modelResetAt > 0 && fallbackIdx < 0 {
@@ -1415,7 +1437,7 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 		p.emitSelection(SelectionEvent{RequestID: opts.RequestID, Site: opts.Site, Model: opts.Model, Candidates: candidates, Examined: examined, Chosen: store.Accounts[fallbackIdx].ID, Skipped: cloneCounts(skipped), Source: SelSourceRotation})
 		return Selection{
 			Source:           "pool",
-			Account:          cloneAccount(store.Accounts[fallbackIdx]),
+			Account:          cloneAccountForSelection(store.Accounts[fallbackIdx]),
 			Index:            fallbackIdx,
 			BypassedCooldown: true,
 			FreeModel:        opts.FreeModel,
@@ -1531,7 +1553,7 @@ func (p *Pool) pickHighestQuotaLocked(store *Store, now int64, site, model, requ
 		Source: SelSourcePreferQuota,
 	})
 	return Selection{
-		Source: "pool", Account: cloneAccount(store.Accounts[bestIdx]),
+		Source: "pool", Account: cloneAccountForSelection(store.Accounts[bestIdx]),
 		Index: bestIdx, FreeModel: freeModel, Model: model,
 		RequestID: requestID,
 	}, true
