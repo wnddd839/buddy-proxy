@@ -48,6 +48,13 @@ const TOK_BUCKET_LABEL: Record<string, string> = {
   none: '不参与',
 };
 
+export function tokBucketLabel(bucket: string): string {
+  const key = String(bucket ?? '');
+  return Object.prototype.hasOwnProperty.call(TOK_BUCKET_LABEL, key)
+    ? TOK_BUCKET_LABEL[key]
+    : key;
+}
+
 // 与 internal/invariant/tokbaseline.go 的 tokRatioMin/MaxPlausible 同值：
 // 超出这个区间说明采样或分母出了问题，比例本身不可信。
 const TOK_RATIO_MIN = 0.05;
@@ -194,7 +201,7 @@ export function UsagePage({ active }: UsagePageProps) {
         <span className="inline-flex items-center gap-1.5 whitespace-nowrap" title={title}>
           <span className="text-[var(--fg-3)]">—</span>
           <StatusBadge tone="neutral" className="!text-[10px] !px-1.5 !py-0">
-            {TOK_BUCKET_LABEL[bucket] ?? bucket}
+            {tokBucketLabel(bucket)}
           </StatusBadge>
         </span>
       );
@@ -206,7 +213,7 @@ export function UsagePage({ active }: UsagePageProps) {
         </span>
       );
     }
-    const bucketLabel = TOK_BUCKET_LABEL[bucket] ?? bucket;
+    const bucketLabel = tokBucketLabel(bucket);
     // 旧面板注释里的「偏高/偏低配色」：与后端 tokRatioPlausible 同区间，
     // 超出即分母或采样可疑（实测 1.2MB 长上下文曾被算成 2.11）。
     const implausible = ratio < TOK_RATIO_MIN || ratio > TOK_RATIO_MAX;

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/profile"
 )
@@ -365,6 +366,20 @@ func TestApplyProfileNoChangeSkipsPersist(t *testing.T) {
 	if writes != 0 {
 		t.Fatalf("unchanged ApplyProfile wrote disk %d times", writes)
 	}
+	// Same content with a newer FetchedAt still skips the disk write while
+	// advancing fetchedAt monotonically in memory.
+	newer := fresh
+	newer.FetchedAt = 20
+	saved, _, err := pool.ApplyProfile(acc.ID, newer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if writes != 0 {
+		t.Fatalf("same-content newer FetchedAt wrote disk %d times", writes)
+	}
+	if saved.Profile == nil || saved.Profile.FetchedAt != 20 {
+		t.Fatalf("no-op refresh did not advance fetchedAt monotonically: %+v", saved.Profile)
+	}
 }
 
 func TestApplyProfileNeverWritesPIINickname(t *testing.T) {
@@ -404,11 +419,11 @@ func TestApplyProfileNeverWritesPIINickname(t *testing.T) {
 func TestNormalizeAccountPersonalEnterpriseID(t *testing.T) {
 	now := int64(1000)
 	acc := NormalizeAccount(Account{
-		Site: "domestic", BearerToken: "tok", EnterpriseID: "personal", TenantID: " Personal ", DepartmentFullName: "遗留部门",
+		Site: "domestic", BearerToken: "tok", EnterpriseID: " personal ", TenantID: "tenant-9", DepartmentFullName: "遗留部门",
 		AuthStatus: AuthStatus{UserID: "u-1"},
 	}, now)
-	if acc.EnterpriseID != "" || acc.TenantID != "" {
-		t.Fatalf("personal enterprise not normalized: ent=%q tenant=%q", acc.EnterpriseID, acc.TenantID)
+	if acc.EnterpriseID != "" || acc.TenantID != "" || acc.DepartmentFullName != "" {
+		t.Fatalf("personal enterprise not normalized: ent=%q tenant=%q dept=%q", acc.EnterpriseID, acc.TenantID, acc.DepartmentFullName)
 	}
 	acc2 := NormalizeAccount(Account{Site: "domestic", BearerToken: "tok", EnterpriseID: "ent-1", TenantID: "personal", AuthStatus: AuthStatus{UserID: "u-1"}}, now)
 	if acc2.EnterpriseID != "ent-1" || acc2.TenantID != "ent-1" {
@@ -417,5 +432,139 @@ func TestNormalizeAccountPersonalEnterpriseID(t *testing.T) {
 	store := NormalizeStore(Store{Accounts: []Account{{ID: "a", Site: "global", BearerToken: "tok", EnterpriseID: "PERSONAL", TenantID: "personal", AuthStatus: AuthStatus{UserID: "u"}}}})
 	if len(store.Accounts) != 1 || store.Accounts[0].EnterpriseID != "" || store.Accounts[0].TenantID != "" {
 		t.Fatalf("NormalizeStore personal not normalized: %+v", store.Accounts)
+	}
+}
+
+func TestApplyProfileSecondRefreshAppliesBoolFlipAndExplicitUnbind(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "accounts.json")
+	pool := NewPool(path)
+	defer pool.Close()
+	acc, _, err := pool.Upsert(CreateAccount(Account{
+		Site: "global", BearerToken: "tok", AuthStatus: AuthStatus{UserID: "u-1"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body1 := `{"uid":"u-1","nickname":"n","isAdmin":true,"type":"enterprise","accountType":"enterprise","enterpriseId":"ent-1","idp":"wecom","ssoDomain":"sso.example.com","avatarUrl":"https://cdn/a.png","wechatOpenId":"wx","mpOpenId":"mp","oneidAccountId":"oid"}`
+	parsed1, err := profile.Parse([]byte(body1), profile.FetchRequest{UserID: "u-1", Now: func() time.Time { return time.UnixMilli(10) }}, false)
+	if err != nil {
+		t.Fatalf("Parse first: %v", err)
+	}
+	saved1, _, err := pool.ApplyProfile(acc.ID, parsed1)
+	if err != nil {
+		t.Fatalf("ApplyProfile first: %v", err)
+	}
+	if !saved1.Profile.IsAdmin || saved1.Profile.IDP != "wecom" || !saved1.Profile.HasIDP || !saved1.Profile.HasSSO || !saved1.Profile.HasAvatar || !saved1.Profile.HasWechat || !saved1.Profile.HasMP || !saved1.Profile.HasOneID {
+		t.Fatalf("first profile = %+v", saved1.Profile)
+	}
+	body2 := `{"uid":"u-1","nickname":"n","isAdmin":false,"type":"enterprise","accountType":"enterprise","enterpriseId":"ent-1","idp":"","ssoDomain":"","avatarUrl":"","wechatOpenId":"","mpOpenId":"","oneidAccountId":""}`
+	parsed2, err := profile.Parse([]byte(body2), profile.FetchRequest{UserID: "u-1", Prior: saved1.Profile, Now: func() time.Time { return time.UnixMilli(20) }}, false)
+	if err != nil {
+		t.Fatalf("Parse second: %v", err)
+	}
+	if parsed2.IsAdmin || parsed2.IDP != "" || parsed2.HasIDP || parsed2.HasSSO || parsed2.SSODomain != "" || parsed2.HasAvatar || parsed2.HasWechat || parsed2.HasMP || parsed2.HasOneID {
+		t.Fatalf("second parsed profile fields = %+v", parsed2.Identity)
+	}
+	saved2, _, err := pool.ApplyProfile(acc.ID, parsed2)
+	if err != nil {
+		t.Fatalf("ApplyProfile second: %v", err)
+	}
+	if saved2.Profile.IsAdmin || saved2.Profile.IDP != "" || saved2.Profile.HasIDP || saved2.Profile.HasSSO || saved2.Profile.SSODomain != "" || saved2.Profile.HasAvatar || saved2.Profile.HasWechat || saved2.Profile.HasMP || saved2.Profile.HasOneID {
+		t.Fatalf("second applied profile did not apply explicit bool/unbind: %+v", saved2.Profile)
+	}
+	for _, id := range saved2.Profile.Identities {
+		if id.IsAdmin || id.IDP != "" || id.HasIDP || id.HasSSO || id.HasAvatar || id.HasWechat || id.HasMP || id.HasOneID {
+			t.Fatalf("second applied identity did not apply explicit bool/unbind: %+v", id)
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"isAdmin":true`) || strings.Contains(string(raw), `"idp":"wecom"`) {
+		t.Fatalf("persisted profile kept stale presence fields: %s", raw)
+	}
+}
+
+func TestApplyProfileRollbackOnPersistFailureWithConcurrentGeneration(t *testing.T) {
+	for _, mode := range []string{"MarkResult", "UpdateAccount"} {
+		t.Run(mode, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "accounts.json")
+			pool := NewPool(path)
+			defer pool.Close()
+			uid := "11111111-2222-3333-4444-555555555555"
+			target, _, err := pool.Upsert(CreateAccount(Account{Site: "global", BearerToken: "tok-target", AuthStatus: AuthStatus{UserID: uid}}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			other, _, err := pool.Upsert(CreateAccount(Account{Site: "global", BearerToken: "tok-other", AuthStatus: AuthStatus{UserID: "other-user"}}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := pool.ApplyProfile(target.ID, profile.Profile{FetchedAt: 10, Identity: profile.Identity{UID: uid, Nickname: "old-profile"}}); err != nil {
+				t.Fatal(err)
+			}
+			origWrite := poolWriteFile
+			t.Cleanup(func() { poolWriteFile = origWrite })
+			var once sync.Once
+			var updateDone chan struct{}
+			poolWriteFile = func(name string, data []byte, perm os.FileMode) error {
+				if strings.Contains(string(data), "failed-profile") {
+					once.Do(func() {
+						switch mode {
+						case "MarkResult":
+							_ = pool.MarkResult(Selection{Source: "pool", Account: other, Model: "m"}, true, "", 0, 0)
+						case "UpdateAccount":
+							started := make(chan struct{})
+							updateDone = make(chan struct{})
+							go func() {
+								defer close(updateDone)
+								_, _, _ = pool.UpdateAccount(other.ID, func(a Account) Account {
+									close(started)
+									a.Label = "updated-other"
+									return a
+								})
+							}()
+							<-started
+						}
+					})
+					return errors.New("disk full")
+				}
+				return origWrite(name, data, perm)
+			}
+			_, _, err = pool.ApplyProfile(target.ID, profile.Profile{FetchedAt: 20, Identity: profile.Identity{UID: uid, Nickname: "failed-profile"}})
+			if err == nil {
+				t.Fatal("ApplyProfile succeeded despite write failure")
+			}
+			if updateDone != nil {
+				<-updateDone
+			}
+			poolWriteFile = origWrite
+			store, err := pool.Read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, acc := range store.Accounts {
+				if acc.ID == target.ID && (acc.Profile == nil || acc.Profile.Nickname != "old-profile" || acc.Profile.FetchedAt != 10) {
+					t.Fatalf("failed profile remained in memory: %+v", acc.Profile)
+				}
+			}
+			if err := pool.Flush(); err != nil {
+				t.Fatalf("Flush: %v", err)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), "failed-profile") {
+				t.Fatalf("failed profile was flushed to disk: %s", raw)
+			}
+			if !strings.Contains(string(raw), "old-profile") {
+				t.Fatalf("old profile missing from disk: %s", raw)
+			}
+			if mode == "UpdateAccount" && !strings.Contains(string(raw), "updated-other") {
+				t.Fatalf("concurrent UpdateAccount was lost: %s", raw)
+			}
+		})
 	}
 }

@@ -275,11 +275,16 @@ function cleanKey(raw: unknown): string {
     .replace(/[\s-]+/g, '_');
 }
 
+/** 仅读取对象自有键，避免 __proto__ / constructor / toString 等原型键被当成枚举标签。 */
+function ownLabel(labels: Record<string, string>, key: string): string | undefined {
+  return Object.prototype.hasOwnProperty.call(labels, key) ? labels[key] : undefined;
+}
+
 /** 账号类型中文映射；未知类型原样显示，空值显示「未知」。 */
 export function accountTypeLabel(raw?: string | null): string {
   const text = String(raw ?? '').trim();
   if (!text) return '未知';
-  return ACCOUNT_TYPE_LABELS[text.toLowerCase()] || text;
+  return ownLabel(ACCOUNT_TYPE_LABELS, text.toLowerCase()) || text;
 }
 
 export interface EnterpriseAccountLike {
@@ -305,6 +310,23 @@ export function isEnterpriseAccount(account?: EnterpriseAccountLike | null): boo
   return profileAccountTypeKey(account).toLowerCase() === 'enterprise';
 }
 
+/**
+ * 画像场景的企业判定：账号摘要的显式 isEnterprise 优先，其次画像的显式 isEnterprise，
+ * 最后才按账号类型回退 enterprise。旧缓存画像的 false 绝不能把账号显式 true 降级为个人。
+ */
+export function isEnterpriseProfileAccount(
+  account?: EnterpriseAccountLike | null,
+  profile?: EnterpriseAccountLike | null,
+): boolean {
+  if (account?.isEnterprise === true) return true;
+  if (account?.isEnterprise === false) return false;
+  if (profile?.isEnterprise === true) return true;
+  if (profile?.isEnterprise === false) return false;
+  const accountType = profileAccountTypeKey(account).toLowerCase();
+  if (accountType) return accountType === 'enterprise';
+  return profileAccountTypeKey(profile).toLowerCase() === 'enterprise';
+}
+
 export function accountTypeTone(raw?: string | null): Tone {
   const key = String(raw ?? '').trim().toLowerCase();
   if (key === 'enterprise') return 'ok';
@@ -318,19 +340,19 @@ export function accountTypeTone(raw?: string | null): Tone {
 export function identityTypeLabel(raw?: string | null): string {
   const text = String(raw ?? '').trim();
   if (!text) return '未知';
-  return IDENTITY_TYPE_LABELS[text.toLowerCase()] || text;
+  return ownLabel(IDENTITY_TYPE_LABELS, text.toLowerCase()) || text;
 }
 
 function mapEnumLabel(raw: unknown, labels: Record<string, string>, emptyLabel = '未知'): string {
   const text = String(raw ?? '').trim();
   if (!text) return emptyLabel;
-  return labels[cleanKey(text)] || text;
+  return ownLabel(labels, cleanKey(text)) || text;
 }
 
 function mapLoginToken(token: string): string {
   const text = token.trim();
   if (!text) return '';
-  return LOGIN_METHOD_LABELS[cleanKey(text)] || text;
+  return ownLabel(LOGIN_METHOD_LABELS, cleanKey(text)) || text;
 }
 
 /** 登录方式映射；支持数组或逗号/斜杠分隔的多个值，未知值保留原文。 */
@@ -370,7 +392,8 @@ export function currentOneIdLabel(profile?: AccountProfile | null): string {
   if (enterprise === true && personal === true) return '企业 + 个人 OneID';
   if (enterprise === true) return '企业 OneID';
   if (personal === true) return '个人 OneID';
-  if (enterprise === false || personal === false) return '非 OneID';
+  // 仅两侧都明确为 false 才判定「非 OneID」；单侧 false 另一侧缺失仍是未知。
+  if (enterprise === false && personal === false) return '非 OneID';
   return '未知';
 }
 
@@ -477,19 +500,43 @@ export function identityDriftAriaLabel(
   return `身份漂移 ${name}：${identityDriftFieldText(account)}`;
 }
 
-/** 资料时间：兼容毫秒/秒时间戳与 ISO 字符串；无效返回「—」。 */
+const PROFILE_DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/**
+ * 资料时间：兼容毫秒/秒时间戳、纯日期 YYYY-MM-DD 与 ISO 字符串；无效返回「—」。
+ * - 纯日期按本地日历日构造（不按 UTC 解析，避免负时区倒推一天）；
+ * - 数字串仅 >= 1e9 才当 Unix 秒，8 位紧凑数字串（如 20261229）不再误当秒/毫秒。
+ */
 export function formatProfileTime(raw: unknown): string {
   if (raw == null || raw === '') return '—';
   if (typeof raw === 'number' && Number.isFinite(raw)) {
     if (raw <= 0) return '—';
-    const ms = raw < 1e11 ? raw * 1000 : raw;
+    let ms: number;
+    if (raw >= 1e11) ms = raw;
+    else if (raw >= 1e9) ms = raw * 1000;
+    else return '—';
     const d = new Date(ms);
     return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
   }
   if (typeof raw === 'string') {
     const s = raw.trim();
     if (!s) return '—';
-    if (/^[+-]?\d+$/.test(s)) return formatProfileTime(Number(s));
+    if (/^[+-]?\d+$/.test(s)) {
+      const n = Number(s);
+      if (!Number.isFinite(n) || n <= 0) return '—';
+      if (n >= 1e9) return formatProfileTime(n);
+      return '—';
+    }
+    const dateOnly = PROFILE_DATE_ONLY_RE.exec(s);
+    if (dateOnly) {
+      const y = Number(dateOnly[1]);
+      const mo = Number(dateOnly[2]);
+      const day = Number(dateOnly[3]);
+      if (mo < 1 || mo > 12 || day < 1 || day > 31) return '—';
+      const d = new Date(y, mo - 1, day);
+      if (d.getFullYear() !== y || d.getMonth() !== mo - 1 || d.getDate() !== day) return '—';
+      return d.toLocaleString();
+    }
     const d = new Date(s);
     return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
   }
@@ -737,6 +784,73 @@ export function mergeAccountProfileUpdate(
   return next;
 }
 
+export const PROFILE_REFRESH_STALE_NOTICE = '已有更新缓存，本次刷新已跳过';
+
+/** 刷新响应标记 stale:true 或 updated:false 时，表示后端保留了更新的缓存，本次刷新未写入。 */
+export function isProfileRefreshStale(data: unknown): boolean {
+  if (!isPlainObject(data)) return false;
+  if (data.stale === true || data.updated === false) return true;
+  return isPlainObject(data.data) && (data.data.stale === true || data.data.updated === false);
+}
+
+export interface AccountProfilePatch extends Partial<AccountSummary> {
+  /** 画像刷新/漂移更新返回的账号快照时间（毫秒）。 */
+  updatedAt?: number;
+}
+
+function finiteTimestamp(raw: unknown): number | null {
+  const n =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && raw.trim()
+        ? Number(raw)
+        : Number.NaN;
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * 画像刷新补丁是否仍可覆盖服务端账号摘要：
+ * - patch.updatedAt 必须明确不旧于 account.updatedAt（服务端更新则忽略，缺 patch 时间戳也不应用）；
+ * - 服务端 identityDrift===true 时，只有时间戳明确更新的补丁才允许清除漂移，旧 patch 的 false 不得覆盖；
+ * - 两侧都没有时间戳时只应用非「清漂移」补丁，确保漂移不会被无时间证据的旧补丁抹掉。
+ */
+export function shouldApplyAccountProfilePatch(
+  account: AccountSummary | null | undefined,
+  patch: AccountProfilePatch | null | undefined,
+): boolean {
+  if (!account || !patch) return false;
+  const serverAt = finiteTimestamp(account.updatedAt);
+  const patchAt = finiteTimestamp(patch.updatedAt);
+  if (serverAt != null) {
+    if (patchAt == null) return false;
+    if (serverAt > patchAt) return false;
+  }
+  const clearsDrift =
+    patch.identityDrift === false ||
+    (Array.isArray(patch.identityDriftFields) && patch.identityDriftFields.length === 0);
+  if (hasIdentityDrift(account) && clearsDrift) {
+    if (!(patchAt != null && serverAt != null && patchAt >= serverAt)) return false;
+  }
+  return true;
+}
+
+/** 将画像刷新补丁应用于服务端账号摘要；过期/无时间证据的清漂移补丁直接忽略。 */
+export function applyAccountProfilePatch(
+  account: AccountSummary,
+  patch: AccountProfilePatch | null | undefined,
+): AccountSummary {
+  if (!patch || !shouldApplyAccountProfilePatch(account, patch)) return account;
+  const next: AccountSummary = { ...account, ...patch };
+  if (patch.identityDrift === false) {
+    next.identityDriftFields = [];
+  } else if (Array.isArray(patch.identityDriftFields)) {
+    next.identityDriftFields = sanitizeIdentityDriftFields(patch.identityDriftFields);
+  }
+  const patchAt = finiteTimestamp(patch.updatedAt);
+  if (patchAt != null) next.updatedAt = patchAt;
+  return next;
+}
+
 /**
  * 资料刷新失败且 code === 'identity_mismatch' 时本地落盘漂移状态：
  * 优先用后端错误 payload 中的 account（新行为），旧响应没有 account 时合成 identityDrift 更新。
@@ -758,7 +872,19 @@ export function identityMismatchAccountUpdate(
     enabled: false,
     hasCredentials: false,
   };
-  const fields = sanitizeIdentityDriftFields(fromPayload?.identityDriftFields);
+  const accountFields = sanitizeIdentityDriftFields(fromPayload?.identityDriftFields);
+  const payloadFields = isPlainObject(errorData)
+    ? sanitizeIdentityDriftFields(errorData.fields)
+    : [];
+  const dataFields = isPlainObject(errorData) && isPlainObject(errorData.data)
+    ? sanitizeIdentityDriftFields(errorData.data.fields)
+    : [];
+  // 账号摘要里的字段优先；其次错误顶层 fields；再其次 data.fields；全部为空才用 identity 占位。
+  const fields = accountFields.length
+    ? accountFields
+    : payloadFields.length
+      ? payloadFields
+      : dataFields;
   return mergeAccountProfileUpdate(
     base,
     {
@@ -766,7 +892,7 @@ export function identityMismatchAccountUpdate(
       ...(fromPayload || {}),
       id,
       identityDrift: true,
-      identityDriftFields: fields.length ? fields : ['uid'],
+      identityDriftFields: fields.length ? fields : ['identity'],
     },
     now,
   );
@@ -1032,11 +1158,12 @@ export function summarizePoolAccountCounts(
     if (isEnterprise) continue;
     if (usage?.credits) {
       withSnapshot++;
-      if (usage.credits.unlimited) {
+      const resolved = resolveCreditAmounts(usage.credits);
+      if (resolved.unlimited) {
         unlimited = true;
       } else {
-        if (usage.credits.remaining != null) remaining += Number(usage.credits.remaining);
-        if (usage.credits.total != null) total += Number(usage.credits.total);
+        if (resolved.remaining != null) remaining += resolved.remaining;
+        if (resolved.total != null) total += resolved.total;
       }
       expiring7d += computeExpirySummary(usage, now).expiringAmount7d;
     } else if (a.quotaRemaining != null) {
@@ -1066,13 +1193,14 @@ export function sortAccountsByConsumerCredits<T extends AccountSummary>(
   usageByAccount: Record<string, AccountUsageItem>,
   sortBy: 'credits-desc' | 'credits-asc',
 ): T[] {
-  const creditScore = (a: T) => {
-    if (isEnterpriseAccount(a)) return -1;
+  const creditScore = (a: T): number | null => {
+    if (isEnterpriseAccount(a)) return null;
     const u = usageByAccount[a.id];
-    if (u?.credits?.unlimited || a.quotaUnlimited) return Number.MAX_SAFE_INTEGER;
-    if (u?.credits?.remaining != null) return Number(u.credits.remaining);
+    const resolved = resolveCreditAmounts(u?.credits);
+    if (resolved.unlimited || a.quotaUnlimited) return Number.MAX_SAFE_INTEGER;
+    if (resolved.remaining != null) return resolved.remaining;
     if (a.quotaRemaining != null) return Number(a.quotaRemaining);
-    return -1;
+    return null;
   };
   return accounts.slice().sort((x, y) => {
     const xe = isEnterpriseAccount(x);
@@ -1081,6 +1209,10 @@ export function sortAccountsByConsumerCredits<T extends AccountSummary>(
     if (xe && ye) return 0;
     const dx = creditScore(x);
     const dy = creditScore(y);
+    // 未知额度（null）始终排在已知之后，升序/降序一致。
+    if (dx == null && dy == null) return 0;
+    if (dx == null) return 1;
+    if (dy == null) return -1;
     return sortBy === 'credits-desc' ? dy - dx : dx - dy;
   });
 }

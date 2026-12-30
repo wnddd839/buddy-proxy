@@ -93,6 +93,7 @@ func (c *Client) For(proxyURL string) *http.Client {
 	}
 	client := *c.httpClient()
 	client.Transport = transport
+	client.CheckRedirect = rejectRedirects
 	actual, loaded := c.clients.LoadOrStore(raw, &client)
 	if loaded {
 		transport.CloseIdleConnections()
@@ -134,8 +135,9 @@ func NewClient(cfg config.Config) *Client {
 	}
 	return &Client{
 		HTTP: &http.Client{
-			Timeout:   0,
-			Transport: transport,
+			Timeout:       0,
+			Transport:     transport,
+			CheckRedirect: rejectRedirects,
 		},
 		FailureDumpDir:             cfg.FailureDumpDir,
 		base:                       transport,
@@ -145,6 +147,12 @@ func NewClient(cfg config.Config) *Client {
 		StallTimeoutAfterFirstByte: cfg.StallTimeoutAfterFirstByte,
 		wire:                       wireSettingsFromConfig(cfg, time.Now().UnixMilli()),
 	}
+}
+
+// rejectRedirects prevents authenticated upstream requests from following 3xx
+// responses (which could leak bearer/refresh/enterprise headers to another host).
+func rejectRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 type ChatOptions struct {

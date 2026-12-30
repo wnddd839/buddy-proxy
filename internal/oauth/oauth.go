@@ -131,8 +131,8 @@ func (c *Client) requestAuthState(ctx context.Context, baseURL, nonce string) (s
 	if int(code) != 0 || data == nil {
 		return "", "", fmt.Errorf("CodeBuddy auth/state error (code %d)", int(code))
 	}
-	authState := strings.TrimSpace(fmt.Sprint(data["state"]))
-	authURL := strings.TrimSpace(fmt.Sprint(data["authUrl"]))
+	authState := optionalString(data["state"])
+	authURL := optionalString(data["authUrl"])
 	if authState == "" || authURL == "" {
 		return "", "", fmt.Errorf("CodeBuddy auth/state returned empty state or authUrl")
 	}
@@ -211,10 +211,17 @@ func (c *Client) Refresh(ctx context.Context, opts RefreshOptions) (*TokenData, 
 	}
 	req.Header = buildRefreshHeaders(endpoint, opts.AccessToken, refreshToken)
 	httpClient := c.HTTP
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
 	if opts.HTTPClient != nil {
 		httpClient = opts.HTTPClient
 	}
-	resp, err := httpClient.Do(req)
+	clientCopy := *httpClient
+	clientCopy.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := clientCopy.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("CodeBuddy token refresh request failed")
 	}

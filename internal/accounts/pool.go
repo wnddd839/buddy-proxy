@@ -418,6 +418,13 @@ func mergeByID(disk, mem Store) Store {
 }
 
 func (p *Pool) Read() (Store, error) {
+	p.mu.RLock()
+	if p.loaded {
+		snap := cloneStore(p.mem)
+		p.mu.RUnlock()
+		return snap, nil
+	}
+	p.mu.RUnlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.ensureLoadedLocked(); err != nil {
@@ -626,7 +633,7 @@ func (p *Pool) persist(merge bool) error {
 // whole store again. If a newer in-memory generation exists by the time the
 // persist lock is acquired, it falls back to the latest state so an older
 // snapshot can never overwrite newer updates.
-func (p *Pool) persistSnapshot(snap Store, snapGen uint64) error {
+func (p *Pool) persistSnapshot(snap Store, snapGen uint64, onWriteError func()) error {
 	if snapGen == 0 {
 		return nil
 	}
@@ -647,6 +654,9 @@ func (p *Pool) persistSnapshot(snap Store, snapGen uint64) error {
 	}
 	p.mu.Unlock()
 	if err := p.writeDiskLocked(snap); err != nil {
+		if onWriteError != nil {
+			onWriteError()
+		}
 		return err
 	}
 	p.mu.Lock()
@@ -805,9 +815,15 @@ func NormalizeAccount(raw Account, now int64) Account {
 	proxy := strings.TrimSpace(raw.Proxy)
 
 	expiresAt := raw.TokenExpiresAt
-	enterpriseID := profile.NormalizeEnterpriseID(strutil.Compact(raw.EnterpriseID))
+	rawEnterprise := strutil.Compact(raw.EnterpriseID)
+	personalEnterprise := strings.EqualFold(rawEnterprise, "personal")
+	enterpriseID := profile.NormalizeEnterpriseID(rawEnterprise)
 	tenantID := profile.NormalizeEnterpriseID(strutil.Compact(raw.TenantID))
-	if tenantID == "" {
+	departmentFullName := strutil.Compact(raw.DepartmentFullName)
+	if personalEnterprise {
+		tenantID = ""
+		departmentFullName = ""
+	} else if tenantID == "" {
 		tenantID = enterpriseID
 	}
 	account := Account{
@@ -824,7 +840,7 @@ func NormalizeAccount(raw Account, now int64) Account {
 		Domain:               strutil.Compact(raw.Domain),
 		EnterpriseID:         enterpriseID,
 		TenantID:             tenantID,
-		DepartmentFullName:   strutil.Compact(raw.DepartmentFullName),
+		DepartmentFullName:   departmentFullName,
 		Transport:            transport,
 		Proxy:                proxy,
 		AuthType:             authType,
@@ -2039,6 +2055,7 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 		if strings.TrimSpace(merged.UID) == "" {
 			merged.UID = freshUID
 		}
+		profile.ClearPresence(&merged)
 		// Never persist email/phone-shaped nicknames, even if a caller bypassed
 		// profile.Parse.
 		if IsPIIIdentifier(merged.Nickname) {
@@ -2073,8 +2090,16 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 			updated.DepartmentFullName = merged.DepartmentFullName
 		}
 		// No-op refresh (same profile content and already verified): avoid
-		// rewriting accounts.json. Drift clearing still persists below.
-		if reflect.DeepEqual(current, updated) && current.IdentityGuard.DriftAt == 0 && current.IdentityGuard.VerifiedAt > 0 {
+		// rewriting accounts.json. FetchedAt/VerifiedAt are bookkeeping stamps,
+		// not content, so identical refreshes must not churn the store. Drift
+		// clearing still persists below.
+		if freshProfileHasContent(fresh) && accountRefreshContentEqual(current, updated) && current.IdentityGuard.DriftAt == 0 && current.IdentityGuard.VerifiedAt > 0 {
+			// Keep in-memory fetchedAt monotonic even though the identical
+			// content does not require a disk write.
+			if current.Profile != nil && fresh.FetchedAt > current.Profile.FetchedAt {
+				current.Profile.FetchedAt = fresh.FetchedAt
+				p.mem.Accounts[i] = current
+			}
 			out := cloneStore(p.mem)
 			p.mu.Unlock()
 			return cloneAccount(current), out, nil
@@ -2101,21 +2126,46 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 		updatedGen := p.gen
 		snap := cloneStore(p.mem)
 		p.mu.Unlock()
-		if err := p.persistSnapshot(snap, updatedGen); err != nil {
-			p.kickFlush()
-			// Roll back the in-memory update when persistence fails so the
-			// caller does not observe a profile that was never written to disk.
+		// Roll back the target account's update when persistence fails so the
+		// caller never observes a profile that was not written to disk. The
+		// rollback is conditional on the account still matching this update,
+		// so concurrent changes to other accounts (or newer target updates) are
+		// preserved instead of being skipped by a global generation check.
+		rollback := func() {
 			p.mu.Lock()
-			if p.gen == updatedGen {
-				for j := range p.mem.Accounts {
-					if p.mem.Accounts[j].ID == id {
-						p.mem.Accounts[j] = previous
-						break
-					}
+			defer p.mu.Unlock()
+			for j := range p.mem.Accounts {
+				if p.mem.Accounts[j].ID != id {
+					continue
 				}
-				p.gen++
+				cur := p.mem.Accounts[j]
+				if reflect.DeepEqual(cur, updated) {
+					p.mem.Accounts[j] = previous
+					p.gen++
+				} else if cur.Profile != nil && updated.Profile != nil && reflect.DeepEqual(cur.Profile, updated.Profile) {
+					// Concurrent counter/field updates touched this account but not
+					// its profile: restore the failed profile while keeping them.
+					cur.Profile = profile.Clone(previous.Profile)
+					if cur.AuthStatus.UserNickname == updated.AuthStatus.UserNickname {
+						cur.AuthStatus.UserNickname = previous.AuthStatus.UserNickname
+					}
+					if cur.EnterpriseID == updated.EnterpriseID {
+						cur.EnterpriseID = previous.EnterpriseID
+					}
+					if cur.TenantID == updated.TenantID {
+						cur.TenantID = previous.TenantID
+					}
+					if cur.DepartmentFullName == updated.DepartmentFullName {
+						cur.DepartmentFullName = previous.DepartmentFullName
+					}
+					p.mem.Accounts[j] = cur
+					p.gen++
+				}
+				break
 			}
-			p.mu.Unlock()
+		}
+		if err := p.persistSnapshot(snap, updatedGen, rollback); err != nil {
+			p.kickFlush()
 			return Account{}, Store{}, err
 		}
 		for _, item := range snap.Accounts {
@@ -2128,6 +2178,33 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 	out := cloneStore(p.mem)
 	p.mu.Unlock()
 	return Account{}, out, fmt.Errorf("%w: %s", ErrAccountNotFound, id)
+}
+
+func accountRefreshContentEqual(a, b Account) bool {
+	a.Profile = profile.Clone(a.Profile)
+	b.Profile = profile.Clone(b.Profile)
+	profile.ClearPresence(a.Profile)
+	profile.ClearPresence(b.Profile)
+	if a.Profile != nil {
+		a.Profile.FetchedAt = 0
+	}
+	if b.Profile != nil {
+		b.Profile.FetchedAt = 0
+	}
+	a.IdentityGuard.VerifiedAt = 0
+	b.IdentityGuard.VerifiedAt = 0
+	return reflect.DeepEqual(a, b)
+}
+
+// freshProfileHasContent reports whether a refresh payload carried anything
+// beyond the identity uid/timestamp. A uid-only payload is treated as a
+// metadata refresh and still advances FetchedAt.
+func freshProfileHasContent(f profile.Profile) bool {
+	probe := f
+	probe.FetchedAt = 0
+	probe.UID = ""
+	probe.Current = false
+	return !reflect.DeepEqual(probe, profile.Profile{})
 }
 
 // RecordIdentityDrift persists a detected identity mismatch without touching

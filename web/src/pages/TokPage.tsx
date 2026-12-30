@@ -32,8 +32,11 @@ const BUCKET_LABEL: Record<TokBucket, string> = {
   none: '不参与',
 };
 
-function bucketLabel(bucket: string): string {
-  return BUCKET_LABEL[bucket as TokBucket] || bucket || '—';
+export function bucketLabel(bucket: string): string {
+  const key = String(bucket ?? '');
+  return Object.prototype.hasOwnProperty.call(BUCKET_LABEL, key)
+    ? BUCKET_LABEL[key as TokBucket]
+    : key || '—';
 }
 
 function formatRatio(value?: number | null): string {

@@ -113,11 +113,12 @@ func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Requ
 	fetched, err := s.Svc.FetchAccountProfile(r.Context(), selected)
 	if err != nil {
 		if isProfileUIDMismatch(err) {
-			updated, _, _ := s.Svc.Pool.RecordIdentityDrift(selected.ID, []string{"uid"}, "manual profile refresh uid mismatch")
+			fields := []string{"identity"}
+			updated, _, _ := s.Svc.Pool.RecordIdentityDrift(selected.ID, fields, "manual profile refresh identity mismatch")
 			if updated.ID == "" {
 				updated = selected
 			}
-			s.writeProfileIdentityDrift(w, selected, updated, []string{"uid"})
+			s.writeProfileIdentityDrift(w, selected, updated, fields)
 			return
 		}
 		s.writeProfileRefreshError(w, selected, err)
@@ -233,8 +234,8 @@ func (s *Server) writeProfileRefreshError(w http.ResponseWriter, selected accoun
 	if pe != nil && strings.TrimSpace(pe.Message) != "" {
 		message = pe.Message
 	}
-	if errors.Is(err, accounts.ErrProfileIdentityMismatch) {
-		message = "WorkBuddy profile uid does not match the account identity"
+	if errors.Is(err, accounts.ErrProfileIdentityMismatch) || (pe != nil && pe.Code == profile.CodeIdentityMismatch) {
+		message = "WorkBuddy profile identity does not match the account identity"
 	}
 	payload := map[string]any{
 		"ok":        false,

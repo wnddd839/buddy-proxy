@@ -147,6 +147,8 @@ function ConsoleApp() {
 
   const statusSeqRef = useRef(0);
   const usageKickRef = useRef(false);
+  // 每个账号独立的余额请求序号：旧响应/旧错误不得覆盖后发请求的结果。
+  const usageSeqRef = useRef<Record<string, number>>({});
   const activeSiteRef = useRef<Site | null>(null);
   const switchingBusyRef = useRef(false);
   const modelsSeqRef = useRef(0);
@@ -274,10 +276,14 @@ function ConsoleApp() {
 
   const fetchAccountUsage = useCallback(
     async (accountId: string, silent = false): Promise<AccountUsageFetchResult> => {
+      const seq = (usageSeqRef.current[accountId] || 0) + 1;
+      usageSeqRef.current[accountId] = seq;
+      const isLatest = () => usageSeqRef.current[accountId] === seq;
       try {
         const result = await apiRequest<AccountUsageItem>(
           `/direct-admin/api/codebuddy/accounts/${encodeURIComponent(accountId)}/usage`,
         );
+        if (!isLatest()) return { ok: false, superseded: true };
         setUsageByAccount((prev) => ({ ...prev, [accountId]: result }));
         if (!silent) {
           const credits = result.credits || {};
@@ -285,6 +291,7 @@ function ConsoleApp() {
         }
         return { ok: true };
       } catch (e: unknown) {
+        if (!isLatest()) return { ok: false, superseded: true };
         const msg = e instanceof Error ? e.message : String(e);
         setUsageByAccount((prev) => ({
           ...prev,
@@ -652,7 +659,7 @@ function ConsoleApp() {
             }}
             onFetchAccountUsage={async (id, silent) => {
               const result = await fetchAccountUsage(id, silent);
-              if (result.ok) await refreshStatus(false);
+              if (result.ok && !result.superseded) await refreshStatus(false);
               return result;
             }}
             onNavigate={(t) => selectTab(t, true)}

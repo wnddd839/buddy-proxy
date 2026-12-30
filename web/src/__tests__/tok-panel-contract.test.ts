@@ -121,7 +121,7 @@ describe('分词器指纹基线（分桶别名与成本口径）', () => {
       .map(([key]) => key);
     expect(missing).toEqual([]);
     // 漏映射时兜底不能把原始英文键当成可用结论
-    expect(tok).toContain("BUCKET_LABEL[bucket as TokBucket] || bucket || '—'");
+    expect(tok).toContain('Object.prototype.hasOwnProperty.call(BUCKET_LABEL, key)');
   });
 
   it('TestTokIdentityCostWarning: 校准成本与「只手动触发」必须写在界面上', () => {

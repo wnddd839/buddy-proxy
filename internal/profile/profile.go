@@ -220,6 +220,26 @@ func cloneIdentity(in Identity) Identity {
 	return out
 }
 
+// ClearPresence strips the internal presence map from p and all of its
+// identities. Callers persist/compare profiles after merging so the map must
+// not leak into memory comparisons or serialized state.
+func ClearPresence(p *Profile) {
+	clearPresence(p)
+}
+
+func clearPresence(p *Profile) {
+	if p == nil {
+		return
+	}
+	p.Identity.present = nil
+	for i := range p.Identities {
+		p.Identities[i].present = nil
+	}
+	for i := range p.Accounts {
+		p.Accounts[i].present = nil
+	}
+}
+
 // MergeIdentity keeps the old value for fields the fresh payload did not
 // provide (absent/null/empty); explicit non-empty/new boolean values win.
 func MergeIdentity(old, fresh Identity) Identity {
@@ -283,7 +303,14 @@ func MergeIdentity(old, fresh Identity) Identity {
 	if out.Type == "" {
 		out.Type = out.AccountType
 	}
-	out.present = nil
+	if fresh.present != nil {
+		out.present = make(map[string]bool, len(fresh.present))
+		for k, v := range fresh.present {
+			out.present[k] = v
+		}
+	} else {
+		out.present = nil
+	}
 	return out
 }
 
@@ -1275,16 +1302,12 @@ func isPIIIdentifier(value string) bool {
 	if v == "" {
 		return false
 	}
-	if strings.ContainsAny(v, " \t\r\n") {
-		// International phones may contain spaces; handle below.
-		if !strings.HasPrefix(v, "+") {
-			return false
-		}
-	}
-	if at := strings.LastIndex(v, "@"); at > 0 && at < len(v)-1 {
-		local, domain := v[:at], v[at+1:]
-		if !strings.Contains(local, "@") && strings.Contains(domain, ".") {
-			return true
+	if !strings.ContainsAny(v, " \t\r\n") {
+		if at := strings.LastIndex(v, "@"); at > 0 && at < len(v)-1 {
+			local, domain := v[:at], v[at+1:]
+			if !strings.Contains(local, "@") && strings.Contains(domain, ".") {
+				return true
+			}
 		}
 	}
 	plus := strings.HasPrefix(v, "+")

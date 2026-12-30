@@ -68,8 +68,9 @@ func (s *Server) handleAccountsBackfillProfiles(w http.ResponseWriter, r *http.R
 		cancel()
 		if fetchErr != nil {
 			if isProfileUIDMismatch(fetchErr) {
-				if _, _, derr := s.Svc.Pool.RecordIdentityDrift(account.ID, []string{"uid"}, "profile uid mismatch during backfill"); derr == nil && s.Svc.Log != nil {
-					s.Svc.Log.Warn("codebuddy identity drift detected during profile backfill", "accountId", account.ID, "fields", "uid")
+				fields := []string{"identity"}
+				if _, _, derr := s.Svc.Pool.RecordIdentityDrift(account.ID, fields, "profile identity mismatch during backfill"); derr == nil && s.Svc.Log != nil {
+					s.Svc.Log.Warn("codebuddy identity drift detected during profile backfill", "accountId", account.ID, "fields", strings.Join(fields, ","))
 				}
 			}
 			result.Failed++

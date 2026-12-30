@@ -458,7 +458,7 @@ func TestParseAmbiguousSameUIDKeepsLocalIdentity(t *testing.T) {
 }
 
 func TestParseNicknamePIIFiltered(t *testing.T) {
-	for _, raw := range []string{"alice@example.com", "13800130000", "+86 138-0013-0000"} {
+	for _, raw := range []string{"alice@example.com", "13800130000", "+86 138-0013-0000", "138 0013 0000", "138-0013-0000", " 138 0013 0000 "} {
 		body := `{"uid":"u-1","nickname":` + strconv.Quote(raw) + `,"type":"personal"}`
 		p, err := Parse([]byte(body), FetchRequest{UserID: "u-1"}, false)
 		if err != nil {
@@ -609,6 +609,11 @@ func TestFetchEnterpriseHeadersTripleAndDepartmentRules(t *testing.T) {
 		{
 			name:       "personal-blocks-tenant-fallback",
 			req:        FetchRequest{Site: "domestic", BearerToken: "tok", UserID: "u-1", EnterpriseID: "personal", TenantID: "tenant-9", DepartmentFullName: "研发部"},
+			wantUserID: "u-1",
+		},
+		{
+			name:       "personal-uppercase-blocks-tenant-and-department",
+			req:        FetchRequest{Site: "domestic", BearerToken: "tok", UserID: "u-1", EnterpriseID: " PERSONAL ", TenantID: "tenant-9", DepartmentFullName: "研发部"},
 			wantUserID: "u-1",
 		},
 		{

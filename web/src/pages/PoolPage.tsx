@@ -51,6 +51,7 @@ import { apiRequest } from '@/lib/api';
 import {
   accountConsumerCreditDisplay,
   accountDisplayStates,
+  applyAccountProfilePatch,
   consumerCreditLevel,
   ENTERPRISE_BALANCE_LABEL,
   ENTERPRISE_BALANCE_TITLE,
@@ -61,6 +62,7 @@ import {
   identityDriftFieldText,
   identityDriftTitle,
   isEnterpriseAccount,
+  shouldApplyAccountProfilePatch,
   sortAccountsByConsumerCredits,
   summarizePoolAccountCounts,
 } from '@/lib/profile';
@@ -186,16 +188,13 @@ export function PoolPage({
   const [egressModalBusy, setEgressModalBusy] = useState(false);
 
   // 单账号用户画像弹窗
-  const [profileModalAccount, setProfileModalAccount] = useState<AccountSummary | null>(null);
+  const [profileModalAccountId, setProfileModalAccountId] = useState<string | null>(null);
   // 画像刷新成功返回的账号摘要补丁（身份漂移清除/更新、hasAvatar 等），不覆盖状态刷新返回的其它字段。
   const [accountProfilePatches, setAccountProfilePatches] = useState<
-    Record<string, Partial<AccountSummary>>
+    Record<string, Partial<AccountSummary> & { updatedAt?: number }>
   >({});
-
-  // 新的 status 快照到达后以服务端为准，避免旧的画像刷新补丁掩盖后续漂移变化。
-  useEffect(() => {
-    setAccountProfilePatches({});
-  }, [status]);
+  const profileTriggerRef = useRef<HTMLElement | null>(null);
+  const profileTriggerIdRef = useRef<string | null>(null);
 
   // 跟随 activeSite 同步默认 OAuth 站点（用户手动选过之后不覆盖）
   useEffect(() => {
@@ -250,17 +249,39 @@ export function PoolPage({
     return () => window.removeEventListener('click', onDocClick);
   }, [openMenuId]);
 
-  const allAccounts = status?.accounts?.accounts || [];
-  const siteAccounts = useMemo(
+  const allAccounts = useMemo(
     () =>
-      allAccounts
-        .filter((a) => normalizeSite(a.site) === activeSite)
-        .map((a) => {
-          const patch = accountProfilePatches[a.id];
-          return patch ? { ...a, ...patch } : a;
-        }),
-    [allAccounts, activeSite, accountProfilePatches],
+      (status?.accounts?.accounts || []).map((a) =>
+        applyAccountProfilePatch(a, accountProfilePatches[a.id]),
+      ),
+    [status, accountProfilePatches],
   );
+  const siteAccounts = useMemo(
+    () => allAccounts.filter((a) => normalizeSite(a.site) === activeSite),
+    [allAccounts, activeSite],
+  );
+  const profileModalAccount = useMemo(
+    () => (profileModalAccountId ? siteAccounts.find((a) => a.id === profileModalAccountId) || null : null),
+    [profileModalAccountId, siteAccounts],
+  );
+
+  // 对账：服务端快照已更新（updatedAt 不小于补丁，或已带有更新的漂移状态）时清理过期补丁。
+  useEffect(() => {
+    setAccountProfilePatches((prev) => {
+      const entries = Object.entries(prev);
+      if (!entries.length) return prev;
+      let changed = false;
+      const next = { ...prev };
+      for (const [id, patch] of entries) {
+        const live = (status?.accounts?.accounts || []).find((a) => a.id === id);
+        if (live && !shouldApplyAccountProfilePatch(live, patch)) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [status]);
 
   const testModelOptions = useMemo(() => {
     const seen = new Set<string>();
@@ -460,7 +481,7 @@ export function PoolPage({
       }
       if (action === 'usage') {
         const result = await onFetchAccountUsage(account.id, false);
-        if (result && result.ok === false) {
+        if (result && result.ok === false && !result.superseded) {
           const reason = result.error || '未知错误';
           showToast(
             isEnterpriseAccount(account)
@@ -790,26 +811,57 @@ export function PoolPage({
 
   // 打开单账号用户画像弹窗（卡片菜单与紧凑表共用入口）
   const openAccountProfileModal = (account: AccountSummary) => {
+    profileTriggerRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    profileTriggerIdRef.current = account.id;
     setOpenMenuId(null);
-    setProfileModalAccount(account);
+    setProfileModalAccountId(account.id);
+  };
+
+  // 关闭后恢复触发元素焦点；菜单项可能已卸载，回退到同账号仍存在的入口控件。
+  const closeAccountProfileModal = () => {
+    const trigger = profileTriggerRef.current;
+    const triggerId = profileTriggerIdRef.current;
+    profileTriggerRef.current = null;
+    profileTriggerIdRef.current = null;
+    setProfileModalAccountId(null);
+    window.requestAnimationFrame(() => {
+      if (trigger && trigger.isConnected) {
+        trigger.focus({ preventScroll: true });
+        return;
+      }
+      if (!triggerId) return;
+      const fallback = Array.from(
+        document.querySelectorAll<HTMLElement>('[data-profile-trigger]'),
+      ).find((el) => el.getAttribute('data-profile-trigger') === triggerId);
+      fallback?.focus({ preventScroll: true });
+    });
   };
 
   // 画像刷新成功后的账号摘要补丁：立即清除/更新卡片与紧凑表的漂移标记与头像状态。
   const handleProfileAccountUpdated = (updated: AccountSummary) => {
     const patch: Partial<AccountSummary> = {};
     if (typeof updated.hasAvatar === 'boolean') patch.hasAvatar = updated.hasAvatar;
-    if (typeof updated.identityDrift === 'boolean') patch.identityDrift = updated.identityDrift;
-    if (Array.isArray(updated.identityDriftFields)) {
-      patch.identityDriftFields = updated.identityDriftFields;
+    if (updated.identityDrift === false) {
+      // 清除漂移时同时清空字段，避免响应省略 identityDriftFields 造成旧字段残留。
+      patch.identityDrift = false;
+      patch.identityDriftFields = [];
+    } else {
+      if (typeof updated.identityDrift === 'boolean') patch.identityDrift = updated.identityDrift;
+      if (Array.isArray(updated.identityDriftFields)) {
+        patch.identityDriftFields = updated.identityDriftFields;
+      }
     }
     if (typeof updated.identityVerifiedAt === 'number') {
       patch.identityVerifiedAt = updated.identityVerifiedAt;
+    }
+    if (typeof updated.updatedAt === 'number') {
+      patch.updatedAt = updated.updatedAt;
     }
     setAccountProfilePatches((prev) => ({
       ...prev,
       [updated.id]: { ...(prev[updated.id] || {}), ...patch },
     }));
-    setProfileModalAccount((cur) => (cur && cur.id === updated.id ? { ...cur, ...patch } : cur));
   };
 
   const handleCheckAccountEgress = async () => {
@@ -1458,6 +1510,7 @@ export function PoolPage({
                             size="xs"
                             disabled={!!busyAction}
                             aria-label={`用户画像 ${a.label || a.id}`}
+                            data-profile-trigger={a.id}
                             onClick={() => openAccountProfileModal(a)}
                           >
                             画像
@@ -1525,21 +1578,22 @@ export function PoolPage({
               );
               const creditDisplay = accountConsumerCreditDisplay(a, usage);
               const expiry =
-                !enterprise && usage?.credits ? computeExpirySummary(usage) : null;
+                !enterprise && creditDisplay.kind === 'loaded' ? computeExpirySummary(usage) : null;
               const creditLvl = consumerCreditLevel(a, usage);
               const ratio =
                 !enterprise &&
-                usage?.credits &&
-                !usage.credits.unlimited &&
-                Number(usage.credits.total) > 0
+                creditDisplay.kind === 'loaded' &&
+                !creditDisplay.unlimited &&
+                creditDisplay.total != null &&
+                creditDisplay.total > 0
                   ? Math.min(
                       100,
                       Math.max(
                         0,
-                        (Number(usage.credits.remaining || 0) / Number(usage.credits.total)) * 100,
+                        ((creditDisplay.remaining ?? 0) / creditDisplay.total) * 100,
                       ),
                     )
-                  : usage?.credits?.unlimited
+                  : !enterprise && creditDisplay.kind === 'loaded' && creditDisplay.unlimited
                     ? 100
                     : 0;
               const isExpOpen = !!expandedExpiry[a.id];
@@ -1614,13 +1668,14 @@ export function PoolPage({
                           ? enterpriseUsageStatus(usage) === 'loaded'
                             ? '刷新企业积分'
                             : '查企业积分'
-                          : usage?.credits
+                          : creditDisplay.kind === 'loaded'
                             ? '刷新余额'
                             : '查余额'}
                       </Button>
                       <button
                         type="button"
                         aria-label="更多操作"
+                        data-profile-trigger={a.id}
                         disabled={!!busyAction}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -1723,12 +1778,12 @@ export function PoolPage({
                         <StatusBadge tone="err" title={usage.error}>
                           查询失败
                         </StatusBadge>
-                      ) : usage?.credits ? (
+                      ) : creditDisplay.kind === 'loaded' ? (
                         <div className="flex items-center gap-2">
                           <span className="ds-mono font-medium text-[var(--fg)]">
-                            {usage.credits.unlimited
+                            {creditDisplay.unlimited
                               ? '不限量'
-                              : `${usage.credits.remaining ?? '-'} / ${usage.credits.total ?? '-'}`}
+                              : `${creditDisplay.remaining ?? '-'} / ${creditDisplay.total ?? '-'}`}
                           </span>
                           <a
                             href={safeHttpUrl(
@@ -1750,7 +1805,7 @@ export function PoolPage({
                       )}
                     </div>
 
-                    {!enterprise && usage?.credits && (
+                    {!enterprise && creditDisplay.kind === 'loaded' && (
                       <div className="h-1.5 w-full rounded-full overflow-hidden bg-[var(--border)]">
                         <div
                           className="h-full rounded-full transition-all duration-300"
@@ -2359,7 +2414,7 @@ export function PoolPage({
         usage={profileModalAccount ? usageByAccount[profileModalAccount.id] : undefined}
         onFetchAccountUsage={onFetchAccountUsage}
         onAccountUpdated={handleProfileAccountUpdated}
-        onClose={() => setProfileModalAccount(null)}
+        onClose={closeAccountProfileModal}
       />
     </div>
   );

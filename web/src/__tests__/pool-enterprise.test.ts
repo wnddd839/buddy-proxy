@@ -425,7 +425,7 @@ describe('PoolPage 企业账号资源展示接入', () => {
   });
 
   it('企业账号隐藏卡片进度条/套餐明细，且个人 usage 触发路径跳过企业账号', () => {
-    expect(pool).toContain('!enterprise && usage?.credits');
+    expect(pool).toContain("!enterprise && creditDisplay.kind === 'loaded'");
     expect(pool).toContain('const enterpriseIds = new Set(');
     expect(pool).toContain('!enterpriseIds.has(item.accountId)');
     expect(pool).toContain('!item.alreadyCheckedIn && !isEnterpriseAccount(account)');
