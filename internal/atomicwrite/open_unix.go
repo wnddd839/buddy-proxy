@@ -16,3 +16,7 @@ func openExclusiveNoFollow(name string, perm os.FileMode) (*os.File, error) {
 	}
 	return os.NewFile(uintptr(fd), name), nil
 }
+
+func replaceFile(tmp, dst string) error {
+	return os.Rename(tmp, dst)
+}

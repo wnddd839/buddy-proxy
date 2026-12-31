@@ -385,3 +385,205 @@ func TestModelAliasMergeKeepsExistingOnPartialCatalog(t *testing.T) {
 		t.Fatal("partial catalog should fail closed on free table (not present)")
 	}
 }
+
+type dynamicCatalogTransport struct {
+	mu          sync.Mutex
+	catalogJSON string
+	chatBodies  []string
+	imageBodies []string
+}
+
+func (t *dynamicCatalogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.Contains(req.URL.Path, "chat/completions") {
+		raw, _ := io.ReadAll(req.Body)
+		t.mu.Lock()
+		t.chatBodies = append(t.chatBodies, string(raw))
+		t.mu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")),
+			Request:    req,
+		}, nil
+	}
+	if strings.Contains(req.URL.Path, "images/generations") || strings.Contains(req.URL.Path, "/image") {
+		raw, _ := io.ReadAll(req.Body)
+		t.mu.Lock()
+		t.imageBodies = append(t.imageBodies, string(raw))
+		t.mu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"code":0,"msg":"OK","data":{"created":1,"data":[{"url":"https://example.test/out.png"}]}}`)),
+			Request:    req,
+		}, nil
+	}
+	t.mu.Lock()
+	body := t.catalogJSON
+	t.mu.Unlock()
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}, nil
+}
+
+// 回归：冷启动/切换产品后首次请求付费规范名（聊天与出图）必须先拉编目并翻译成真实上游 ID。
+func TestColdStartPaidAliasResolvedForChatAndImage(t *testing.T) {
+	dir := t.TempDir()
+	svc := New(config.Config{Site: "domestic", AccountsPath: filepath.Join(dir, "accounts.json")},
+		slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { _ = svc.Close() })
+	if _, _, err := svc.Pool.Upsert(accounts.CreateAccount(accounts.Account{
+		Label: "a", Site: "domestic", BearerToken: "tok", Enabled: true,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	tr := &dynamicCatalogTransport{
+		catalogJSON: `{"models":[
+			{"id":"hy4.1-flash","name":"Hy4.1","credits":"x0.00"},
+			{"id":"hy4.1-flash-paid","name":"Hy4.1","credits":"x0.03"},
+			{"id":"img-alpha-paid","name":"ImgAlpha","credits":"x0.05"}
+		]}`,
+	}
+	svc.Provider.HTTP = &http.Client{Transport: tr}
+
+	// 冷启动（未曾预热）直接请求付费规范名 hy4.1-flash → 必须翻译为 hy4.1-flash-paid。
+	if _, err := svc.CompleteFromPool(context.Background(), CompleteOptions{
+		Model:    "hy4.1-flash",
+		Messages: []map[string]any{{"role": "user", "content": "hi"}},
+	}); err != nil {
+		t.Fatalf("cold-start chat failed: %v", err)
+	}
+	tr.mu.Lock()
+	chatBodies := append([]string(nil), tr.chatBodies...)
+	tr.mu.Unlock()
+	if len(chatBodies) != 1 {
+		t.Fatalf("want 1 chat body, got %d", len(chatBodies))
+	}
+	var chatPayload map[string]any
+	if err := json.Unmarshal([]byte(chatBodies[0]), &chatPayload); err != nil {
+		t.Fatal(err)
+	}
+	if chatPayload["model"] != "hy4.1-flash-paid" {
+		t.Fatalf("cold-start paid chat sent %v want hy4.1-flash-paid", chatPayload["model"])
+	}
+
+	// 模拟切换产品清空缓存后，出图冷启动也必须翻译规范名 img-alpha → img-alpha-paid。
+	svc.invalidateModelsCache()
+	if _, err := svc.ImageFromPool(context.Background(), ImageOptions{
+		Model:  "img-alpha",
+		Prompt: "a cat",
+	}); err != nil {
+		t.Fatalf("cold-start image failed: %v", err)
+	}
+	tr.mu.Lock()
+	imageBodies := append([]string(nil), tr.imageBodies...)
+	tr.mu.Unlock()
+	if len(imageBodies) != 1 {
+		t.Fatalf("want 1 image body, got %d", len(imageBodies))
+	}
+	var imgPayload map[string]any
+	if err := json.Unmarshal([]byte(imageBodies[0]), &imgPayload); err != nil {
+		t.Fatal(err)
+	}
+	if imgPayload["model"] != "img-alpha-paid" {
+		t.Fatalf("cold-start paid image sent %v want img-alpha-paid", imgPayload["model"])
+	}
+}
+
+// 回归：限免结束后，旧的 <base>-free 别名必须被清掉且请求被拒绝，绝不能静默路由到已收费模型。
+func TestRevokedFreeModelPrunesAliasAndRejectsRequest(t *testing.T) {
+	dir := t.TempDir()
+	svc := New(config.Config{Site: "domestic", AccountsPath: filepath.Join(dir, "accounts.json")},
+		slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { _ = svc.Close() })
+	if _, _, err := svc.Pool.Upsert(accounts.CreateAccount(accounts.Account{
+		Label: "a", Site: "domestic", BearerToken: "tok", Enabled: true,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	tr := &dynamicCatalogTransport{
+		catalogJSON: `{"models":[{"id":"foo","name":"Foo","credits":"x0.00"}]}`,
+	}
+	svc.Provider.HTTP = &http.Client{Transport: tr}
+
+	// 1) 限免期：foo-free 正常翻译为 foo 并发送。
+	if _, err := svc.CompleteFromPool(context.Background(), CompleteOptions{
+		Model:    "foo-free",
+		Messages: []map[string]any{{"role": "user", "content": "hi"}},
+	}); err != nil {
+		t.Fatalf("free promo chat failed: %v", err)
+	}
+
+	// 2) 限免结束：上游将 foo 改为 x0.03 收费，刷新目录。
+	tr.mu.Lock()
+	tr.catalogJSON = `{"models":[{"id":"foo","name":"Foo","credits":"x0.03"}]}`
+	tr.chatBodies = nil
+	tr.mu.Unlock()
+	if _, err := svc.ListModelsForSite(context.Background(), "domestic", true); err != nil {
+		t.Fatal(err)
+	}
+	if got := svc.resolveUpstreamModel("domestic", "foo-free"); got == "foo" {
+		t.Fatalf("stale -free alias must be pruned after model turns paid, got %q", got)
+	}
+
+	// 3) 客户端继续请求 foo-free 必须被拒绝，不能触发任何上游扣费请求。
+	if _, err := svc.CompleteFromPool(context.Background(), CompleteOptions{
+		Model:    "foo-free",
+		Messages: []map[string]any{{"role": "user", "content": "hi"}},
+	}); err == nil {
+		t.Fatal("revoked -free model must be rejected instead of routing to paid upstream")
+	}
+	tr.mu.Lock()
+	gotBodies := len(tr.chatBodies)
+	tr.mu.Unlock()
+	if gotBodies != 0 {
+		t.Fatalf("revoked -free request must not hit upstream, got %d chat requests", gotBodies)
+	}
+
+	// 4) 改用公开收费名 foo 仍可正常请求。
+	if _, err := svc.CompleteFromPool(context.Background(), CompleteOptions{
+		Model:    "foo",
+		Messages: []map[string]any{{"role": "user", "content": "hi"}},
+	}); err != nil {
+		t.Fatalf("paid model foo should still work: %v", err)
+	}
+
+	// 5) 多变体（foo-free + foo-paid 均转为收费）归并后仅留 foo → foo-paid 时，
+	//    旧 foo-free 别名同样被清且 CompleteFromPool / TestAccountChat 均拒发。
+	tr.mu.Lock()
+	tr.catalogJSON = `{"models":[{"id":"bar-free","name":"Bar","credits":"x0.00"},{"id":"bar-paid","name":"Bar","credits":"x0.03"}]}`
+	tr.chatBodies = nil
+	tr.mu.Unlock()
+	if _, err := svc.ListModelsForSite(context.Background(), "domestic", true); err != nil {
+		t.Fatal(err)
+	}
+	tr.mu.Lock()
+	tr.catalogJSON = `{"models":[{"id":"bar-free","name":"Bar","credits":"x0.03"},{"id":"bar-paid","name":"Bar","credits":"x0.03"}]}`
+	tr.chatBodies = nil
+	tr.mu.Unlock()
+	if _, err := svc.ListModelsForSite(context.Background(), "domestic", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CompleteFromPool(context.Background(), CompleteOptions{
+		Model:    "bar-free",
+		Messages: []map[string]any{{"role": "user", "content": "hi"}},
+	}); err == nil {
+		t.Fatal("multi-variant revoked bar-free must be rejected")
+	}
+	store, err := svc.Pool.Read()
+	if err != nil || len(store.Accounts) == 0 {
+		t.Fatalf("read pool: %v", err)
+	}
+	if res := svc.TestAccountChat(context.Background(), store.Accounts[0], "bar-free"); res.OK {
+		t.Fatalf("TestAccountChat must reject revoked bar-free, got %+v", res)
+	}
+	tr.mu.Lock()
+	gotBodies = len(tr.chatBodies)
+	tr.mu.Unlock()
+	if gotBodies != 0 {
+		t.Fatalf("revoked bar-free must not hit upstream in chat or chattest, got %d requests", gotBodies)
+	}
+}

@@ -94,7 +94,18 @@ func (s *Service) TestAccountChat(ctx context.Context, account accounts.Account,
 	reqCtx, cancel := withChatTestTimeout(ctx)
 	defer cancel()
 
-	upstreamModel := s.resolveUpstreamModel(site, model)
+	product := s.ActiveProduct()
+	if m := strings.TrimSpace(model); m != "" && !strings.EqualFold(m, "auto") {
+		s.ensureModelCatalogLoaded(reqCtx, site, product)
+	}
+	if strings.HasSuffix(strings.TrimSpace(model), "-free") {
+		freeModel := s.modelIsFreeWithRefresh(reqCtx, site, product, model)
+		if !freeModel && s.isRevokedFreeModelFor(site, product, model) {
+			out.Message = fmt.Sprintf("模型 %s 已结束限免或转为收费，已拒绝按付费模型测试", strings.TrimSpace(model))
+			return out
+		}
+	}
+	upstreamModel := s.resolveUpstreamModelFor(site, product, model)
 	chatOpts := s.chatOptionsFromAccount(account, CompleteOptions{
 		Model:         model,
 		UpstreamModel: upstreamModel,

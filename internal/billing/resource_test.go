@@ -75,3 +75,41 @@ func TestSummarizeResourceAccountsEmptyIsUnknown(t *testing.T) {
 		}
 	}
 }
+
+func TestFetchAccountCreditsPointPackagesEndToEnd(t *testing.T) {
+	t.Run("point only returns zero credits without error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"PackageName":"Buddy AI体验版资源点包","CapacityUnit":"point","CapacityRemain":15000,"CapacitySize":15000}]}}}}`))
+		}))
+		defer srv.Close()
+		t.Setenv("CODEBUDDY_BILLING_BASE_URL", srv.URL)
+		client := provider.NewClient(config.Config{})
+		client.HTTP = srv.Client()
+		usage, err := FetchAccountCredits(context.Background(), client, accounts.Account{ID: "a1", Site: "domestic", BearerToken: "tok"}, config.Config{})
+		if err != nil {
+			t.Fatalf("FetchAccountCredits: %v", err)
+		}
+		if usage.Credits.Unlimited || usage.Credits.Remaining == nil || *usage.Credits.Remaining != 0 || len(usage.Credits.Packages) != 0 {
+			t.Fatalf("unexpected credits: %+v", usage.Credits)
+		}
+	})
+
+	t.Run("mixed credits and point skips point package", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"PackageName":"基础积分","CapacityUnit":"credits","CapacityRemain":500,"CapacitySize":500},{"PackageName":"资源点包","CapacityUnit":"point","CapacityRemain":15000,"CapacitySize":15000}]}}}}`))
+		}))
+		defer srv.Close()
+		t.Setenv("CODEBUDDY_BILLING_BASE_URL", srv.URL)
+		client := provider.NewClient(config.Config{})
+		client.HTTP = srv.Client()
+		usage, err := FetchAccountCredits(context.Background(), client, accounts.Account{ID: "a1", Site: "domestic", BearerToken: "tok"}, config.Config{})
+		if err != nil {
+			t.Fatalf("FetchAccountCredits: %v", err)
+		}
+		if usage.Credits.Remaining == nil || *usage.Credits.Remaining != 500 || len(usage.Credits.Packages) != 1 {
+			t.Fatalf("unexpected credits: %+v", usage.Credits)
+		}
+	})
+}

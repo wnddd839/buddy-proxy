@@ -1,0 +1,20 @@
+# .mailmap —— 把同一贡献者的多种提交身份归并到一个 GitHub 账号。
+#
+# 为什么需要：Git 的贡献归属只看 commit 的 author email。仓库里同一个人的
+# 提交可能带着本地 git 身份、旧邮箱或多个 noreply 变体，GitHub 就会把它们
+# 算成互不相干的「匿名贡献者」，Contributors 页面和个人的 contribution
+# 图都看不到本人。
+#
+# 这个文件只影响「显示与归属」，不改写任何提交的 SHA、不改历史。
+
+# 240xu —— GitHub 账号 240xu（id 288388160）
+# 2026-11 之前的本机 git 身份是 ova@wuming.local / ova@localhost，
+# 这两个地址没有绑定任何 GitHub 账号，#79 的 86 个提交因此归到了
+# 无人认领的 ova 上。此处归并回 240xu。
+240xu <288388160+240xu@users.noreply.github.com> 240xu <2401826246@qq.com>
+240xu <288388160+240xu@users.noreply.github.com> ova <ova@wuming.local>
+240xu <288388160+240xu@users.noreply.github.com> ova <ova@localhost>
+
+# wnddd839 —— GitHub 账号 wnddd839（id 215963359）
+# 同一账号的两种 noreply 写法。
+wnddd839 <215963359+wnddd839@users.noreply.github.com> wnddd839 <wnddd839@users.noreply.github.com>

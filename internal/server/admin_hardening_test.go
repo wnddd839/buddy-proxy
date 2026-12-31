@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -318,7 +319,7 @@ func TestAdminModelRoutesConcurrentPartialUpdates(t *testing.T) {
 
 func TestAdminCheckinLogMasksEgressCredentials(t *testing.T) {
 	srv, logStore, _ := checkinTestServer(t, []accounts.Account{checkinAccount("a1")})
-	if err := os.MkdirAll(logStore.Path()[0:strings.LastIndex(logStore.Path(), "/")], 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(logStore.Path()), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	raw := `{"version":1,"entries":[{"accountId":"a1","day":"2026-12-27","at":1700000000000,"ok":true,"egress":"socks5h://alice:supersecret@127.0.0.1:8080"}]}`
