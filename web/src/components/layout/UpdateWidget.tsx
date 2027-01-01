@@ -21,7 +21,7 @@ export function updateStateMessage(s: UpdateState): string {
   }
   if (s.latest) {
     if (s.mode === 'docker' && s.current && s.current !== s.latest) {
-      return `当前版本 ${s.current}，官方最新 ${s.latest}；请在宿主机执行 ${s.command || 'docker compose pull && docker compose up -d --no-build'} 更新镜像并重建容器`;
+      return `当前版本 ${s.current}，官方最新 ${s.latest}`;
     }
     return '已是最新版本';
   }
