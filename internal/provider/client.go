@@ -1150,7 +1150,8 @@ func filterValidExtraHeaders(in map[string]string) map[string]string {
 		return in
 	}
 	out := make(map[string]string, len(in))
-	for k, v := range in {
+	for _, k := range sortedExtraHeaderKeys(in) {
+		v := in[k]
 		key := strings.TrimSpace(k)
 		if key == "" || strings.TrimSpace(v) == "" || !validHeaderName(key) || !validHeaderValue(v) {
 			continue
@@ -1161,24 +1162,7 @@ func filterValidExtraHeaders(in map[string]string) map[string]string {
 }
 
 func legacyExtraHeaderAllowed(key, value string) bool {
-	if !validHeaderName(key) || !validHeaderValue(value) {
-		return false
-	}
-	lower := strings.ToLower(strings.TrimSpace(key))
-	if wireProtectedHeaders[lower] || wireNoSendHeaders[lower] {
-		return false
-	}
-	switch lower {
-	case "host", "cookie", "set-cookie", "proxy-authorization", "content-length", "transfer-encoding", "connection", "upgrade", "te", "trailer":
-		return false
-	}
-	if isSensitiveForwardHeader(lower) {
-		return false
-	}
-	if strings.HasPrefix(lower, "x-no-") || strings.HasPrefix(lower, "x-wb-") || strings.HasPrefix(lower, "x-stainless-") || strings.HasPrefix(lower, "x-expert-") {
-		return false
-	}
-	return true
+	return outboundExtraHeaderAllowed(key, value, false)
 }
 
 func (c *Client) BuildProtocolDirectHeaders(opts ChatOptions) (http.Header, RequestTrace) {
@@ -1236,7 +1220,8 @@ func (c *Client) BuildProtocolDirectHeaders(opts ChatOptions) (http.Header, Requ
 	if token := strings.TrimSpace(opts.BearerToken); token != "" {
 		headers.Set("Authorization", "Bearer "+token)
 	}
-	for k, v := range opts.ExtraHeaders {
+	for _, k := range sortedExtraHeaderKeys(opts.ExtraHeaders) {
+		v := opts.ExtraHeaders[k]
 		key := strings.TrimSpace(k)
 		if key == "" || strings.TrimSpace(v) == "" || !legacyExtraHeaderAllowed(key, v) {
 			continue
@@ -1246,10 +1231,7 @@ func (c *Client) BuildProtocolDirectHeaders(opts ChatOptions) (http.Header, Requ
 	for _, k := range sortedExtraHeaderKeys(opts.TrustedExtraHeaders) {
 		v := opts.TrustedExtraHeaders[k]
 		key := strings.TrimSpace(k)
-		if key == "" || strings.TrimSpace(v) == "" || !validHeaderName(key) || !validHeaderValue(v) {
-			continue
-		}
-		if isSensitiveForwardHeader(strings.ToLower(key)) {
+		if key == "" || strings.TrimSpace(v) == "" || !outboundExtraHeaderAllowed(key, v, true) {
 			continue
 		}
 		headers.Set(key, v)

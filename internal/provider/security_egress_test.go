@@ -424,3 +424,150 @@ func TestSSEUpstreamErrorRedacted(t *testing.T) {
 		}
 	}
 }
+
+func outboundHeaderLookupFold(h http.Header, name string) (string, bool) {
+	for k, vals := range h {
+		if !strings.EqualFold(k, name) {
+			continue
+		}
+		if len(vals) == 0 {
+			return "", true
+		}
+		return vals[0], true
+	}
+	return "", false
+}
+
+func outboundHeaderCountFold(h http.Header, name string) int {
+	n := 0
+	for k := range h {
+		if strings.EqualFold(k, name) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestOutboundExtraHeadersProtectionMatrix 覆盖 legacy / workbuddy-cli 两种 client
+// 与 ExtraHeaders（未信任）/ TrustedExtraHeaders（受信任）两种来源的四种组合。
+// 逐跳/凭据/转发头与前缀保留头在四种组合中都不得注入；生成的身份头不得被未信任
+// ExtraHeaders 覆盖，受信任来源仅可覆盖 wireTrustedOverrideHeaders 白名单。
+func TestOutboundExtraHeadersProtectionMatrix(t *testing.T) {
+	clients := []struct {
+		name         string
+		wireProfile  string
+		product      string
+		userID       string
+		generatedIDE string
+	}{
+		{name: "legacy", wireProfile: config.WireProfileLegacy, product: "codebuddy", userID: "good-user", generatedIDE: "CLI"},
+		{name: "workbuddy-cli", wireProfile: config.WireProfileWorkBuddyCLI, product: "workbuddy", userID: "u-1", generatedIDE: "WorkBuddy"},
+	}
+	forbidden := []string{
+		"Cookie", "Set-Cookie", "Proxy-Authorization", "Host", "Connection",
+		"Content-Length", "Transfer-Encoding", "Upgrade", "TE", "Trailer",
+		"Keep-Alive", "Proxy-Connection", "X-Forwarded-For", "X-Api-Key",
+		"X-No-Inject", "X-Wb-Inject", "X-Stainless-Inject", "X-Expert-Inject",
+		"X-CRLF", "X-Evil", "X-Bad Name",
+	}
+	for _, cc := range clients {
+		for _, trusted := range []bool{false, true} {
+			label := cc.name + "/untrusted"
+			if trusted {
+				label = cc.name + "/trusted"
+			}
+			t.Run(label, func(t *testing.T) {
+				extra := map[string]string{
+					"Cookie":              "session=attacker",
+					"Set-Cookie":          "attacker=1",
+					"Proxy-Authorization": "Basic attacker",
+					"Host":                "evil.example",
+					"Connection":          "close, X-Evil",
+					"Content-Length":      "999",
+					"Transfer-Encoding":   "chunked",
+					"Upgrade":             "websocket",
+					"TE":                  "trailers",
+					"Trailer":             "X-Trailer",
+					"Keep-Alive":          "timeout=5",
+					"Proxy-Connection":    "keep-alive",
+					"Authorization":       "Bearer attacker",
+					"X-User-Id":           "attacker",
+					"X-Forwarded-For":     "1.2.3.4",
+					"X-Api-Key":           "attacker-key",
+					"X-No-Inject":         "blocked",
+					"X-Wb-Inject":         "blocked",
+					"X-Stainless-Inject":  "blocked",
+					"X-Expert-Inject":     "blocked",
+					"X-CRLF":              "ok\r\nX-Evil: 1",
+					"X-Bad Name":          "drop",
+					"X-Debug":             "keep",
+					"X-Custom":            "keep-custom",
+					"X-IDE-Name":          "VSCode",
+					"x-raw-cli":           "keep-raw",
+				}
+				// 排序后应用：小写键排在后面并确定胜出（受信任与未信任路径一致）。
+				extra["X-Case-Dedup"] = "upper"
+				extra["x-case-dedup"] = "lower"
+				// trim 后同名键也必须确定胜出（空白前缀键先于正常键排序）。
+				extra[" X-Case-Trim"] = "padded"
+				extra["X-Case-Trim"] = "plain"
+				opts := provider.ChatOptions{
+					Site:        "global",
+					Product:     cc.product,
+					BearerToken: "good-token",
+					UserID:      cc.userID,
+				}
+				if trusted {
+					opts.TrustedExtraHeaders = extra
+				} else {
+					opts.ExtraHeaders = extra
+				}
+				client := provider.NewClient(config.Config{WireProfile: cc.wireProfile})
+				h, _ := client.BuildProtocolDirectHeaders(opts)
+				for _, name := range forbidden {
+					if v, ok := outboundHeaderLookupFold(h, name); ok {
+						t.Fatalf("forbidden header %s leaked: %q (headers=%v)", name, v, h)
+					}
+				}
+				if got := h.Get("Authorization"); got != "Bearer good-token" {
+					t.Fatalf("Authorization=%q want generated Bearer good-token", got)
+				}
+				if got, ok := outboundHeaderLookupFold(h, "X-User-Id"); !ok || got != cc.userID {
+					t.Fatalf("X-User-Id=%q ok=%v want generated %q", got, ok, cc.userID)
+				}
+				wantIDE := cc.generatedIDE
+				if trusted {
+					wantIDE = "VSCode"
+				}
+				if got, ok := outboundHeaderLookupFold(h, "X-IDE-Name"); !ok || got != wantIDE {
+					t.Fatalf("X-IDE-Name=%q ok=%v want %q", got, ok, wantIDE)
+				}
+				if n := outboundHeaderCountFold(h, "X-IDE-Name"); n != 1 {
+					t.Fatalf("X-IDE-Name case-variant count=%d want 1 (headers=%v)", n, h)
+				}
+				for name, want := range map[string]string{"X-Debug": "keep", "X-Custom": "keep-custom", "x-raw-cli": "keep-raw"} {
+					if got, ok := outboundHeaderLookupFold(h, name); !ok || got != want {
+						t.Fatalf("allowed header %s=%q ok=%v want %q", name, got, ok, want)
+					}
+				}
+				if !trusted && cc.name == "workbuddy-cli" {
+					if _, ok := h["x-raw-cli"]; !ok {
+						t.Fatalf("CLI raw ExtraHeaders casing not preserved: %v", h)
+					}
+				}
+				if n := outboundHeaderCountFold(h, "X-Case-Dedup"); n != 1 {
+					t.Fatalf("X-Case-Dedup case-variant count=%d want 1 (headers=%v)", n, h)
+				}
+				if got, ok := outboundHeaderLookupFold(h, "X-Case-Dedup"); !ok || got != "lower" {
+					t.Fatalf("X-Case-Dedup=%q ok=%v want deterministic lowercase winner", got, ok)
+				}
+				if n := outboundHeaderCountFold(h, "X-Case-Trim"); n != 1 {
+					t.Fatalf("X-Case-Trim case-variant count=%d want 1 (headers=%v)", n, h)
+				}
+				if got, ok := outboundHeaderLookupFold(h, "X-Case-Trim"); !ok || got != "plain" {
+					t.Fatalf("X-Case-Trim=%q ok=%v want deterministic plain winner", got, ok)
+				}
+			})
+		}
+	}
+}

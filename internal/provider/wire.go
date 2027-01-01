@@ -1157,6 +1157,40 @@ func isSensitiveForwardHeader(lower string) bool {
 	return strings.HasPrefix(lower, "x-forwarded-")
 }
 
+// forbiddenOutboundExtraHeaders 是不得经 ExtraHeaders/TrustedExtraHeaders 注入的
+// 请求边界/逐跳头；受信任来源（身份模拟白名单）同样不得设置。
+var forbiddenOutboundExtraHeaders = map[string]bool{
+	"host": true, "cookie": true, "set-cookie": true, "proxy-authorization": true,
+	"content-length": true, "transfer-encoding": true, "connection": true,
+	"upgrade": true, "te": true, "trailer": true, "keep-alive": true, "proxy-connection": true,
+}
+
+func isReservedExtraHeaderPrefix(lower string) bool {
+	return strings.HasPrefix(lower, "x-no-") || strings.HasPrefix(lower, "x-wb-") ||
+		strings.HasPrefix(lower, "x-stainless-") || strings.HasPrefix(lower, "x-expert-")
+}
+
+// outboundExtraHeaderAllowed 统一 legacy 与 workbuddy-cli 的 ExtraHeaders /
+// TrustedExtraHeaders 出站校验：校验名称/值，拒绝请求边界/逐跳/敏感转发头与
+// 保留前缀；trusted 仅额外允许覆盖 wireTrustedOverrideHeaders 白名单，其余
+// wireProtectedHeaders/wireNoSendHeaders 一律拒绝。
+func outboundExtraHeaderAllowed(key, value string, trusted bool) bool {
+	if !validHeaderName(key) || !validHeaderValue(value) {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(key))
+	if forbiddenOutboundExtraHeaders[lower] || isSensitiveForwardHeader(lower) || isReservedExtraHeaderPrefix(lower) {
+		return false
+	}
+	if trusted && wireTrustedOverrideHeaders[lower] {
+		return true
+	}
+	if wireProtectedHeaders[lower] || wireNoSendHeaders[lower] {
+		return false
+	}
+	return true
+}
+
 // wireNoSendHeaders 是 §2.1 明确不发送的头（workbuddy-cli 聊天请求）。
 var wireNoSendHeaders = map[string]bool{
 	"origin": true, "referer": true, "accept-language": true, "x-requested-with": true,
@@ -1254,44 +1288,22 @@ func (c *Client) buildWorkBuddyCLIHeaders(opts ChatOptions, ids WireIDs) (http.H
 	rawHeaderSet(headers, "X-Trace-ID", ids.TraceID)
 	rawHeaderSet(headers, "X-Product", "SaaS")
 
-	for k, v := range opts.ExtraHeaders {
+	for _, k := range sortedExtraHeaderKeys(opts.ExtraHeaders) {
+		v := opts.ExtraHeaders[k]
 		key := strings.TrimSpace(k)
-		if key == "" || strings.TrimSpace(v) == "" || !validHeaderName(key) || !validHeaderValue(v) {
+		if key == "" || strings.TrimSpace(v) == "" || !outboundExtraHeaderAllowed(key, v, false) {
 			continue
 		}
-		lower := strings.ToLower(key)
-		if wireProtectedHeaders[lower] || wireNoSendHeaders[lower] || isSensitiveForwardHeader(lower) {
-			continue
-		}
-		if strings.HasPrefix(lower, "x-stainless-") {
-			continue
-		}
-		if strings.HasPrefix(lower, "x-no-") || strings.HasPrefix(lower, "x-wb-") || strings.HasPrefix(lower, "x-expert-") {
-			continue
-		}
+		rawHeaderDeleteFold(headers, strings.ToLower(key))
 		rawHeaderSet(headers, key, v)
 	}
 	for _, k := range sortedExtraHeaderKeys(opts.TrustedExtraHeaders) {
 		v := opts.TrustedExtraHeaders[k]
 		key := strings.TrimSpace(k)
-		if key == "" || strings.TrimSpace(v) == "" || !validHeaderName(key) || !validHeaderValue(v) {
+		if key == "" || strings.TrimSpace(v) == "" || !outboundExtraHeaderAllowed(key, v, true) {
 			continue
 		}
 		lower := strings.ToLower(key)
-		if isSensitiveForwardHeader(lower) {
-			continue
-		}
-		if wireTrustedOverrideHeaders[lower] {
-			rawHeaderDeleteFold(headers, lower)
-			rawHeaderSet(headers, canonicalTrustedHeaderName(lower), v)
-			continue
-		}
-		if wireProtectedHeaders[lower] || wireNoSendHeaders[lower] {
-			continue
-		}
-		if strings.HasPrefix(lower, "x-stainless-") || strings.HasPrefix(lower, "x-no-") || strings.HasPrefix(lower, "x-wb-") || strings.HasPrefix(lower, "x-expert-") {
-			continue
-		}
 		rawHeaderDeleteFold(headers, lower)
 		rawHeaderSet(headers, canonicalTrustedHeaderName(lower), v)
 	}
