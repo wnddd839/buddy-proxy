@@ -28,7 +28,7 @@ const downloadBase = "https://github.com/wnddd839/buddy-proxy/releases/download/
 const maxBinary = 256 << 20
 
 const (
-	dockerUpdateCommand = "docker compose pull && docker compose up -d"
+	dockerUpdateCommand = "docker compose pull && docker compose up -d --no-build"
 	dockerGuidance      = "Docker 部署：可检查新版本；请在宿主机执行 " + dockerUpdateCommand + " 更新镜像并重建容器"
 )
 
@@ -263,6 +263,10 @@ func (m *Manager) Start() error {
 	if m.busy {
 		m.mu.Unlock()
 		return errors.New("已有更新操作正在进行")
+	}
+	if m.docker {
+		m.mu.Unlock()
+		return errors.New(dockerGuidance)
 	}
 	if !m.state.Available {
 		m.mu.Unlock()

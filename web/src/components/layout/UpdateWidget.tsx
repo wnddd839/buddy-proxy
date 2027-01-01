@@ -15,11 +15,17 @@ export function updateStateMessage(s: UpdateState): string {
   if (s.message) return s.message;
   if (s.available) {
     if (s.mode === 'docker') {
-      return `发现新版本 ${s.latest || '新版本'}，请在宿主机执行：${s.command || 'docker compose pull && docker compose up -d'}`;
+      return `发现新版本 ${s.latest || '新版本'}，请在宿主机执行：${s.command || 'docker compose pull && docker compose up -d --no-build'}`;
     }
     return `可更新至 ${s.latest}`;
   }
-  return s.latest ? '已是最新版本' : '';
+  if (s.latest) {
+    if (s.mode === 'docker' && s.current && s.current !== s.latest) {
+      return `当前版本 ${s.current}，官方最新 ${s.latest}；请在宿主机执行 ${s.command || 'docker compose pull && docker compose up -d --no-build'} 更新镜像并重建容器`;
+    }
+    return '已是最新版本';
+  }
+  return '';
 }
 
 export function UpdateWidget({ version, uiRevision }: UpdateWidgetProps) {
@@ -48,7 +54,7 @@ export function UpdateWidget({ version, uiRevision }: UpdateWidgetProps) {
     state.phase === 'restarting';
 
   const docker = state.mode === 'docker';
-  const dockerCommand = state.command || 'docker compose pull && docker compose up -d';
+  const dockerCommand = state.command || 'docker compose pull && docker compose up -d --no-build';
 
   const handleCopyDockerCommand = async () => {
     try {
@@ -70,6 +76,7 @@ export function UpdateWidget({ version, uiRevision }: UpdateWidgetProps) {
       );
       applyState(s);
     } catch (e: unknown) {
+      setState((prev) => ({ ...prev, available: false }));
       setMessage(e instanceof Error ? e.message : String(e));
     } finally {
       setChecking(false);
@@ -177,28 +184,29 @@ export function UpdateWidget({ version, uiRevision }: UpdateWidgetProps) {
         </Button>
       </div>
 
+      {docker && (
+        <div className="space-y-1.5">
+          <code
+            id="updateDockerCommand"
+            className="block ds-mono text-[10px] leading-snug text-[var(--fg-2)] bg-[var(--surface)] border border-[var(--border)] rounded px-1.5 py-1 break-all select-all"
+          >
+            {dockerCommand}
+          </code>
+          <Button
+            id="updateDockerCopy"
+            variant="primary"
+            size="xs"
+            onClick={handleCopyDockerCommand}
+            className="w-full"
+          >
+            <Copy className="w-3 h-3" />
+            复制更新命令
+          </Button>
+        </div>
+      )}
+
       {(state.available || state.phase === 'downloading') && (
         <div className="space-y-1.5">
-          {state.available && docker && (
-            <>
-              <code
-                id="updateDockerCommand"
-                className="block ds-mono text-[10px] leading-snug text-[var(--fg-2)] bg-[var(--surface)] border border-[var(--border)] rounded px-1.5 py-1 break-all select-all"
-              >
-                {dockerCommand}
-              </code>
-              <Button
-                id="updateDockerCopy"
-                variant="primary"
-                size="xs"
-                onClick={handleCopyDockerCommand}
-                className="w-full"
-              >
-                <Copy className="w-3 h-3" />
-                复制更新命令
-              </Button>
-            </>
-          )}
           {state.available && !docker && (
             <Button
               id="updateInstall"

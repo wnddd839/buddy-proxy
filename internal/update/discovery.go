@@ -55,6 +55,10 @@ func (m *Manager) latestWeb(ctx context.Context) (release, error) {
 	if !ok || u.RawQuery != "" || u.Fragment != "" || parseVersion(tag) == nil {
 		return release{}, errors.New("GitHub 最新 Release 地址或版本无效")
 	}
+	if m.docker {
+		// 容器不再下载二进制资产，只需确认官方 latest 重定向到的正式版本标签。
+		return release{Tag: tag}, nil
+	}
 	base := downloadBase + url.PathEscape(tag) + "/"
 	sums, err := m.get(ctx, base+"SHA256SUMS.txt", 1<<20)
 	if err != nil {

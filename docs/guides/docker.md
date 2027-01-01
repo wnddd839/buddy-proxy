@@ -72,12 +72,14 @@ Docker 模式下管理台侧边栏仍可点击「检查更新」查询官方最�
 有新版本时会展示可复制的宿主机更新命令：
 
 ```bash
-docker compose pull && docker compose up -d
+docker compose pull && docker compose up -d --no-build
 ```
 
 容器内不会替换自身二进制，也不要求挂载宿主机的 `/var/run/docker.sock`（挂载该 socket
 等价于授予容器宿主 root 权限）。请在宿主机执行上面的命令；升级前保留数据卷，不要使用
-`docker compose down -v`。
+`docker compose down -v`。该命令适用于使用官方 GHCR 镜像的部署；若使用本地 `build`
+生成的镜像，需要重新构建并 tag 后用 `docker compose up -d --no-build` 重建容器。宿主机
+访问 GitHub 需要代理时，可给容器设置标准 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量。
 
 ## GitHub Container Registry release
 

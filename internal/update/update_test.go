@@ -198,8 +198,13 @@ func TestDockerModeChecksReleaseButDisablesSelfInstall(t *testing.T) {
 	m.state.Command = dockerUpdateCommand
 	m.state.Message = dockerGuidance
 	s, err := m.Check(t.Context())
-	if err != nil || !s.Available || s.Latest != "v0.6" {
+	if err != nil || !s.Available || s.Latest != "v0.6" || s.Mode != "docker" || s.Command != dockerUpdateCommand {
 		t.Fatalf("docker check = %+v, %v", s, err)
+	}
+	m.state.Current = "v0.6"
+	s, err = m.Check(t.Context())
+	if err != nil || s.Available || s.Latest != "v0.6" || s.Mode != "docker" {
+		t.Fatalf("docker already-latest check = %+v, %v", s, err)
 	}
 	beforeStart := calls.Load()
 	if err := m.Start(); err == nil || !strings.Contains(err.Error(), dockerUpdateCommand) {
@@ -210,6 +215,21 @@ func TestDockerModeChecksReleaseButDisablesSelfInstall(t *testing.T) {
 	}
 	if len(m.Requests()) != 0 {
 		t.Fatal("rejected docker self-install queued a restart")
+	}
+}
+
+func TestDockerCheckUsesWebTagWithoutBinaryAssets(t *testing.T) {
+	t.Setenv("CODEBUDDY_PROXY_CONTAINER", "1")
+	m, calls := fixture(t, "good")
+	m.docker = true
+	m.supported = false
+	m.asset = ""
+	s, err := m.Check(t.Context())
+	if err != nil || !s.Available || s.Latest != "v0.6" {
+		t.Fatalf("docker web check = %+v, %v", s, err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("docker web check made %d requests, want 2 HEAD requests", got)
 	}
 }
 
