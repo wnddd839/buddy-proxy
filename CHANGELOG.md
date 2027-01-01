@@ -7,8 +7,8 @@
 
 ## 未发布 · 账号池持久化与错误映射加固
 
-- **账号池 sidecar 持久化文档**：补充 `accounts.json.bak`（上一版硬链接轮转，`0600`）、`.deleted.json`、`.identity-drift.json`、`.fetched-at.json`、`.corrupt*` 隔离文件的权限、恢复、升级/降级、磁盘占用与降级行为说明（见 `docs/guides/configuration.md` 与 `docs/architecture/overview.md`）。
-- **管理接口错误脱敏**：DELETE / SetEnabled 及账号池读写路径不再把所有错误映射为 404 或回显原始 `err.Error()`；按语义映射 404/400/409/503/500，`ErrPoolClosed`/`ErrStoreCorrupt`/`ErrIdentityGuardDegraded` 返回 503 通用文案，内部路径与 sidecar 文件名不再泄漏到客户端、聊天错误或日志字段；401/403/409 业务码与 `Retry-After` 保持不变。
+- **账号池 sidecar 持久化文档**：补充 `<主文件>.bak`（默认 `proxy-accounts.json.bak`，上一版硬链接轮转，`0600`）、`.deleted.json`、`.identity-drift.json`、`.fetched-at.json`、`.corrupt*` 隔离文件的权限、恢复、升级/降级、磁盘占用与降级行为说明（见 `docs/guides/configuration.md` 与 `docs/architecture/overview.md`）。
+- **管理接口错误脱敏**：DELETE / SetEnabled 及账号池读写路径不再把所有错误映射为 404 或回显原始 `err.Error()`；按语义映射 404/400/409/503/500，`ErrPoolClosed`/`ErrStoreCorrupt`/`ErrIdentityGuardDegraded` 返回 503 通用文案，内部路径与 sidecar 文件名不再泄漏到客户端或聊天错误；原始错误与诊断所需路径仅写入服务端日志；401/403/409 业务码与 `Retry-After` 保持不变。
 
 ## v0.10.0 · 2026-12-30 · 规范化模型目录、成长自动任务、用户画像与全面加固
 
