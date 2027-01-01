@@ -23,6 +23,7 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
 	"github.com/wnddd839/codebuddy-proxy/internal/egress"
 	"github.com/wnddd839/codebuddy-proxy/internal/oauth"
+	"github.com/wnddd839/codebuddy-proxy/internal/provider"
 	"github.com/wnddd839/codebuddy-proxy/internal/strutil"
 )
 
@@ -35,6 +36,10 @@ type Options struct {
 	Site string
 	// Label 非空时作为标签前缀，实际标签为 "Label · <昵称>"。
 	Label string
+	// Product 是当前号池产品（codebuddy / workbuddy）；空值按 codebuddy 处理。
+	// 导入的 BaseURL/APIEndpoint/Domain 必须与产品官方域匹配，避免把
+	// WorkBuddy 域写进 CodeBuddy 账号（或反之）。
+	Product string
 }
 
 // Candidate retains the source index and supplied fields for safe partial updates.
@@ -211,6 +216,16 @@ func toAccount(item map[string]any, opts Options) (accounts.Account, bool) {
 		expires = int64(exp) * 1000
 	}
 
+	displayName := strutil.First(
+		str(account, "displayName", "display_name"),
+		str(item, "displayName", "display_name"),
+		str(auth, "displayName", "display_name"),
+	)
+	enterpriseUserName := strutil.First(
+		str(account, "enterpriseUserName", "enterprise_user_name"),
+		str(item, "enterpriseUserName", "enterprise_user_name"),
+		str(auth, "enterpriseUserName", "enterprise_user_name"),
+	)
 	loggedIn := true
 	raw := accounts.Account{
 		Label:              accounts.MaskPIIIdentifier(str(item, "label")),
@@ -226,6 +241,8 @@ func toAccount(item map[string]any, opts Options) (accounts.Account, bool) {
 		EnterpriseID:       strutil.First(strNum(account, "enterpriseId", "enterprise_id"), strNum(item, "enterpriseId", "enterprise_id")),
 		TenantID:           strutil.First(strNum(account, "tenantId", "tenant_id"), strNum(item, "tenantId", "tenant_id")),
 		DepartmentFullName: strutil.First(str(account, "departmentFullName", "department_full_name"), str(item, "departmentFullName", "department_full_name")),
+		DisplayName:        displayName,
+		EnterpriseUserName: enterpriseUserName,
 		AuthStatus: accounts.AuthStatus{
 			LoggedIn:     &loggedIn,
 			UserID:       uid,
@@ -253,6 +270,20 @@ func finalize(account accounts.Account, opts Options) accounts.Account {
 			account.APIEndpoint = ""
 		}
 		account.Site = site
+	}
+	// Imported accounts are untrusted input: never persist non-official,
+	// cleartext or loopback BaseURL/APIEndpoint/Domain values that could later
+	// receive bearer/refresh/enterprise headers.
+	site := config.OptionalSite(account.Site)
+	product := config.NormalizeProduct(opts.Product)
+	account.BaseURL = provider.SanitizeBaseURL(account.BaseURL, site, product)
+	account.APIEndpoint = provider.SanitizeAPIEndpoint(account.APIEndpoint, site, product)
+	account.Domain = provider.SanitizeDomain(account.Domain, site)
+	if account.Domain != "" && provider.SanitizeBaseURL("https://"+account.Domain, site, product) == "" {
+		account.Domain = ""
+	}
+	if account.BaseURL == "" {
+		account.BaseURL = config.ProductPortalBaseURL(site, product)
 	}
 	normalized := accounts.CreateAccount(account)
 	normalized.Label = accounts.MaskPIIIdentifier(normalized.Label)

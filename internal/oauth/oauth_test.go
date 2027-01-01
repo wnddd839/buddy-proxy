@@ -106,6 +106,80 @@ func TestOAuthErrorsDoNotLeakUpstreamBodies(t *testing.T) {
 	}
 }
 
+func TestStartRejectsMissingStateOrAuthURL(t *testing.T) {
+	cases := []string{
+		`{"code":0,"data":{}}`,
+		`{"code":0,"data":{"state":null,"authUrl":"https://auth.example/x"}}`,
+		`{"code":0,"data":{"state":"s1","authUrl":null}}`,
+		`{"code":0,"data":{"state":"s1"}}`,
+		`{"code":0,"data":{"authUrl":"https://auth.example/x"}}`,
+		`{"code":0,"data":{"state":"<nil>","authUrl":"https://auth.example/x"}}`,
+		`{"code":0,"data":{"state":"s1","authUrl":"<nil>"}}`,
+	}
+	for _, body := range cases {
+		client := NewClient(&http.Client{Transport: oauthErrRT(func(r *http.Request) (*http.Response, error) {
+			return oauthErrResp(200, body), nil
+		})})
+		got, err := client.Start(t.Context(), "global")
+		if err == nil {
+			t.Fatalf("Start(%s) succeeded with %+v; want error", body, got)
+		}
+		if strings.Contains(err.Error(), "<nil>") || strings.Contains(got.AuthState, "<nil>") || strings.Contains(got.AuthURL, "<nil>") {
+			t.Fatalf("Start(%s) produced <nil>: %+v err=%v", body, got, err)
+		}
+	}
+}
+
+func TestRefreshRefusesRedirectsAndDoesNotLeakRefreshToken(t *testing.T) {
+	for _, viaOpts := range []bool{false, true} {
+		name := "client.HTTP"
+		if viaOpts {
+			name = "opts.HTTPClient"
+		}
+		t.Run(name, func(t *testing.T) {
+			requests := 0
+			leaked := false
+			tr := oauthErrRT(func(r *http.Request) (*http.Response, error) {
+				requests++
+				if requests > 1 {
+					leaked = true
+					return oauthErrResp(200, `{"code":0,"data":{"accessToken":"stolen"}}`), nil
+				}
+				if r.Header.Get("X-Refresh-Token") != "rt-secret" {
+					t.Fatalf("first request missing refresh token header: %v", r.Header)
+				}
+				h := make(http.Header)
+				h.Set("Location", "https://evil.example/steal")
+				return &http.Response{StatusCode: http.StatusFound, Header: h, Body: io.NopCloser(strings.NewReader(""))}, nil
+			})
+			opts := RefreshOptions{Site: "global", RefreshToken: "rt-secret", AccessToken: "at-secret"}
+			var client *Client
+			if viaOpts {
+				client = NewClient(&http.Client{Transport: oauthErrRT(func(r *http.Request) (*http.Response, error) {
+					t.Fatal("default client must not be used when opts.HTTPClient is set")
+					return nil, nil
+				})})
+				opts.HTTPClient = &http.Client{Transport: tr}
+			} else {
+				client = NewClient(&http.Client{Transport: tr})
+			}
+			token, err := client.Refresh(t.Context(), opts)
+			if err == nil {
+				t.Fatalf("Refresh followed redirect and returned token %+v", token)
+			}
+			if requests != 1 || leaked {
+				t.Fatalf("redirect was followed: requests=%d leaked=%v", requests, leaked)
+			}
+			if strings.Contains(err.Error(), "rt-secret") || strings.Contains(err.Error(), "at-secret") {
+				t.Fatalf("refresh error leaked token: %v", err)
+			}
+			if !strings.Contains(err.Error(), "302") {
+				t.Fatalf("refresh error should carry HTTP 302: %v", err)
+			}
+		})
+	}
+}
+
 func TestShouldRefresh(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	acc := accounts.Account{RefreshToken: "r", TokenExpiresAt: now.Add(2 * time.Minute).UnixMilli()}

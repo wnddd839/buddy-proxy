@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/atomicwrite"
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
@@ -146,7 +147,11 @@ type Account struct {
 	EnterpriseID        string `json:"enterpriseId,omitempty"`
 	TenantID            string `json:"tenantId,omitempty"`
 	DepartmentFullName  string `json:"departmentFullName,omitempty"`
-	Transport           string `json:"transport"`
+	// DisplayName / EnterpriseUserName are optional local display names from
+	// imported desktop credentials; they are never used as identity keys.
+	DisplayName        string `json:"displayName,omitempty"`
+	EnterpriseUserName string `json:"enterpriseUserName,omitempty"`
+	Transport          string `json:"transport"`
 	// Proxy 是该账号的专用出口（空 = 直连）。形如 socks5h://user:pass@host:port。
 	// 绑死后不随请求漂移：同号换 IP 比同 IP 多号更容易触发风控。
 	Proxy          string     `json:"proxy,omitempty"`
@@ -320,6 +325,24 @@ type Pool struct {
 	mu     sync.RWMutex
 	mem    Store
 	loaded bool
+	// deletedIDs 是尚未成功落盘的删除墓碑：Flush merge 绝不能从磁盘把它们
+	// 复活；成功写入一个不含该 ID 的快照后清除。
+	deletedIDs map[string]struct{}
+	// degraded 表示身份漂移安全标记未能持久化，自动选号必须 fail-closed，
+	// 直到主文件成功写入漂移状态。
+	degraded bool
+	// driftMarkerDegraded 表示启动时身份漂移 sidecar 已损坏并被隔离；丢失的
+	// 漂移记录无法通过普通写入补回，本进程内自动选号保持 fail-closed，重启后
+	// （损坏文件已隔离）可恢复。
+	driftMarkerDegraded bool
+	// mergeDisabled 在删除墓碑 sidecar 损坏后保持 fail-safe：此时无法知道哪些
+	// 账号已被删除，Flush 不得再从磁盘合并账号，避免误复活已删除账号。
+	mergeDisabled bool
+	// fetchedAt 保存轻量 sidecar 中的 FetchedAt 覆盖值（id -> 毫秒时间戳），
+	// 避免 no-op profile 刷新为了推进元数据而重写整个 accounts.json。
+	fetchedAt map[string]int64
+	closed    bool
+	closeErr  error
 	// gen 在每次内存态变更时递增；persistedGen 是最近一次成功落盘覆盖到的 gen。
 	// dirty 由 gen > persistedGen 推导，避免「旧快照写盘却把 dirty 清掉」。
 	gen          uint64
@@ -327,10 +350,18 @@ type Pool struct {
 	dirReady     bool
 
 	persistMu sync.Mutex
-	wakeCh    chan struct{}
-	stopCh    chan struct{}
-	doneCh    chan struct{}
-	closeOnce sync.Once
+	// auxMu 串行化安全标记/墓碑 sidecar 的读写；锁顺序固定 auxMu -> mu。
+	auxMu sync.Mutex
+	// diskObserved/diskModTime/diskSize 记录本进程最近一次落盘或读取的
+	// accounts.json 状态（仅 persistMu 下访问），用于跳过对未变磁盘文件的重复 readDisk。
+	diskObserved bool
+	diskModTime  time.Time
+	diskSize     int64
+	diskHash     [32]byte
+	wakeCh       chan struct{}
+	stopCh       chan struct{}
+	doneCh       chan struct{}
+	closeOnce    sync.Once
 
 	// quotaFloorMilli 是选号时积分低于该值的账号直接跳过（0 = 不启用）。
 	// 存「积分×1000」的整数（atomic 无 Float64 类型），管理台热更新时写入。
@@ -358,11 +389,12 @@ func (p *Pool) QuotaFloor() float64 {
 
 func NewPool(path string) *Pool {
 	p := &Pool{
-		path:   path,
-		mem:    EmptyStore(),
-		wakeCh: make(chan struct{}, 1),
-		stopCh: make(chan struct{}),
-		doneCh: make(chan struct{}),
+		path:       path,
+		mem:        EmptyStore(),
+		deletedIDs: make(map[string]struct{}),
+		wakeCh:     make(chan struct{}, 1),
+		stopCh:     make(chan struct{}),
+		doneCh:     make(chan struct{}),
 	}
 	go p.flushLoop()
 	return p
@@ -383,13 +415,36 @@ func cloneAccount(a Account) Account {
 	return a
 }
 
+// cloneAccountForSelection returns a snapshot safe to hand to a request
+// handler without deep-copying every profile identity. Profile/Identity/slices
+// are treated as immutable after publication; we copy the Profile struct and
+// identity slice headers so caller-visible field changes cannot mutate the pool.
+func cloneAccountForSelection(a Account) Account {
+	a.AuthStatus.LoggedIn = cloneBoolPtr(a.AuthStatus.LoggedIn)
+	a.ModelCooldowns = maps.Clone(a.ModelCooldowns)
+	a.QuotaRemaining = cloneFloatPtr(a.QuotaRemaining)
+	a.IdentityGuard.DriftFields = append([]string(nil), a.IdentityGuard.DriftFields...)
+	if a.Profile != nil {
+		p := *a.Profile
+		if len(a.Profile.Identities) > 0 {
+			p.Identities = append([]profile.Identity(nil), a.Profile.Identities...)
+		}
+		if len(a.Profile.Accounts) > 0 {
+			p.Accounts = append([]profile.Identity(nil), a.Profile.Accounts...)
+		}
+		a.Profile = &p
+	}
+	return a
+}
+
 func cloneStore(store Store) Store {
 	out := store
-	if store.Accounts != nil {
-		out.Accounts = append([]Account(nil), store.Accounts...)
-		for i := range out.Accounts {
-			out.Accounts[i] = cloneAccount(out.Accounts[i])
-		}
+	// Always allocate a non-nil slice: an empty store must serialize as
+	// "accounts":[] rather than null, otherwise the strict loader rejects the
+	// next start as corrupt.
+	out.Accounts = make([]Account, len(store.Accounts))
+	for i := range store.Accounts {
+		out.Accounts[i] = cloneAccount(store.Accounts[i])
 	}
 	return out
 }
@@ -397,6 +452,12 @@ func cloneStore(store Store) Store {
 // mergeByID 把磁盘上本进程还没有的账号吸收进内存快照。
 // 同一 id 以 mem 为准（热字段和凭据都是本进程正在服务的）；磁盘独有 id 追加；内存独有 id 保留。
 func mergeByID(disk, mem Store) Store {
+	return mergeByIDExcluding(disk, mem, nil)
+}
+
+// mergeByIDExcluding is mergeByID with deletion tombstones excluded so a
+// failed Delete can never be resurrected by a background merge Flush.
+func mergeByIDExcluding(disk, mem Store, exclude map[string]struct{}) Store {
 	out := cloneStore(mem)
 	index := make(map[string]struct{}, len(out.Accounts))
 	for _, acc := range out.Accounts {
@@ -406,6 +467,9 @@ func mergeByID(disk, mem Store) Store {
 	}
 	for _, acc := range disk.Accounts {
 		if acc.ID == "" || !HasCredentials(acc) {
+			continue
+		}
+		if _, banned := exclude[acc.ID]; banned {
 			continue
 		}
 		if _, exists := index[acc.ID]; exists {
@@ -418,6 +482,13 @@ func mergeByID(disk, mem Store) Store {
 }
 
 func (p *Pool) Read() (Store, error) {
+	p.mu.RLock()
+	if p.loaded {
+		snap := cloneStore(p.mem)
+		p.mu.RUnlock()
+		return snap, nil
+	}
+	p.mu.RUnlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.ensureLoadedLocked(); err != nil {
@@ -484,10 +555,33 @@ func (p *Pool) ForEachAccount(fn func(Account) bool) error {
 func (p *Pool) Write(store Store) (Store, error) {
 	normalized := NormalizeStore(store)
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return Store{}, ErrPoolClosed
+	}
+	if err := p.ensureLoadedLocked(); err != nil {
+		p.mu.Unlock()
+		return Store{}, err
+	}
+	oldIDs := make(map[string]struct{}, len(p.mem.Accounts))
+	for _, acc := range p.mem.Accounts {
+		oldIDs[acc.ID] = struct{}{}
+	}
+	newIDs := make(map[string]struct{}, len(normalized.Accounts))
+	for _, acc := range normalized.Accounts {
+		newIDs[acc.ID] = struct{}{}
+		delete(p.deletedIDs, acc.ID)
+	}
+	for id := range oldIDs {
+		if _, kept := newIDs[id]; !kept && id != "" {
+			p.deletedIDs[id] = struct{}{}
+		}
+	}
 	p.mem = cloneStore(normalized)
 	p.loaded = true
 	p.gen++
 	p.mu.Unlock()
+	_ = p.syncDeletedMarker()
 	if err := p.persist(false); err != nil {
 		p.kickFlush()
 		return Store{}, err
@@ -503,10 +597,102 @@ func (p *Pool) ensureLoadedLocked() error {
 	if err != nil {
 		return err
 	}
+	if p.deletedIDs == nil {
+		p.deletedIDs = make(map[string]struct{})
+	}
+	if p.fetchedAt == nil {
+		p.fetchedAt = make(map[string]int64)
+	}
+	pending := false
+	deleted, err := readDeletedMarker(p.deletedMarkerPath())
+	if err != nil {
+		// A corrupt tombstone sidecar must not brick the whole pool. Quarantine
+		// it and fail safe by disabling merge so disk-only accounts cannot be
+		// resurrected without explicit operator action.
+		p.mergeDisabled = true
+		p.quarantineSidecar(p.deletedMarkerPath(), err)
+		deleted = nil
+	}
+	if len(deleted) > 0 {
+		drop := make(map[string]struct{}, len(deleted))
+		for _, id := range deleted {
+			drop[id] = struct{}{}
+			p.deletedIDs[id] = struct{}{}
+		}
+		kept := make([]Account, 0, len(store.Accounts))
+		for _, acc := range store.Accounts {
+			if _, removed := drop[acc.ID]; removed {
+				continue
+			}
+			kept = append(kept, acc)
+		}
+		store.Accounts = kept
+		store = NormalizeStore(store)
+		pending = true
+	}
+	drifts, err := readDriftMarker(p.driftMarkerPath())
+	if err != nil {
+		// We no longer know which accounts drifted: quarantine and keep
+		// automatic selection fail-closed for this process (explicit AccountID
+		// selection and management stay available).
+		p.degraded = true
+		p.driftMarkerDegraded = true
+		p.quarantineSidecar(p.driftMarkerPath(), err)
+		drifts = nil
+	}
+	if len(drifts) > 0 {
+		for i := range store.Accounts {
+			rec, ok := drifts[store.Accounts[i].ID]
+			if !ok {
+				continue
+			}
+			g := store.Accounts[i].IdentityGuard
+			if g.DriftAt >= rec.DriftAt {
+				continue
+			}
+			if g.DriftAt == 0 && g.VerifiedAt > rec.DriftAt {
+				continue
+			}
+			if rec.DriftAt > g.DriftAt {
+				g.DriftAt = rec.DriftAt
+				g.DriftFields = append([]string(nil), rec.DriftFields...)
+				g.LastError = rec.LastError
+			}
+			if rec.VerifiedAt > g.VerifiedAt {
+				g.VerifiedAt = rec.VerifiedAt
+			}
+			if len(g.DriftFields) == 0 {
+				g.DriftFields = []string{"identity"}
+			}
+			store.Accounts[i].IdentityGuard = normalizeIdentityGuard(g)
+		}
+		pending = true
+	}
+	if overrides, err := readFetchedAtSidecar(p.fetchedAtSidecarPath()); err != nil {
+		p.quarantineSidecar(p.fetchedAtSidecarPath(), err)
+	} else if len(overrides) > 0 {
+		for id, ts := range overrides {
+			p.fetchedAt[id] = ts
+		}
+		for i := range store.Accounts {
+			if store.Accounts[i].Profile == nil {
+				continue
+			}
+			if ts := overrides[store.Accounts[i].ID]; ts > store.Accounts[i].Profile.FetchedAt {
+				store.Accounts[i].Profile.FetchedAt = ts
+			}
+		}
+	}
 	p.mem = store
 	p.loaded = true
 	p.gen = 0
 	p.persistedGen = 0
+	if pending {
+		// Schedule a repair write so the marker is folded into accounts.json
+		// and then cleared; until it succeeds the marker itself is fail-closed.
+		p.gen = 1
+		p.kickFlush()
+	}
 	return nil
 }
 
@@ -518,11 +704,14 @@ func (p *Pool) readDisk() (Store, error) {
 	if err != nil {
 		return Store{}, err
 	}
-	var raw Store
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return Store{}, err
+	store, err := decodeStoreStrict(data)
+	if err != nil {
+		return Store{}, fmt.Errorf("%w: refusing to load %s (last-good backup: %s): %v", ErrStoreCorrupt, p.path, backupPathFor(p.path), err)
 	}
-	return NormalizeStore(raw), nil
+	if len(store.Accounts) > 0 {
+		ensurePoolBackup(p.path, data)
+	}
+	return store, nil
 }
 
 // writeDiskLocked 写盘；调用方必须持有 persistMu，保证写入顺序与 p.path 一致。
@@ -538,7 +727,22 @@ func (p *Pool) writeDiskLocked(store Store) error {
 		return err
 	}
 	payload = append(payload, '\n')
-	return poolWriteFile(p.path, payload, 0o600)
+	rot := beginPoolBackupRotation(p.path)
+	if err := poolWriteFile(p.path, payload, 0o600); err != nil {
+		rot.abort()
+		p.diskObserved = false
+		return err
+	}
+	rot.commit(payload)
+	if info, err := os.Stat(p.path); err == nil {
+		p.diskObserved = true
+		p.diskModTime = info.ModTime()
+		p.diskSize = info.Size()
+		p.diskHash = sha256.Sum256(payload)
+	} else {
+		p.diskObserved = false
+	}
+	return nil
 }
 
 func (p *Pool) markDirtyLocked() {
@@ -571,6 +775,10 @@ func (p *Pool) persist(merge bool) error {
 	}
 	snap := cloneStore(p.mem)
 	snapGen := p.gen
+	deleted := make(map[string]struct{}, len(p.deletedIDs))
+	for id := range p.deletedIDs {
+		deleted[id] = struct{}{}
+	}
 	p.mu.Unlock()
 
 	var (
@@ -578,47 +786,39 @@ func (p *Pool) persist(merge bool) error {
 		diskRead bool
 	)
 	merged := snap
-	if merge {
-		if d, err := p.readDisk(); err == nil {
+	if merge && !p.mergeDisabled {
+		needRead := true
+		if p.diskObserved {
+			if info, err := os.Stat(p.path); err == nil && info.Size() == p.diskSize && info.ModTime().Equal(p.diskModTime) {
+				// Verify content hash as well: external writers can replace the
+				// file with same size and restored mtime (cp -p/rsync -t).
+				if data, err := poolReadFile(p.path); err == nil && sha256.Sum256(data) == p.diskHash {
+					needRead = false
+				}
+			}
+		}
+		if needRead {
+			d, err := p.readDisk()
+			if err != nil {
+				// Corrupt/unreadable disk must fail closed instead of being
+				// overwritten by a merge Flush.
+				return err
+			}
 			disk, diskRead = d, true
-			merged = mergeByID(disk, snap)
+			merged = mergeByIDExcluding(disk, snap, deleted)
+			if info, err := os.Stat(p.path); err == nil {
+				p.diskObserved = true
+				p.diskModTime = info.ModTime()
+				p.diskSize = info.Size()
+			} else {
+				p.diskObserved = false
+			}
 		}
 	}
 	if err := p.writeDiskLocked(merged); err != nil {
 		return err
 	}
-
-	p.mu.Lock()
-	if snapGen > p.persistedGen {
-		p.persistedGen = snapGen
-	}
-	if diskRead {
-		// 只吸收快照里本来就没有的磁盘独有账号；快照里存在但内存已删除的账号
-		// 不能被 mergeByID 复活。
-		snapIDs := make(map[string]struct{}, len(snap.Accounts))
-		for _, acc := range snap.Accounts {
-			snapIDs[acc.ID] = struct{}{}
-		}
-		index := make(map[string]struct{}, len(p.mem.Accounts))
-		for _, acc := range p.mem.Accounts {
-			index[acc.ID] = struct{}{}
-		}
-		for _, acc := range disk.Accounts {
-			if acc.ID == "" || !HasCredentials(acc) {
-				continue
-			}
-			if _, existed := snapIDs[acc.ID]; existed {
-				continue
-			}
-			if _, exists := index[acc.ID]; exists {
-				continue
-			}
-			index[acc.ID] = struct{}{}
-			p.mem.Accounts = append(p.mem.Accounts, cloneAccount(acc))
-		}
-		p.loaded = true
-	}
-	p.mu.Unlock()
+	p.afterWrite(merged, snap, snapGen, disk, diskRead)
 	return nil
 }
 
@@ -626,7 +826,7 @@ func (p *Pool) persist(merge bool) error {
 // whole store again. If a newer in-memory generation exists by the time the
 // persist lock is acquired, it falls back to the latest state so an older
 // snapshot can never overwrite newer updates.
-func (p *Pool) persistSnapshot(snap Store, snapGen uint64) error {
+func (p *Pool) persistSnapshot(snap Store, snapGen uint64, onWriteError func()) error {
 	if snapGen == 0 {
 		return nil
 	}
@@ -647,37 +847,79 @@ func (p *Pool) persistSnapshot(snap Store, snapGen uint64) error {
 	}
 	p.mu.Unlock()
 	if err := p.writeDiskLocked(snap); err != nil {
+		if onWriteError != nil {
+			onWriteError()
+		}
 		return err
 	}
-	p.mu.Lock()
-	if snapGen > p.persistedGen {
-		p.persistedGen = snapGen
-	}
-	p.mu.Unlock()
+	p.afterWrite(snap, snap, snapGen, Store{}, false)
 	return nil
 }
 
 func (p *Pool) Flush() error { return p.persist(true) }
 
 func (p *Pool) Close() error {
-	var err error
+	if p == nil {
+		return nil
+	}
 	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		p.closed = true
+		p.mu.Unlock()
 		close(p.stopCh)
 		<-p.doneCh
-		err = p.Flush()
+		p.closeErr = p.Flush()
 	})
-	return err
+	return p.closeErr
 }
 
 func (p *Pool) flushLoop() {
-	// 250ms 防抖合并高频 MarkResult；Stop 时正确 drain timer，避免 goroutine 泄漏。
+	// 250ms 防抖合并高频 MarkResult；失败后指数退避持续重试，成功后停止。
 	defer close(p.doneCh)
+	retryDelay := 100 * time.Millisecond
+	const retryMax = 5 * time.Second
+	var retryTimer *time.Timer
+	var retryC <-chan time.Time
+	stopRetry := func() {
+		if retryTimer == nil {
+			return
+		}
+		if !retryTimer.Stop() {
+			select {
+			case <-retryTimer.C:
+			default:
+			}
+		}
+		retryTimer = nil
+		retryC = nil
+	}
+	armRetry := func() {
+		stopRetry()
+		retryTimer = time.NewTimer(retryDelay)
+		retryC = retryTimer.C
+		retryDelay *= 2
+		if retryDelay > retryMax {
+			retryDelay = retryMax
+		}
+	}
+	drainWake := func() {
+		for {
+			select {
+			case <-p.wakeCh:
+			default:
+				return
+			}
+		}
+	}
 	for {
 		select {
 		case <-p.stopCh:
+			stopRetry()
 			_ = p.Flush()
 			return
 		case <-p.wakeCh:
+			stopRetry()
+			retryDelay = 100 * time.Millisecond
 			timer := time.NewTimer(250 * time.Millisecond)
 			select {
 			case <-timer.C:
@@ -688,20 +930,35 @@ func (p *Pool) flushLoop() {
 					default:
 					}
 				}
+				stopRetry()
 				_ = p.Flush()
 				return
 			}
-			for {
-				select {
-				case <-p.wakeCh:
-				default:
-					goto flushed
-				}
+			drainWake()
+			if err := p.Flush(); err != nil && p.hasPending() {
+				armRetry()
+			} else {
+				stopRetry()
+				retryDelay = 100 * time.Millisecond
 			}
-		flushed:
-			_ = p.Flush()
+		case <-retryC:
+			retryTimer = nil
+			retryC = nil
+			p.retryAuxMarkers()
+			if err := p.Flush(); err != nil && p.hasPending() {
+				armRetry()
+			} else {
+				stopRetry()
+				retryDelay = 100 * time.Millisecond
+			}
 		}
 	}
+}
+
+func (p *Pool) hasPending() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.gen > p.persistedGen
 }
 
 func NormalizeStore(store Store) Store {
@@ -805,9 +1062,18 @@ func NormalizeAccount(raw Account, now int64) Account {
 	proxy := strings.TrimSpace(raw.Proxy)
 
 	expiresAt := raw.TokenExpiresAt
-	enterpriseID := profile.NormalizeEnterpriseID(strutil.Compact(raw.EnterpriseID))
+	rawEnterprise := strutil.Compact(raw.EnterpriseID)
+	enterpriseID := profile.NormalizeEnterpriseID(rawEnterprise)
+	personalEnterprise := isPersonalEnterpriseSentinel(rawEnterprise)
+	if personalEnterprise {
+		enterpriseID = ""
+	}
 	tenantID := profile.NormalizeEnterpriseID(strutil.Compact(raw.TenantID))
-	if tenantID == "" {
+	departmentFullName := strutil.Compact(raw.DepartmentFullName)
+	if personalEnterprise {
+		tenantID = ""
+		departmentFullName = ""
+	} else if tenantID == "" {
 		tenantID = enterpriseID
 	}
 	account := Account{
@@ -824,7 +1090,9 @@ func NormalizeAccount(raw Account, now int64) Account {
 		Domain:               strutil.Compact(raw.Domain),
 		EnterpriseID:         enterpriseID,
 		TenantID:             tenantID,
-		DepartmentFullName:   strutil.Compact(raw.DepartmentFullName),
+		DepartmentFullName:   departmentFullName,
+		DisplayName:          SanitizeDisplayName(raw.DisplayName),
+		EnterpriseUserName:   SanitizeDisplayName(raw.EnterpriseUserName),
 		Transport:            transport,
 		Proxy:                proxy,
 		AuthType:             authType,
@@ -842,7 +1110,7 @@ func NormalizeAccount(raw Account, now int64) Account {
 		LastSelectedAt:       raw.LastSelectedAt,
 		SuccessRequests:      raw.SuccessRequests,
 		FailedRequests:       raw.FailedRequests,
-		LastError:            strutil.Compact(raw.LastError),
+		LastError:            RedactPII(strutil.Compact(raw.LastError)),
 		CooldownUntil:        raw.CooldownUntil,
 		CooldownSource:       normalizeCooldownSource(raw.CooldownSource, raw.CooldownUntil, raw.QuotaResetAt),
 		ModelCooldowns:       maps.Clone(raw.ModelCooldowns),
@@ -854,6 +1122,31 @@ func NormalizeAccount(raw Account, now int64) Account {
 		quotaSpentTotal:      raw.quotaSpentTotal,
 	}
 	return account
+}
+
+// isPersonalEnterpriseSentinel matches the same personal variants that
+// profile.NormalizeEnterpriseID maps to empty (case/full-width/space/zero-width/
+// NUL/control variants) so Account normalization keeps TenantID and
+// DepartmentFullName consistent with the cleared EnterpriseID.
+func isPersonalEnterpriseSentinel(raw string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r == 0 || unicode.Is(unicode.Cf, r) || unicode.IsControl(r) {
+			continue
+		}
+		switch {
+		case r >= 0xFF01 && r <= 0xFF5E:
+			r -= 0xFEE0
+		case r == 0x3000:
+			r = ' '
+		}
+		b.WriteRune(r)
+	}
+	return strings.EqualFold(strings.Join(strings.Fields(b.String()), ""), "personal")
 }
 
 // CreateAccount 构建规范化账号；未显式设置 enabled 时默认为 true。
@@ -952,7 +1245,7 @@ func ProfileIdentityDriftFields(account Account, fetched profile.Profile) []stri
 var allowedIdentityDriftFields = []string{"uid", "type", "enterpriseId", "departmentFullName", "idp"}
 
 func normalizeIdentityGuard(g IdentityGuard) IdentityGuard {
-	out := IdentityGuard{VerifiedAt: g.VerifiedAt, DriftAt: g.DriftAt, LastError: strutil.Truncate(g.LastError, 300)}
+	out := IdentityGuard{VerifiedAt: g.VerifiedAt, DriftAt: g.DriftAt, LastError: strutil.Truncate(RedactPII(g.LastError), 300)}
 	if g.DriftAt > 0 {
 		seen := map[string]bool{}
 		for _, f := range g.DriftFields {
@@ -1198,8 +1491,14 @@ func (p *Pool) Select(opts SelectOptions) (Selection, error) {
 func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return Selection{}, ErrPoolClosed
+	}
 	if err := p.ensureLoadedLocked(); err != nil {
 		return Selection{}, err
+	}
+	if opts.AccountID == "" && (p.degraded || p.driftMarkerDegraded) {
+		return Selection{}, ErrIdentityGuardDegraded
 	}
 	store := p.mem
 	now := time.Now().UnixMilli()
@@ -1238,7 +1537,7 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 				Chosen:     store.Accounts[i].ID,
 				Source:     SelSourcePin,
 			})
-			return Selection{Source: "pool", Account: cloneAccount(store.Accounts[i]), Index: i, FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
+			return Selection{Source: "pool", Account: cloneAccountForSelection(store.Accounts[i]), Index: i, FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
 		}
 		return Selection{}, fmt.Errorf("%w: %s", ErrAccountNotFound, opts.AccountID)
 	}
@@ -1338,7 +1637,7 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 		p.mem = store
 		p.markDirtyLocked()
 		p.emitSelection(SelectionEvent{RequestID: opts.RequestID, Site: opts.Site, Model: opts.Model, Candidates: candidates, Examined: examined, Chosen: store.Accounts[idx].ID, Skipped: cloneCounts(skipped), Source: SelSourceRotation})
-		return Selection{Source: "pool", Account: cloneAccount(store.Accounts[idx]), Index: idx, FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
+		return Selection{Source: "pool", Account: cloneAccountForSelection(store.Accounts[idx]), Index: idx, FreeModel: opts.FreeModel, Model: opts.Model, RequestID: opts.RequestID}, nil
 	}
 	// 全部候选都只是「这个模型」在限流窗口内 ⇒ 不降级、明确报错。
 	if modelResetAt > 0 && fallbackIdx < 0 {
@@ -1362,7 +1661,7 @@ func (p *Pool) selectFloor(opts SelectOptions, floor float64) (Selection, error)
 		p.emitSelection(SelectionEvent{RequestID: opts.RequestID, Site: opts.Site, Model: opts.Model, Candidates: candidates, Examined: examined, Chosen: store.Accounts[fallbackIdx].ID, Skipped: cloneCounts(skipped), Source: SelSourceRotation})
 		return Selection{
 			Source:           "pool",
-			Account:          cloneAccount(store.Accounts[fallbackIdx]),
+			Account:          cloneAccountForSelection(store.Accounts[fallbackIdx]),
 			Index:            fallbackIdx,
 			BypassedCooldown: true,
 			FreeModel:        opts.FreeModel,
@@ -1478,7 +1777,7 @@ func (p *Pool) pickHighestQuotaLocked(store *Store, now int64, site, model, requ
 		Source: SelSourcePreferQuota,
 	})
 	return Selection{
-		Source: "pool", Account: cloneAccount(store.Accounts[bestIdx]),
+		Source: "pool", Account: cloneAccountForSelection(store.Accounts[bestIdx]),
 		Index: bestIdx, FreeModel: freeModel, Model: model,
 		RequestID: requestID,
 	}, true
@@ -1520,6 +1819,9 @@ func (p *Pool) MarkResult(selection Selection, ok bool, errMsg string, cooldown 
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return ErrPoolClosed
+	}
 	if err := p.ensureLoadedLocked(); err != nil {
 		return err
 	}
@@ -1557,7 +1859,7 @@ func (p *Pool) MarkResult(selection Selection, ok bool, errMsg string, cooldown 
 			}
 		} else {
 			p.mem.Accounts[i].FailedRequests++
-			p.mem.Accounts[i].LastError = strutil.Truncate(errMsg, 600)
+			p.mem.Accounts[i].LastError = strutil.Truncate(RedactPII(errMsg), 600)
 			if cooldown > 0 {
 				if selection.ModelRateLimited && selection.Model != "" {
 					cooldowns := maps.Clone(p.mem.Accounts[i].ModelCooldowns)
@@ -1620,6 +1922,10 @@ func (p *Pool) ApplyQuotaProbe(accountID string, baseline float64, remaining *fl
 		return Account{}, fmt.Errorf("%w: empty id", ErrAccountNotFound)
 	}
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return Account{}, ErrPoolClosed
+	}
 	if err := p.ensureLoadedLocked(); err != nil {
 		p.mu.Unlock()
 		return Account{}, err
@@ -1698,11 +2004,16 @@ func (p *Pool) Upsert(account Account) (Account, Store, error) {
 	}
 	normalized := CreateAccount(account)
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return Account{}, Store{}, ErrPoolClosed
+	}
 	if err := p.ensureLoadedLocked(); err != nil {
 		p.mu.Unlock()
 		return Account{}, Store{}, err
 	}
 	saved := upsertAccountInStore(&p.mem, normalized)
+	delete(p.deletedIDs, saved.ID)
 	p.gen++
 	snap := cloneStore(p.mem)
 	p.mu.Unlock()
@@ -1826,6 +2137,10 @@ func (b *AccountBatch) UpdateAccount(id string, update func(Account) Account) (A
 // rolls the whole batch back (nothing is committed or written).
 func (p *Pool) EditAccounts(fn func(*AccountBatch) error) (Store, error) {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return Store{}, ErrPoolClosed
+	}
 	if err := p.ensureLoadedLocked(); err != nil {
 		p.mu.Unlock()
 		return Store{}, err
@@ -1844,6 +2159,9 @@ func (p *Pool) EditAccounts(fn func(*AccountBatch) error) (Store, error) {
 		return out, nil
 	}
 	p.mem = working
+	for _, acc := range p.mem.Accounts {
+		delete(p.deletedIDs, acc.ID)
+	}
 	p.gen++
 	snap := cloneStore(p.mem)
 	p.mu.Unlock()
@@ -1856,6 +2174,10 @@ func (p *Pool) EditAccounts(fn func(*AccountBatch) error) (Store, error) {
 
 func (p *Pool) Delete(id string) (Store, error) {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return Store{}, ErrPoolClosed
+	}
 	if err := p.ensureLoadedLocked(); err != nil {
 		p.mu.Unlock()
 		return Store{}, err
@@ -1878,9 +2200,16 @@ func (p *Pool) Delete(id string) (Store, error) {
 	store.Accounts = next
 	store = NormalizeStore(store)
 	p.mem = store
+	if p.deletedIDs == nil {
+		p.deletedIDs = make(map[string]struct{})
+	}
+	p.deletedIDs[id] = struct{}{}
 	p.gen++
 	snap := cloneStore(store)
 	p.mu.Unlock()
+	// Persist the tombstone before the main file so a restart cannot
+	// resurrect the account if the main write fails part-way.
+	_ = p.syncDeletedMarker()
 	if err := p.persist(false); err != nil {
 		p.kickFlush()
 		return Store{}, err
@@ -1890,6 +2219,10 @@ func (p *Pool) Delete(id string) (Store, error) {
 
 func (p *Pool) SetEnabled(id string, enabled bool) (Account, Store, error) {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return Account{}, Store{}, ErrPoolClosed
+	}
 	if err := p.ensureLoadedLocked(); err != nil {
 		p.mu.Unlock()
 		return Account{}, Store{}, err
@@ -1924,6 +2257,10 @@ func (p *Pool) SetProxy(id, proxy string) (Account, Store, error) {
 // 未出现在 map 里的账号保持原状。
 func (p *Pool) AssignProxies(proxies map[string]string) (Account, Store, error) {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return Account{}, Store{}, ErrPoolClosed
+	}
 	if err := p.ensureLoadedLocked(); err != nil {
 		p.mu.Unlock()
 		return Account{}, Store{}, err
@@ -1988,6 +2325,10 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 		return Account{}, Store{}, fmt.Errorf("%w: profile has no uid", ErrProfileIdentityMismatch)
 	}
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return Account{}, Store{}, ErrPoolClosed
+	}
 	if err := p.ensureLoadedLocked(); err != nil {
 		p.mu.Unlock()
 		return Account{}, Store{}, err
@@ -2039,6 +2380,7 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 		if strings.TrimSpace(merged.UID) == "" {
 			merged.UID = freshUID
 		}
+		profile.ClearPresence(&merged)
 		// Never persist email/phone-shaped nicknames, even if a caller bypassed
 		// profile.Parse.
 		if IsPIIIdentifier(merged.Nickname) {
@@ -2073,10 +2415,72 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 			updated.DepartmentFullName = merged.DepartmentFullName
 		}
 		// No-op refresh (same profile content and already verified): avoid
-		// rewriting accounts.json. Drift clearing still persists below.
-		if reflect.DeepEqual(current, updated) && current.IdentityGuard.DriftAt == 0 && current.IdentityGuard.VerifiedAt > 0 {
+		// rewriting accounts.json. FetchedAt/VerifiedAt are bookkeeping stamps,
+		// not content, so identical refreshes must not churn the store. Drift
+		// clearing still persists below.
+		if freshProfileHasContent(fresh) && accountRefreshContentEqual(current, updated) && current.IdentityGuard.DriftAt == 0 && current.IdentityGuard.VerifiedAt > 0 {
+			// Keep in-memory fetchedAt monotonic and persist only the lightweight
+			// FetchedAt sidecar; never trigger a full accounts.json rewrite for a
+			// metadata-only refresh.
+			advanced := false
+			prevOverride, hadOverride := p.fetchedAt[id]
+			if current.Profile != nil && fresh.FetchedAt > current.Profile.FetchedAt {
+				current.Profile.FetchedAt = fresh.FetchedAt
+				p.mem.Accounts[i] = current
+				if p.fetchedAt == nil {
+					p.fetchedAt = make(map[string]int64)
+				}
+				p.fetchedAt[id] = fresh.FetchedAt
+				advanced = true
+			}
 			out := cloneStore(p.mem)
 			p.mu.Unlock()
+			if advanced {
+				if err := p.flushFetchedAtSidecar(); err != nil {
+					// Never lose the advanced FetchedAt silently when the sidecar
+					// write fails: fall back to one synchronous full store write.
+					// The steady-state no-op path above remains sidecar-only.
+					p.mu.Lock()
+					p.gen++
+					fallbackGen := p.gen
+					snap := cloneStore(p.mem)
+					p.mu.Unlock()
+					rollback := func() {
+						p.mu.Lock()
+						defer p.mu.Unlock()
+						if p.fetchedAt == nil {
+							p.fetchedAt = make(map[string]int64)
+						}
+						if hadOverride {
+							p.fetchedAt[id] = prevOverride
+						} else {
+							delete(p.fetchedAt, id)
+						}
+						for j := range p.mem.Accounts {
+							if p.mem.Accounts[j].ID != id {
+								continue
+							}
+							cur := p.mem.Accounts[j]
+							if cur.Profile != nil && cur.Profile.FetchedAt == fresh.FetchedAt {
+								cur.Profile.FetchedAt = currentFetched
+								p.mem.Accounts[j] = cur
+							}
+							p.gen++
+							break
+						}
+					}
+					if persistErr := p.persistSnapshot(snap, fallbackGen, rollback); persistErr != nil {
+						p.kickFlush()
+						return Account{}, Store{}, persistErr
+					}
+					for _, item := range snap.Accounts {
+						if item.ID == id {
+							return item, snap, nil
+						}
+					}
+					return cloneAccount(current), snap, nil
+				}
+			}
 			return cloneAccount(current), out, nil
 		}
 		updated.UpdatedAt = time.Now().UnixMilli()
@@ -2101,21 +2505,46 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 		updatedGen := p.gen
 		snap := cloneStore(p.mem)
 		p.mu.Unlock()
-		if err := p.persistSnapshot(snap, updatedGen); err != nil {
-			p.kickFlush()
-			// Roll back the in-memory update when persistence fails so the
-			// caller does not observe a profile that was never written to disk.
+		// Roll back the target account's update when persistence fails so the
+		// caller never observes a profile that was not written to disk. The
+		// rollback is conditional on the account still matching this update,
+		// so concurrent changes to other accounts (or newer target updates) are
+		// preserved instead of being skipped by a global generation check.
+		rollback := func() {
 			p.mu.Lock()
-			if p.gen == updatedGen {
-				for j := range p.mem.Accounts {
-					if p.mem.Accounts[j].ID == id {
-						p.mem.Accounts[j] = previous
-						break
-					}
+			defer p.mu.Unlock()
+			for j := range p.mem.Accounts {
+				if p.mem.Accounts[j].ID != id {
+					continue
 				}
-				p.gen++
+				cur := p.mem.Accounts[j]
+				if reflect.DeepEqual(cur, updated) {
+					p.mem.Accounts[j] = previous
+					p.gen++
+				} else if cur.Profile != nil && updated.Profile != nil && reflect.DeepEqual(cur.Profile, updated.Profile) {
+					// Concurrent counter/field updates touched this account but not
+					// its profile: restore the failed profile while keeping them.
+					cur.Profile = profile.Clone(previous.Profile)
+					if cur.AuthStatus.UserNickname == updated.AuthStatus.UserNickname {
+						cur.AuthStatus.UserNickname = previous.AuthStatus.UserNickname
+					}
+					if cur.EnterpriseID == updated.EnterpriseID {
+						cur.EnterpriseID = previous.EnterpriseID
+					}
+					if cur.TenantID == updated.TenantID {
+						cur.TenantID = previous.TenantID
+					}
+					if cur.DepartmentFullName == updated.DepartmentFullName {
+						cur.DepartmentFullName = previous.DepartmentFullName
+					}
+					p.mem.Accounts[j] = cur
+					p.gen++
+				}
+				break
 			}
-			p.mu.Unlock()
+		}
+		if err := p.persistSnapshot(snap, updatedGen, rollback); err != nil {
+			p.kickFlush()
 			return Account{}, Store{}, err
 		}
 		for _, item := range snap.Accounts {
@@ -2130,6 +2559,33 @@ func (p *Pool) ApplyProfile(id string, fresh profile.Profile) (Account, Store, e
 	return Account{}, out, fmt.Errorf("%w: %s", ErrAccountNotFound, id)
 }
 
+func accountRefreshContentEqual(a, b Account) bool {
+	a.Profile = profile.Clone(a.Profile)
+	b.Profile = profile.Clone(b.Profile)
+	profile.ClearPresence(a.Profile)
+	profile.ClearPresence(b.Profile)
+	if a.Profile != nil {
+		a.Profile.FetchedAt = 0
+	}
+	if b.Profile != nil {
+		b.Profile.FetchedAt = 0
+	}
+	a.IdentityGuard.VerifiedAt = 0
+	b.IdentityGuard.VerifiedAt = 0
+	return reflect.DeepEqual(a, b)
+}
+
+// freshProfileHasContent reports whether a refresh payload carried anything
+// beyond the identity uid/timestamp. A uid-only payload is treated as a
+// metadata refresh and still advances FetchedAt.
+func freshProfileHasContent(f profile.Profile) bool {
+	probe := f
+	probe.FetchedAt = 0
+	probe.UID = ""
+	probe.Current = false
+	return !reflect.DeepEqual(probe, profile.Profile{})
+}
+
 // RecordIdentityDrift persists a detected identity mismatch without touching
 // the cached Profile or credentials. Only field names are stored.
 func (p *Pool) RecordIdentityDrift(id string, fields []string, lastErr string) (Account, Store, error) {
@@ -2137,6 +2593,10 @@ func (p *Pool) RecordIdentityDrift(id string, fields []string, lastErr string) (
 		return Account{}, Store{}, ErrAccountNotFound
 	}
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return Account{}, Store{}, ErrPoolClosed
+	}
 	if err := p.ensureLoadedLocked(); err != nil {
 		p.mu.Unlock()
 		return Account{}, Store{}, err
@@ -2150,7 +2610,7 @@ func (p *Pool) RecordIdentityDrift(id string, fields []string, lastErr string) (
 			VerifiedAt:  previous.IdentityGuard.VerifiedAt,
 			DriftAt:     time.Now().UnixMilli(),
 			DriftFields: fields,
-			LastError:   lastErr,
+			LastError:   RedactPII(lastErr),
 		})
 		if len(guard.DriftFields) == 0 {
 			guard.DriftFields = []string{"identity"}
@@ -2158,16 +2618,28 @@ func (p *Pool) RecordIdentityDrift(id string, fields []string, lastErr string) (
 		updated := previous
 		updated.IdentityGuard = guard
 		updated.UpdatedAt = time.Now().UnixMilli()
+		updated = NormalizeAccount(updated, updated.UpdatedAt)
 		p.mem.Accounts[i] = updated
-		p.mem = NormalizeStore(p.mem)
 		p.gen++
 		snap := cloneStore(p.mem)
 		p.mu.Unlock()
+		// Write the independent durable safety marker first. If the main
+		// accounts.json update then fails (or crashes), the next process start
+		// still sees the drift and refuses automatic selection for this account.
+		markerErr := p.writeDriftMarkerEntry(id, guard)
 		if err := p.persist(false); err != nil {
 			// Drift marking is security-critical: never roll it back from memory
 			// just because the disk write failed. Keep routing fail-closed and let
 			// the background flush retry; callers still receive the drifted account.
 			p.kickFlush()
+			if markerErr != nil {
+				// Neither the main file nor the independent marker could be
+				// persisted: refuse automatic selection until a later write
+				// succeeds and folds the drift into accounts.json.
+				p.mu.Lock()
+				p.degraded = true
+				p.mu.Unlock()
+			}
 			var returned Account
 			for _, item := range snap.Accounts {
 				if item.ID == id {
@@ -2196,6 +2668,10 @@ func (p *Pool) RecordIdentityDrift(id string, fields []string, lastErr string) (
 // The callback must not perform network or disk I/O.
 func (p *Pool) UpdateAccount(id string, update func(Account) Account) (Account, Store, error) {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return Account{}, Store{}, ErrPoolClosed
+	}
 	if err := p.ensureLoadedLocked(); err != nil {
 		p.mu.Unlock()
 		return Account{}, Store{}, err
@@ -2215,8 +2691,12 @@ func (p *Pool) UpdateAccount(id string, update func(Account) Account) (Account, 
 		if account.quotaSpentTotal == 0 {
 			account.quotaSpentTotal = prevTotal
 		}
+		account = NormalizeAccount(account, account.UpdatedAt)
+		if !HasCredentials(account) {
+			p.mu.Unlock()
+			return Account{}, Store{}, ErrNoCredentials
+		}
 		p.mem.Accounts[i] = account
-		p.mem = NormalizeStore(p.mem)
 		p.gen++
 		snap := cloneStore(p.mem)
 		p.mu.Unlock()
@@ -2346,7 +2826,7 @@ func SummarizeAccount(account Account) Summary {
 		UserID:              MaskPIIIdentifier(AccountEffectiveUserID(account)),
 		ProfileFetchedAt:    profileFetchedAt,
 		AccountType:         accountType,
-		EnterpriseName:      enterpriseName,
+		EnterpriseName:      MaskPIIIdentifier(enterpriseName),
 		HasAvatar:           hasAvatar,
 		Nickname:            MaskPIIIdentifier(nickname),
 		IsEnterprise:        isEnterprise,
@@ -2365,7 +2845,7 @@ func SummarizeAccount(account Account) Summary {
 		LastSelectedAt:      account.LastSelectedAt,
 		SuccessRequests:     account.SuccessRequests,
 		FailedRequests:      account.FailedRequests,
-		LastError:           account.LastError,
+		LastError:           RedactPII(account.LastError),
 		TokenExpiresAt:      account.TokenExpiresAt,
 		TokenExpired:        account.TokenExpiresAt > 0 && account.TokenExpiresAt <= time.Now().UnixMilli(),
 		CooldownUntil:       account.CooldownUntil,

@@ -21,6 +21,7 @@ import {
   normalizeSite,
   proxyHost,
   siteLabel,
+  truncateText,
 } from '@/lib/format';
 import { apiRequest } from '@/lib/api';
 import { useToast } from '@/hooks/useToast';
@@ -391,7 +392,7 @@ export function CheckinPage({
               : '配置加载中…';
 
   return (
-    <div id="tab-checkin" className="ds-page-enter space-y-5">
+    <div id="tab-checkin" role="tabpanel" aria-labelledby="nav-tab-checkin" className="ds-page-enter space-y-5">
       <PageHeader
         title="自动签到与错峰调度"
         subtitle="自动签到仅覆盖国内站账号；新加入的国内账号会自动启用并保存规则，启动不补签、错过等次日。国际站账号不会自动加入自动签到，所有账号都可以在下方按账号手动签到。"
@@ -522,10 +523,10 @@ export function CheckinPage({
                   <button
                     type="button"
                     data-timeline-dot={group.minute}
-                    aria-label={`${group.hhmm}，${group.points.length} 个账号：${summary}`}
+                    aria-label={`${group.hhmm}，${group.points.length} 个账号：${truncateText(summary, 80)}`}
                     aria-expanded={open}
                     aria-controls={tipId}
-                    title={`${group.hhmm} · ${group.points.map((pt) => pt.label).join('、')}`}
+                    title={`${group.hhmm} · ${truncateText(group.points.map((pt) => pt.label).join('、'), 60)}`}
                     onClick={(ev) => {
                       ev.stopPropagation();
                       // 桌面端点击顺序是 focus → click：用 ref 消费这次 focus 的开合，
@@ -808,7 +809,7 @@ export function CheckinPage({
                       onChange={(e) => updateRule(a.id, { enabled: e.target.checked })}
                       className="w-4 h-4 accent-[var(--accent)] cursor-pointer"
                     />
-                    <span className="font-medium text-[var(--fg)]">{a.label || a.id}</span>
+                    <span className="font-medium text-[var(--fg)] min-w-0 break-all">{a.label || a.id}</span>
                     <StatusBadge tone="neutral">{siteLabel(a.site)}</StatusBadge>
                     {!a.enabled && <StatusBadge tone="neutral">已禁用</StatusBadge>}
                   </label>
@@ -914,7 +915,7 @@ export function CheckinPage({
                   className="checkin-manual-row py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs"
                 >
                   <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                    <span className="font-medium text-[var(--fg)]">{a.label || a.id}</span>
+                    <span className="font-medium text-[var(--fg)] min-w-0 break-all">{a.label || a.id}</span>
                     <StatusBadge tone="neutral">{siteLabel(a.site)}</StatusBadge>
                     <StatusBadge tone={done ? 'ok' : failed ? 'err' : 'neutral'}>
                       {done ? '今日已签' : failed ? '今日失败' : '今日未签'}
@@ -932,6 +933,7 @@ export function CheckinPage({
                     size="xs"
                     loading={checkinBusyId === a.id}
                     disabled={!!checkinBusyId || saving || !a.enabled}
+                    aria-label={`立即签到 ${truncateText(a.label || a.id, 40)}`}
                     onClick={() => handleSingleCheckin(a)}
                   >
                     立即签到
@@ -1004,7 +1006,7 @@ export function CheckinPage({
                       <td className="py-2 px-3 ds-mono text-[var(--fg-2)] whitespace-nowrap">
                         {formatBeijingMonthDayTime(e.ranAt || e.at)}
                       </td>
-                      <td className="py-2 px-3 text-[var(--fg)]">
+                      <td className="py-2 px-3 text-[var(--fg)] min-w-0 break-all">
                         {nameById[e.accountId || ''] || e.accountId || '—'}
                       </td>
                       <td className="py-2 px-3 whitespace-nowrap">
@@ -1024,10 +1026,10 @@ export function CheckinPage({
                       <td className="py-2 px-3 ds-mono text-[var(--fg)]">
                         {e.credits ? `+${e.credits}` : '—'}
                       </td>
-                      <td className="py-2 px-3 ds-mono text-[var(--fg-2)]">
+                      <td className="py-2 px-3 ds-mono text-[var(--fg-2)] min-w-0 break-all">
                         {e.egress ? proxyHost(e.egress) : '直连'}
                       </td>
-                      <td className="py-2 px-3 text-[var(--fg-2)]">{e.message || '—'}</td>
+                      <td className="py-2 px-3 text-[var(--fg-2)] min-w-0 break-all">{e.message || '—'}</td>
                     </tr>
                   ))
                 )}

@@ -227,6 +227,9 @@ func TestAdminProfileRefreshIdentityMismatchDoesNotOverwrite(t *testing.T) {
 	if body["ok"] != false || body["code"] != profile.CodeIdentityMismatch {
 		t.Fatalf("body=%v", body)
 	}
+	if fields, ok := body["fields"].([]any); !ok || len(fields) != 1 || fields[0] != "identity" {
+		t.Fatalf("uid mismatch should report generic identity field without a fetched profile: %v", body["fields"])
+	}
 	prof, ok := body["profile"].(map[string]any)
 	if !ok || prof["uid"] != "u-1" || prof["nickname"] != "管理员" {
 		t.Fatalf("cached profile should remain: %v", body["profile"])
@@ -324,6 +327,24 @@ func TestAdminProfileRefreshUnknownErrorUsesFixedMessage(t *testing.T) {
 		t.Fatalf("unknown error leaked: %s", rec.Body.String())
 	}
 }
+
+func TestWriteProfileRefreshErrorIdentityMismatchUsesGenericIdentityMessage(t *testing.T) {
+	var s Server
+	rec := httptest.NewRecorder()
+	err := errors.Join(accounts.ErrProfileIdentityMismatch, errors.New("uid detail"))
+	s.writeProfileRefreshError(rec, accounts.Account{ID: "acct-1"}, err)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := decodeProfileJSON(t, rec)
+	if body["code"] != profile.CodeIdentityMismatch {
+		t.Fatalf("code=%v", body["code"])
+	}
+	msg, _ := body["error"].(string)
+	if !strings.Contains(msg, "identity") || strings.Contains(strings.ToLower(msg), "uid") {
+		t.Fatalf("error message should be generic identity: %q", msg)
+	}
+}
 func TestAdminProfileAuthAndCSRF(t *testing.T) {
 	srv := testServer(t, false, "admin-pass", "")
 	acc := seedProfileServerAccount(t, srv)
@@ -376,7 +397,7 @@ func TestAdminProfileRefreshCNEndpointAndMultiIdentity(t *testing.T) {
 		mu.Lock()
 		paths = append(paths, r.URL.Path)
 		mu.Unlock()
-		if r.URL.Host != "www.codebuddy.cn" || r.Header.Get("X-Enterprise-Id") != "ent-cn" || r.Header.Get("X-Tenant-Id") != "ent-cn" || r.Header.Get("X-Domain") != "www.codebuddy.cn" {
+		if r.URL.Host != "www.workbuddy.cn" || r.Header.Get("X-Enterprise-Id") != "ent-cn" || r.Header.Get("X-Tenant-Id") != "ent-cn" || r.Header.Get("X-Domain") != "www.workbuddy.cn" {
 			t.Errorf("CN request host=%s headers=%v", r.URL.Host, r.Header)
 		}
 		return profileResponse(200, `{"code":0,"data":{"accounts":[{"uid":"u-cn","nickname":"国内","avatarUrl":"https://cdn.example/cn.png?token=CN-AVATAR-TOKEN","enterpriseId":"ent-cn","enterprise":{"name":"国内企业"},"type":"enterprise","phoneNumber":"13800130000"},{"uid":"u-cn","nickname":"国内个人","enterpriseId":"personal","type":"personal","lastLogin":5}]}}`), nil
@@ -485,5 +506,56 @@ func TestAdminProfileRefreshSameUIDIdentityDriftReturns409(t *testing.T) {
 	}
 	if got.IdentityGuard.DriftAt == 0 || len(got.IdentityGuard.DriftFields) != 4 {
 		t.Fatalf("guard=%+v", got.IdentityGuard)
+	}
+}
+
+func TestAdminProfileRefreshSecondRefreshAppliesBoolFlipAndUnbind(t *testing.T) {
+	srv := testServer(t, false, "", "")
+	acc := seedProfileServerAccount(t, srv)
+	first := profileSuccessBody
+	second := `{"code":0,"msg":"ok","data":{"accounts":[{"uid":"u-1","nickname":"管理员","avatarUrl":"","type":"enterprise","accountType":"enterprise","enterpriseId":"ent-1","enterprise":{"name":"企业一"},"departmentFullName":"研发部","oneidAccountId":"","idp":"","ssoDomain":"","isCreator":true,"isAdmin":false,"pluginEnabled":false,"loginMethod":"wechat","wecomStatus":1,"areaInfoComplete":true,"isCurrentOneIdPersonal":true,"isFirstLogin":false,"wechatOpenId":"","mpOpenId":""}]}}`
+	calls := 0
+	srv.Svc.Provider.HTTP = &http.Client{Transport: profileRoundTrip(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return profileResponse(200, first), nil
+		}
+		return profileResponse(200, second), nil
+	})}
+	path := "/direct-admin/api/codebuddy/accounts/" + acc.ID + "/profile/refresh"
+	if rec := doProfileReq(t, srv, http.MethodPost, path, "", false, ""); rec.Code != http.StatusOK {
+		t.Fatalf("first refresh status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec := doProfileReq(t, srv, http.MethodPost, path, "", false, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second refresh status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := decodeProfileJSON(t, rec)
+	prof, ok := body["profile"].(map[string]any)
+	if !ok {
+		t.Fatalf("profile missing: %v", body)
+	}
+	if prof["isAdmin"] != false || prof["hasIDP"] != false || prof["hasSSO"] != false || prof["hasAvatar"] != false || prof["hasWechat"] != false || prof["hasMP"] != false || prof["hasOneID"] != false {
+		t.Fatalf("second refresh did not apply bool flip/explicit unbind: %v", prof)
+	}
+	if s, _ := prof["idp"].(string); s != "" {
+		t.Fatalf("second refresh kept idp: %v", prof)
+	}
+	if s, _ := prof["ssoDomain"].(string); s != "" {
+		t.Fatalf("second refresh kept ssoDomain: %v", prof)
+	}
+	store, err := srv.Svc.Pool.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.Accounts[0].Profile == nil || store.Accounts[0].Profile.IsAdmin || store.Accounts[0].Profile.IDP != "" || store.Accounts[0].Profile.HasWechat || store.Accounts[0].Profile.HasMP || store.Accounts[0].Profile.HasOneID || store.Accounts[0].Profile.HasAvatar {
+		t.Fatalf("stored profile retained old presence: %+v", store.Accounts[0].Profile)
+	}
+	raw, err := os.ReadFile(srv.Svc.Pool.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"idp":"wecom"`) || strings.Contains(string(raw), `"isAdmin":true`) {
+		t.Fatalf("persisted file retained old presence: %s", raw)
 	}
 }

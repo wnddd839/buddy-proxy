@@ -1,8 +1,10 @@
 package usagejournal
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,9 +13,22 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/atomicwrite"
 )
 
+// journalWriteFile is indirected for fault-injection tests.
+var journalWriteFile = atomicwrite.Write
+
+// journalBackupWriteFile writes the independent last-good backup.
+var journalBackupWriteFile = atomicwrite.Write
+
+// journalLinkFile is indirected so tests can exercise the copy fallback on
+// filesystems without hard-link support.
+var journalLinkFile = os.Link
+
 const (
-	snapshotVersion    = 1
-	usageRetentionDays = 90
+	snapshotVersion      = 1
+	usageRetentionDays   = 90
+	journalFlushDebounce = 250 * time.Millisecond
+	journalRetryBase     = 100 * time.Millisecond
+	journalRetryMax      = 5 * time.Second
 )
 
 type dayBucketDisk struct {
@@ -56,9 +71,9 @@ func (j *Journal) load() error {
 	if err != nil {
 		return err
 	}
-	var snap fileSnapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		return err
+	snap, err := decodeSnapshotStrict(raw)
+	if err != nil {
+		return fmt.Errorf("usagejournal: refusing corrupt snapshot %s (last-good backup: %s): %w", j.path, backupPath(j.path), err)
 	}
 	if snap.Version <= 0 {
 		snap.Version = 1
@@ -80,7 +95,128 @@ func (j *Journal) load() error {
 		}
 	}
 	j.pruneRetention(journalNow().In(beijingLocation))
+	if len(j.entries) > 0 || len(j.byDay) > 0 {
+		ensureJournalBackup(j.path, raw)
+	}
 	return nil
+}
+
+// decodeSnapshotStrict rejects null/missing top-level collections so a
+// damaged or half-written file can never be silently treated as an empty
+// journal and then overwritten by the next flush.
+func decodeSnapshotStrict(raw []byte) (fileSnapshot, error) {
+	trim := bytes.TrimSpace(raw)
+	if len(trim) == 0 {
+		return fileSnapshot{}, errors.New("empty snapshot")
+	}
+	if trim[0] != '{' {
+		return fileSnapshot{}, errors.New("snapshot is not a JSON object")
+	}
+	var shape struct {
+		Entries json.RawMessage `json:"entries"`
+		ByDay   json.RawMessage `json:"byDay"`
+	}
+	if err := json.Unmarshal(trim, &shape); err != nil {
+		return fileSnapshot{}, err
+	}
+	entriesRaw := bytes.TrimSpace(shape.Entries)
+	byDayRaw := bytes.TrimSpace(shape.ByDay)
+	if len(entriesRaw) == 0 || bytes.Equal(entriesRaw, []byte("null")) || entriesRaw[0] != '[' {
+		return fileSnapshot{}, errors.New("missing, null or non-array entries")
+	}
+	if len(byDayRaw) == 0 || bytes.Equal(byDayRaw, []byte("null")) || byDayRaw[0] != '{' {
+		return fileSnapshot{}, errors.New("missing, null or non-object byDay")
+	}
+	var snap fileSnapshot
+	if err := json.Unmarshal(trim, &snap); err != nil {
+		return fileSnapshot{}, err
+	}
+	return snap, nil
+}
+
+func backupPath(path string) string { return path + ".bak" }
+
+// ensureJournalBackup creates an independent last-good copy only when none
+// exists yet; steady-state writes rotate the previous main inode via hard link.
+func ensureJournalBackup(main string, data []byte) {
+	if main == "" || len(data) == 0 {
+		return
+	}
+	bak := backupPath(main)
+	if _, err := os.Stat(bak); err == nil {
+		ensureJournalBackupPerm(bak)
+		return
+	}
+	if err := journalBackupWriteFile(bak, data, 0o600); err == nil {
+		ensureJournalBackupPerm(bak)
+	}
+}
+
+func ensureJournalBackupPerm(path string) {
+	_ = os.Chmod(path, 0o600)
+}
+
+type journalBackupRotation struct {
+	bak        string
+	tmp        string
+	linked     bool
+	copied     bool
+	firstWrite bool
+}
+
+func beginJournalBackupRotation(main string) journalBackupRotation {
+	if main == "" {
+		return journalBackupRotation{}
+	}
+	bak := backupPath(main)
+	if _, err := os.Stat(main); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return journalBackupRotation{bak: bak, firstWrite: true}
+		}
+		return journalBackupRotation{bak: bak}
+	}
+	tmp := bak + ".tmp"
+	_ = os.Remove(tmp)
+	if err := journalLinkFile(main, tmp); err != nil {
+		// One copy fallback for filesystems that cannot hard-link; steady-state
+		// rotation keeps using the link path.
+		if data, readErr := os.ReadFile(main); readErr == nil && len(data) > 0 {
+			if writeErr := journalBackupWriteFile(tmp, data, 0o600); writeErr == nil {
+				return journalBackupRotation{bak: bak, tmp: tmp, copied: true}
+			}
+		}
+		return journalBackupRotation{bak: bak}
+	}
+	return journalBackupRotation{bak: bak, tmp: tmp, linked: true}
+}
+
+func (r journalBackupRotation) commit(payload []byte) {
+	if r.bak == "" {
+		return
+	}
+	if r.linked || r.copied {
+		if err := os.Rename(r.tmp, r.bak); err != nil {
+			_ = os.Remove(r.tmp)
+		} else {
+			ensureJournalBackupPerm(r.bak)
+		}
+		return
+	}
+	if r.firstWrite && len(payload) > 0 {
+		if _, err := os.Stat(r.bak); err == nil {
+			ensureJournalBackupPerm(r.bak)
+			return
+		}
+		if err := journalBackupWriteFile(r.bak, payload, 0o600); err == nil {
+			ensureJournalBackupPerm(r.bak)
+		}
+	}
+}
+
+func (r journalBackupRotation) abort() {
+	if r.linked || r.copied {
+		_ = os.Remove(r.tmp)
+	}
 }
 
 func (j *Journal) markDirty() {
@@ -101,11 +237,15 @@ func (j *Journal) kickFlush() {
 	}
 }
 
-// Flush writes the journal to disk when dirty.
+// Flush writes the journal to disk when dirty. persistMu is held across the
+// whole snapshot+write operation so concurrent Flush calls are serialized and
+// a second caller cannot return before an earlier write has landed.
 func (j *Journal) Flush() error {
 	if j == nil || !j.persist {
 		return nil
 	}
+	j.persistMu.Lock()
+	defer j.persistMu.Unlock()
 	j.mu.Lock()
 	if !j.dirty {
 		j.mu.Unlock()
@@ -114,7 +254,7 @@ func (j *Journal) Flush() error {
 	snap := j.snapshotLocked()
 	j.dirty = false
 	j.mu.Unlock()
-	if err := j.writeDisk(snap); err != nil {
+	if err := j.writeDiskLocked(snap); err != nil {
 		j.mu.Lock()
 		j.dirty = true
 		j.mu.Unlock()
@@ -128,24 +268,63 @@ func (j *Journal) Close() error {
 	if j == nil || !j.persist {
 		return nil
 	}
-	var err error
 	j.closeOnce.Do(func() {
 		close(j.stopCh)
 		<-j.doneCh
-		err = j.Flush()
+		j.mu.Lock()
+		j.closed = true
+		j.mu.Unlock()
+		j.closeErr = j.Flush()
 	})
-	return err
+	return j.closeErr
 }
 
 func (j *Journal) flushLoop() {
 	defer close(j.doneCh)
+	retryDelay := journalRetryBase
+	var retryTimer *time.Timer
+	var retryC <-chan time.Time
+	stopRetry := func() {
+		if retryTimer == nil {
+			return
+		}
+		if !retryTimer.Stop() {
+			select {
+			case <-retryTimer.C:
+			default:
+			}
+		}
+		retryTimer = nil
+		retryC = nil
+	}
+	armRetry := func() {
+		stopRetry()
+		retryTimer = time.NewTimer(retryDelay)
+		retryC = retryTimer.C
+		retryDelay *= 2
+		if retryDelay > journalRetryMax {
+			retryDelay = journalRetryMax
+		}
+	}
+	drainWake := func() {
+		for {
+			select {
+			case <-j.wakeCh:
+			default:
+				return
+			}
+		}
+	}
 	for {
 		select {
 		case <-j.stopCh:
+			stopRetry()
 			_ = j.Flush()
 			return
 		case <-j.wakeCh:
-			timer := time.NewTimer(250 * time.Millisecond)
+			stopRetry()
+			retryDelay = journalRetryBase
+			timer := time.NewTimer(journalFlushDebounce)
 			select {
 			case <-timer.C:
 			case <-j.stopCh:
@@ -155,20 +334,34 @@ func (j *Journal) flushLoop() {
 					default:
 					}
 				}
+				stopRetry()
 				_ = j.Flush()
 				return
 			}
-			for {
-				select {
-				case <-j.wakeCh:
-				default:
-					goto flushed
-				}
+			drainWake()
+			if err := j.Flush(); err != nil && j.hasDirty() {
+				armRetry()
+			} else {
+				stopRetry()
+				retryDelay = journalRetryBase
 			}
-		flushed:
-			_ = j.Flush()
+		case <-retryC:
+			retryTimer = nil
+			retryC = nil
+			if err := j.Flush(); err != nil && j.hasDirty() {
+				armRetry()
+			} else {
+				stopRetry()
+				retryDelay = journalRetryBase
+			}
 		}
 	}
+}
+
+func (j *Journal) hasDirty() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.dirty
 }
 
 func (j *Journal) snapshotLocked() fileSnapshot {
@@ -189,9 +382,8 @@ func (j *Journal) snapshotLocked() fileSnapshot {
 	return fileSnapshot{Version: snapshotVersion, Entries: entries, ByDay: byDay}
 }
 
-func (j *Journal) writeDisk(snap fileSnapshot) error {
-	j.persistMu.Lock()
-	defer j.persistMu.Unlock()
+// writeDiskLocked requires persistMu to be held by the caller.
+func (j *Journal) writeDiskLocked(snap fileSnapshot) error {
 	if !j.dirReady {
 		if err := os.MkdirAll(filepath.Dir(j.path), 0o700); err != nil {
 			return err
@@ -203,7 +395,13 @@ func (j *Journal) writeDisk(snap fileSnapshot) error {
 		return err
 	}
 	payload = append(payload, '\n')
-	return atomicwrite.Write(j.path, payload, 0o600)
+	rot := beginJournalBackupRotation(j.path)
+	if err := journalWriteFile(j.path, payload, 0o600); err != nil {
+		rot.abort()
+		return err
+	}
+	rot.commit(payload)
+	return nil
 }
 
 func retentionStart(now time.Time) time.Time {

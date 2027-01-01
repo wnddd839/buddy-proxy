@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Activity,
   CalendarCheck2,
@@ -115,6 +115,7 @@ export function AppShell({
 }: AppShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [themePickerOpen, setThemePickerOpen] = useState(false);
+  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   const navGroups: Array<{ title: string; items: NavItem[] }> = [
     {
@@ -234,6 +235,22 @@ export function AppShell({
     setMobileMenuOpen(false);
   };
 
+  // ARIA tabs 键盘模式：上下左右循环、Home/End 跳转，并自动激活对应标签。
+  const handleTabKeyDown = (ev: React.KeyboardEvent<HTMLButtonElement>, currentId: TabId) => {
+    const ids = navGroups.flatMap((group) => group.items.map((item) => item.id));
+    const index = ids.indexOf(currentId);
+    if (index < 0 || ids.length === 0) return;
+    let next: TabId | null = null;
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowRight') next = ids[(index + 1) % ids.length];
+    else if (ev.key === 'ArrowUp' || ev.key === 'ArrowLeft') next = ids[(index - 1 + ids.length) % ids.length];
+    else if (ev.key === 'Home') next = ids[0];
+    else if (ev.key === 'End') next = ids[ids.length - 1];
+    if (!next) return;
+    ev.preventDefault();
+    handleNavClick(next);
+    tabRefs.current[next]?.focus();
+  };
+
   const sidebarContent = (
     <div className="flex flex-col justify-between h-full">
       <div>
@@ -282,11 +299,11 @@ export function AppShell({
         {/* 分组导航 */}
         <nav className="tabs-nav p-3 space-y-5" role="tablist" aria-label="控制台导航">
           {navGroups.map((group) => (
-            <div key={group.title}>
+            <div key={group.title} role="presentation">
               <div className="px-2.5 mb-1.5 text-[10px] font-medium tracking-[0.12em] uppercase text-[var(--fg-3)]">
                 {group.title}
               </div>
-              <div className="space-y-0.5">
+              <div className="space-y-0.5" role="presentation">
                 {group.items.map((item) => {
                   const active = activeTab === item.id;
                   const Icon = item.icon;
@@ -297,9 +314,14 @@ export function AppShell({
                       role="tab"
                       id={`nav-${item.id}`}
                       data-tab={item.id}
+                      ref={(el) => {
+                        tabRefs.current[item.id] = el;
+                      }}
+                      tabIndex={active ? 0 : -1}
                       aria-selected={active}
                       aria-controls={item.id}
                       onClick={() => handleNavClick(item.id)}
+                      onKeyDown={(ev) => handleTabKeyDown(ev, item.id)}
                       className={[
                         'tab-link w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[var(--radius-sm)] text-[13px] transition-colors duration-150 cursor-pointer text-left',
                         active

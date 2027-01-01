@@ -395,10 +395,10 @@ describe('PoolPage 企业账号资源展示接入', () => {
   it('使用统一 helper 计算汇总/展示/排序/状态，不再直接展示原始 quotaRemaining', () => {
     expect(pool).toContain('summarizePoolAccountCounts(siteAccounts, usageByAccount)');
     expect(pool).toContain('sortAccountsByConsumerCredits(filtered, usageByAccount, sortBy)');
-    expect(pool).toContain('accountDisplayStates(a)');
+    expect(pool).toContain('accountDisplayStates(a, Date.now(), usage)');
     expect(pool).toContain('consumerCreditLevel(a, usage)');
     expect(pool).toContain('accountConsumerCreditDisplay(a, usage)');
-    expect(pool).toContain('isEnterpriseAccount(a)');
+    expect(pool).toContain('isEnterpriseAccount(a, usage)');
     expect(pool).not.toContain('a.quotaRemaining');
     expect(pool).not.toContain('computeAccountStates(a)');
     expect(pool).not.toContain('computeCreditLevel(usage)');
@@ -410,7 +410,7 @@ describe('PoolPage 企业账号资源展示接入', () => {
     expect(pool).toContain('ENTERPRISE_CREDITS_TITLE');
     expect(pool).toContain("号池总剩余 Credits");
     expect(pool).toContain('不含企业账号');
-    expect(pool).toMatch(/personalEnabled === 0 && counts\.enterprise > 0[\s\S]*?'不适用'/);
+    expect(pool).toContain('poolCreditsFallbackLabel(counts)');
     expect(pool).toContain('disabled={!!busyAction || enterprise}');
     expect(pool).toContain('title={enterprise ? ENTERPRISE_CREDITS_TITLE : undefined}');
     expect(pool).toContain('查询企业积分');
@@ -425,11 +425,11 @@ describe('PoolPage 企业账号资源展示接入', () => {
   });
 
   it('企业账号隐藏卡片进度条/套餐明细，且个人 usage 触发路径跳过企业账号', () => {
-    expect(pool).toContain('!enterprise && usage?.credits');
+    expect(pool).toContain("!enterprise && creditDisplay.kind === 'loaded'");
     expect(pool).toContain('const enterpriseIds = new Set(');
     expect(pool).toContain('!enterpriseIds.has(item.accountId)');
-    expect(pool).toContain('!item.alreadyCheckedIn && !isEnterpriseAccount(account)');
-    expect(pool).toContain('if (isEnterpriseAccount(account))');
+    expect(pool).toContain('!item.alreadyCheckedIn && !isEnterpriseAccount(account, usageByAccount[account.id])');
+    expect(pool).toContain('if (isEnterpriseAccount(account, usageByAccount[account.id]))');
     expect(pool).toContain('disabled={!consumerCheckinAccountCount}');
   });
 });

@@ -32,8 +32,16 @@ const BUCKET_LABEL: Record<TokBucket, string> = {
   none: '不参与',
 };
 
-function bucketLabel(bucket: string): string {
-  return BUCKET_LABEL[bucket as TokBucket] || bucket || '—';
+export function bucketLabel(bucket: string): string {
+  const key =
+    typeof bucket === 'string'
+      ? bucket
+      : typeof bucket === 'number' && Number.isFinite(bucket)
+        ? String(bucket)
+        : '';
+  return Object.prototype.hasOwnProperty.call(BUCKET_LABEL, key)
+    ? BUCKET_LABEL[key as TokBucket]
+    : key || '—';
 }
 
 function formatRatio(value?: number | null): string {
@@ -222,7 +230,7 @@ export function TokPage({ active }: TokPageProps) {
           : '没有可校准的模型';
 
   return (
-    <div id="tab-tok" className="ds-page-enter space-y-5">
+    <div id="tab-tok" role="tabpanel" aria-labelledby="nav-tab-tok" className="ds-page-enter space-y-5">
       <PageHeader
         title="分词器指纹与词表身份鉴定"
         subtitle="同一模型对同类文本的 token 密度应当稳定；词表鉴定则回答「上游到底用谁的词表理解我们发出去的东西」。两项都不改写请求内容，只在网关本地做字符计数与最小探测。"
@@ -347,7 +355,7 @@ export function TokPage({ active }: TokPageProps) {
                             : 'hover:bg-[var(--surface-2)]/50'
                         }
                       >
-                        <td className="py-2.5 px-3 ds-mono text-[var(--fg)] whitespace-nowrap">
+                        <td className="py-2.5 px-3 ds-mono text-[var(--fg)] min-w-0 break-all">
                           {row.model || '—'}
                         </td>
                         <td className="py-2.5 px-3">
@@ -554,7 +562,7 @@ export function TokPage({ active }: TokPageProps) {
                                 : 'hover:bg-[var(--surface-2)]/50'
                             }
                           >
-                            <td className="py-2.5 px-3 ds-mono text-[var(--fg)] whitespace-nowrap">
+                            <td className="py-2.5 px-3 ds-mono text-[var(--fg)] min-w-0 break-all">
                               {r.model || '—'}
                             </td>
                             <td className="py-2.5 px-3 text-[var(--fg-2)] whitespace-nowrap">
@@ -569,15 +577,15 @@ export function TokPage({ active }: TokPageProps) {
                                 {r.weight || '无法验证（上游不提供 logprobs）'}
                               </StatusBadge>
                             </td>
-                            <td className="py-2.5 px-3 align-top">
+                            <td className="py-2.5 px-3 align-top min-w-0 break-all">
                               {templateBadge(templateState(r))}
                               {tplDetail && (
-                                <div className="mt-1 ds-mono text-[10px] leading-relaxed text-[var(--fg-3)]">
+                                <div className="mt-1 ds-mono text-[10px] leading-relaxed text-[var(--fg-3)] min-w-0 break-all">
                                   {tplDetail}
                                 </div>
                               )}
                             </td>
-                            <td className="py-2.5 px-3 align-top ds-mono text-[10px] leading-relaxed text-[var(--fg-2)]">
+                            <td className="py-2.5 px-3 align-top ds-mono text-[10px] leading-relaxed text-[var(--fg-2)] min-w-0 break-all">
                               {evidence || <span className="text-[var(--fg-3)]">—</span>}
                             </td>
                           </tr>
@@ -587,7 +595,7 @@ export function TokPage({ active }: TokPageProps) {
                             <tr className="bg-[var(--surface-2)]/30">
                               <td
                                 colSpan={6}
-                                className="px-3 pb-2 pt-0 text-[11px] leading-relaxed text-[var(--fg-2)]"
+                                className="px-3 pb-2 pt-0 text-[11px] leading-relaxed text-[var(--fg-2)] min-w-0 break-all"
                               >
                                 <span className="text-[var(--fg-3)]">备注 </span>
                                 {r.note}

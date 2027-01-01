@@ -87,6 +87,11 @@ func TestDesktopDimensionsTrialBannerAndEmbeddedGenerationModel(t *testing.T) {
 }
 
 func TestGlobalCatalogPromotionDimensionThroughFetch(t *testing.T) {
+	// Keep the fixture active relative to the request time so the test does not
+	// expire as a calendar date passes.
+	now := time.Now()
+	validFrom := now.Add(-time.Hour).Format(time.RFC3339)
+	validUntil := now.Add(24 * time.Hour).Format(time.RFC3339)
 	var desktopCalled bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -102,7 +107,7 @@ func TestGlobalCatalogPromotionDimensionThroughFetch(t *testing.T) {
 					"modelPromotions": []map[string]any{{
 						"enabled": true, "kind": "discount", "priority": 100, "modelIds": []string{"kimi-k3.2-flash"},
 						"discount": map[string]any{"discountedCredits": "0x", "factor": 0},
-						"schedule": map[string]any{"validFrom": "2026-12-01T00:00:00+08:00", "validUntil": "2027-01-01T00:00:00+08:00"},
+						"schedule": map[string]any{"validFrom": validFrom, "validUntil": validUntil},
 					}},
 					"productFeaturesConfig": map[string]any{"ModelTrialBanner": map[string]any{"banners": []map[string]any{{"modelId": "hy4-preview-f", "targetModelId": "kimi-k3.2-flash"}}}},
 				}})

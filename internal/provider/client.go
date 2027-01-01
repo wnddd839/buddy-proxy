@@ -9,13 +9,16 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -23,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
 	"github.com/wnddd839/codebuddy-proxy/internal/egress"
@@ -52,12 +56,68 @@ type Client struct {
 	wire wireSettings
 	// gzipDisabled 是运行期记忆：命中上游 gzip 解析失败后自动回退明文，避免每请求吃一次 400。
 	gzipDisabled atomic.Bool
+	// protoMu/protoCounts record outbound chat response protocol observations
+	// for WireProfile canary diagnostics (no headers/credentials stored).
+	protoMu     sync.Mutex
+	protoCounts map[string]int64
 	// wireState 保存同号同轮发送时间与 prompt_cache_key 归属（进程内）。
 	wireState struct {
 		mu        sync.Mutex
 		sendTimes map[string]int64
 		steps     map[string]*wireStepEntry
 	}
+}
+
+func normalizeProtoStat(v string) string {
+	switch strings.TrimSpace(v) {
+	case "HTTP/1.0", "HTTP/1.1", "HTTP/2.0", "HTTP/3":
+		return strings.TrimSpace(v)
+	case "":
+		return "unknown"
+	default:
+		return "other"
+	}
+}
+
+func normalizeALPNStat(v string) string {
+	switch strings.TrimSpace(v) {
+	case "", "h2", "http/1.1", "h3":
+		return strings.TrimSpace(v)
+	default:
+		return "other"
+	}
+}
+
+func (c *Client) recordResponseProto(resp *http.Response) {
+	if c == nil || resp == nil {
+		return
+	}
+	key := normalizeProtoStat(resp.Proto)
+	if resp.TLS != nil {
+		if alpn := normalizeALPNStat(resp.TLS.NegotiatedProtocol); alpn != "" {
+			key += "|alpn=" + alpn
+		}
+	}
+	c.protoMu.Lock()
+	if c.protoCounts == nil {
+		c.protoCounts = make(map[string]int64)
+	}
+	c.protoCounts[key]++
+	c.protoMu.Unlock()
+}
+
+// ProtoStats returns a copy of observed outbound chat response protocols.
+func (c *Client) ProtoStats() map[string]int64 {
+	if c == nil {
+		return map[string]int64{}
+	}
+	c.protoMu.Lock()
+	defer c.protoMu.Unlock()
+	out := make(map[string]int64, len(c.protoCounts))
+	for k, v := range c.protoCounts {
+		out[k] = v
+	}
+	return out
 }
 
 // For returns the client for an account binding. Invalid bindings fail closed.
@@ -96,6 +156,7 @@ func (c *Client) For(proxyURL string) *http.Client {
 	}
 	client := *c.httpClient()
 	client.Transport = transport
+	client.CheckRedirect = rejectRedirects
 	actual, loaded := c.clients.LoadOrStore(raw, &client)
 	if loaded {
 		transport.CloseIdleConnections()
@@ -138,8 +199,9 @@ func NewClient(cfg config.Config) *Client {
 	}
 	return &Client{
 		HTTP: &http.Client{
-			Timeout:   0,
-			Transport: transport,
+			Timeout:       0,
+			Transport:     transport,
+			CheckRedirect: rejectRedirects,
 		},
 		FailureDumpDir:             cfg.FailureDumpDir,
 		base:                       transport,
@@ -149,6 +211,12 @@ func NewClient(cfg config.Config) *Client {
 		StallTimeoutAfterFirstByte: cfg.StallTimeoutAfterFirstByte,
 		wire:                       wireSettingsFromConfig(cfg, time.Now().UnixMilli()),
 	}
+}
+
+// rejectRedirects prevents authenticated upstream requests from following 3xx
+// responses (which could leak bearer/refresh/enterprise headers to another host).
+func rejectRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 const (
@@ -258,6 +326,9 @@ type ChatOptions struct {
 	TenantID            string
 	DepartmentFullName  string
 	ExtraHeaders        map[string]string
+	// TrustedExtraHeaders 仅由进程内受信任调用方（如模型目录身份模拟）设置，
+	// 用于覆盖 UA/X-IDE-* 等受保护头；不来自账号/导入/网络，仍做 CRLF 校验。
+	TrustedExtraHeaders map[string]string
 	OnDelta             func(string)
 	OnThinkingDelta     func(string)
 	OnEvent             func(Event)
@@ -476,12 +547,206 @@ func NormalizeBaseURL(value string) string {
 	return strings.TrimRight(strings.TrimSpace(value), "/")
 }
 
+// MaxErrorBytes caps upstream error text echoed to clients, pooled LastError
+// and logs. Upstreams can return arbitrary PII or multi-megabyte error bodies;
+// keep only a bounded, redacted diagnostic string.
+const MaxErrorBytes = 4096
+
+const maxErrorBodyBytes = 64 << 10
+
+// Leave room for the provider error envelope (status/region/model suffix) so
+// the final ChatError stays within MaxErrorBytes.
+const maxErrorPayloadBytes = MaxErrorBytes - 512
+
+// Allowed upstream hosts. Both exact hosts and subdomains are accepted, but
+// only over HTTPS with no userinfo/query/fragment/non-default port.
+func isAllowedUpstreamHost(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" || host == "localhost" || net.ParseIP(strings.Trim(host, "[]")) != nil {
+		return false
+	}
+	if host == "copilot.tencent.com" {
+		return true
+	}
+	for _, suffix := range []string{"codebuddy.cn", "workbuddy.cn", "tencentbuddy.com", "codebuddy.ai", "workbuddy.ai", "codebuddy.com", "workbuddy.com"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+var allowInsecureTestEndpoints atomic.Bool
+
+// SetAllowInsecureTestEndpointsForTests permits http/loopback account
+// endpoints in httptest-based unit tests. It is a no-op outside a test binary
+// (flag "test.v" is not registered in production), so production remains
+// fail-closed against arbitrary/loopback hosts.
+func SetAllowInsecureTestEndpointsForTests(allow bool) {
+	if flag.Lookup("test.v") == nil {
+		return
+	}
+	allowInsecureTestEndpoints.Store(allow)
+}
+
+func insecureTestEndpointAllowed() bool {
+	return allowInsecureTestEndpoints.Load() && flag.Lookup("test.v") != nil
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+func upstreamHostRegion(host string) string {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "copilot.tencent.com" {
+		return "domestic"
+	}
+	for _, suffix := range []string{"codebuddy.cn", "workbuddy.cn", "tencentbuddy.com"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return "domestic"
+		}
+	}
+	for _, suffix := range []string{"codebuddy.ai", "workbuddy.ai", "codebuddy.com", "workbuddy.com"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return "global"
+		}
+	}
+	return ""
+}
+
+func parseAllowedHTTPSURL(raw string) (*url.URL, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 2048 || strings.ContainsAny(raw, "\r\n\t ") {
+		return nil, false
+	}
+	if insecureTestEndpointAllowed() {
+		if u, err := url.Parse(raw); err == nil && u.Opaque == "" && u.User == nil && u.Fragment == "" && u.RawQuery == "" && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) && isLoopbackHost(u.Hostname()) {
+			return u, true
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery || !strings.EqualFold(u.Scheme, "https") {
+		return nil, false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" || net.ParseIP(strings.Trim(host, "[]")) != nil || !isAllowedUpstreamHost(host) {
+		return nil, false
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return nil, false
+	}
+	return u, true
+}
+
+// AllowedUpstreamURL reports whether raw is an HTTPS URL on an allowlisted
+// official upstream host. It is exported for OAuth/import/gateway validation.
+func AllowedUpstreamURL(raw string) bool {
+	_, ok := parseAllowedHTTPSURL(raw)
+	return ok
+}
+
+func hostMatchesProduct(host, product string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if insecureTestEndpointAllowed() && isLoopbackHost(host) {
+		return true
+	}
+	isWorkBuddyHost := func(h string) bool {
+		return h == "workbuddy.cn" || strings.HasSuffix(h, ".workbuddy.cn") ||
+			h == "workbuddy.ai" || strings.HasSuffix(h, ".workbuddy.ai") ||
+			h == "workbuddy.com" || strings.HasSuffix(h, ".workbuddy.com")
+	}
+	if config.NormalizeProduct(product) == "workbuddy" {
+		return isWorkBuddyHost(host)
+	}
+	return !isWorkBuddyHost(host)
+}
+
+// SanitizeBaseURL validates an account BaseURL against the official host
+// allowlist, HTTPS, region and product rules. Invalid values return "" so
+// callers fall back to the official default instead of leaking credentials.
+func SanitizeBaseURL(raw, site, product string) string {
+	u, ok := parseAllowedHTTPSURL(raw)
+	if !ok {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if insecureTestEndpointAllowed() && isLoopbackHost(host) {
+		return strings.TrimRight(strings.TrimSpace(raw), "/")
+	}
+	if siteOpt := config.OptionalSite(site); siteOpt != "" && upstreamHostRegion(host) != siteOpt {
+		return ""
+	}
+	if strings.TrimSpace(product) != "" && !hostMatchesProduct(host, product) {
+		return ""
+	}
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+// SanitizeAPIEndpoint validates an account APIEndpoint against the same
+// allowlist/region/product rules. Invalid values return "".
+func SanitizeAPIEndpoint(raw, site, product string) string {
+	u, ok := parseAllowedHTTPSURL(raw)
+	if !ok {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if insecureTestEndpointAllowed() && isLoopbackHost(host) {
+		return strings.TrimRight(strings.TrimSpace(raw), "/")
+	}
+	if siteOpt := config.OptionalSite(site); siteOpt != "" && upstreamHostRegion(host) != siteOpt {
+		return ""
+	}
+	if strings.TrimSpace(product) != "" && !hostMatchesProduct(host, product) {
+		return ""
+	}
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+// SanitizeDomain validates an account Domain/X-Domain value. Bare hostnames
+// are accepted only when they are official allowlisted hosts.
+func SanitizeDomain(raw, site string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, ok := parseAllowedHTTPSURL(raw)
+	if !ok {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if siteOpt := config.OptionalSite(site); siteOpt != "" && upstreamHostRegion(host) != siteOpt {
+		return ""
+	}
+	return host
+}
+
 func IsDomestic(site, internetEnvironment, baseURL string) bool {
 	site = config.NormalizeSite(site)
 	env := strings.ToLower(strings.TrimSpace(internetEnvironment))
-	host := strings.ToLower(baseURL)
-	return site == "domestic" || env == "domestic" || env == "cn" || env == "china" || env == "internal" ||
-		strings.Contains(host, "codebuddy.cn") || strings.Contains(host, "workbuddy.cn") || strings.Contains(host, "copilot.tencent.com")
+	if site == "domestic" || env == "domestic" || env == "cn" || env == "china" || env == "internal" {
+		return true
+	}
+	raw := strings.TrimSpace(baseURL)
+	if raw == "" {
+		return false
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	host := ""
+	if u, err := url.Parse(raw); err == nil {
+		host = u.Hostname()
+	}
+	return upstreamHostRegion(host) == "domestic"
 }
 
 // RegionOf 返回 protocol_direct 路由用的 "domestic" 或 "global"。
@@ -510,8 +775,16 @@ func ResolveProtocolDirectBaseURL(opts ChatOptions) string {
 		return "https://www.workbuddy.ai"
 	}
 	configured := NormalizeBaseURL(opts.BaseURL)
-	if configured != "" && !IsDomestic("", "", configured) {
-		return configured
+	if configured != "" {
+		if u, ok := parseAllowedHTTPSURL(configured); ok {
+			host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+			if insecureTestEndpointAllowed() && isLoopbackHost(host) {
+				return configured
+			}
+			if upstreamHostRegion(host) == "global" {
+				return configured
+			}
+		}
 	}
 	return "https://www.codebuddy.ai"
 }
@@ -521,26 +794,27 @@ func AlignAPIEndpoint(product, endpoint string) string {
 	if endpoint == "" {
 		return ""
 	}
-	lower := strings.ToLower(endpoint)
-	if config.NormalizeProduct(product) == "workbuddy" {
-		if strings.Contains(lower, "workbuddy") {
-			return endpoint
-		}
+	u, ok := parseAllowedHTTPSURL(endpoint)
+	if !ok {
 		return ""
 	}
-	if strings.Contains(lower, "workbuddy") {
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if !hostMatchesProduct(host, product) {
 		return ""
 	}
 	return endpoint
 }
 
 func endpointMatchesRegion(endpoint, region string) bool {
-	lower := strings.ToLower(endpoint)
-	domestic := strings.Contains(lower, "copilot.tencent.com") || strings.Contains(lower, "codebuddy.cn") || strings.Contains(lower, "workbuddy.cn")
-	if region == "domestic" {
-		return domestic
+	u, ok := parseAllowedHTTPSURL(endpoint)
+	if !ok {
+		return false
 	}
-	return !domestic && endpoint != ""
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if insecureTestEndpointAllowed() && isLoopbackHost(host) {
+		return true
+	}
+	return upstreamHostRegion(host) == region
 }
 
 func ResolveProtocolDirectEndpoint(opts ChatOptions) string {
@@ -845,8 +1119,55 @@ func randomUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", buf[0:4], buf[4:6], buf[6:8], buf[8:10], buf[10:16])
 }
 
+func validHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c)) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validHeaderValue(value string) bool {
+	for _, r := range value {
+		if r == '\t' {
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func filterValidExtraHeaders(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return in
+	}
+	out := make(map[string]string, len(in))
+	for _, k := range sortedExtraHeaderKeys(in) {
+		v := in[k]
+		key := strings.TrimSpace(k)
+		if key == "" || strings.TrimSpace(v) == "" || !validHeaderName(key) || !validHeaderValue(v) {
+			continue
+		}
+		out[key] = v
+	}
+	return out
+}
+
+func legacyExtraHeaderAllowed(key, value string) bool {
+	return outboundExtraHeaderAllowed(key, value, false)
+}
+
 func (c *Client) BuildProtocolDirectHeaders(opts ChatOptions) (http.Header, RequestTrace) {
 	if c.effectiveWireProfile(opts) == config.WireProfileWorkBuddyCLI {
+		opts.ExtraHeaders = filterValidExtraHeaders(opts.ExtraHeaders)
 		ids := c.resolveWireIDs(opts, time.Now())
 		return c.buildWorkBuddyCLIHeaders(opts, ids)
 	}
@@ -899,11 +1220,21 @@ func (c *Client) BuildProtocolDirectHeaders(opts ChatOptions) (http.Header, Requ
 	if token := strings.TrimSpace(opts.BearerToken); token != "" {
 		headers.Set("Authorization", "Bearer "+token)
 	}
-	for k, v := range opts.ExtraHeaders {
-		if strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
+	for _, k := range sortedExtraHeaderKeys(opts.ExtraHeaders) {
+		v := opts.ExtraHeaders[k]
+		key := strings.TrimSpace(k)
+		if key == "" || strings.TrimSpace(v) == "" || !legacyExtraHeaderAllowed(key, v) {
 			continue
 		}
-		headers.Set(k, v)
+		headers.Set(key, v)
+	}
+	for _, k := range sortedExtraHeaderKeys(opts.TrustedExtraHeaders) {
+		v := opts.TrustedExtraHeaders[k]
+		key := strings.TrimSpace(k)
+		if key == "" || strings.TrimSpace(v) == "" || !outboundExtraHeaderAllowed(key, v, true) {
+			continue
+		}
+		headers.Set(key, v)
 	}
 	return headers, trace
 }
@@ -1146,6 +1477,18 @@ func messageContentEmpty(content any) bool {
 	case string:
 		return strings.TrimSpace(v) == ""
 	default:
+		if asAnySlice(v) != nil {
+			// 数组内容经 normalizeContent 归一化：纯空白 text 块会塌缩为
+			// 空白字符串；含图片等结构化块时仍保留非空数组。
+			switch norm := normalizeContent(v).(type) {
+			case string:
+				return strings.TrimSpace(norm) == ""
+			case []any:
+				return len(norm) == 0
+			default:
+				return false
+			}
+		}
 		return false
 	}
 }
@@ -1234,6 +1577,9 @@ func flattenContent(content any) any {
 
 func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error) {
 	started := time.Now()
+	if len(opts.ExtraHeaders) > 0 {
+		opts.ExtraHeaders = filterValidExtraHeaders(opts.ExtraHeaders)
+	}
 	model := strings.TrimSpace(opts.Model)
 	if model == "" {
 		model = "auto"
@@ -1346,6 +1692,11 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 			if strings.TrimSpace(k) == "" {
 				continue
 			}
+			// prompt_cache_key 只允许由 workbuddy-cli 的显式策略按账号隔离派生；
+			// 客户端原始字段默认不透传（防止 ExtraFields 绕过默认策略）。
+			if strings.EqualFold(strings.TrimSpace(k), "prompt_cache_key") {
+				continue
+			}
 			if _, exists := body[k]; !exists {
 				body[k] = v
 			}
@@ -1366,6 +1717,9 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 	endpoint := ResolveProtocolDirectEndpoint(opts)
 	domain := ResolveProtocolDirectDomain(opts)
 	region := RegionOf(opts)
+	if !AllowedUpstreamURL(endpoint) {
+		return Result{}, fmt.Errorf("CodeBuddy chat completion blocked: endpoint is not an allowed upstream URL")
+	}
 
 	if opts.IOReport != nil {
 		effort, _ := body["reasoning_effort"].(string)
@@ -1392,7 +1746,7 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 	}
 	useGzip := false
 	wirePayload := payload
-	if wireProfile == config.WireProfileWorkBuddyCLI && len(payload) > 0 && !c.wire.gzipDisabled && !c.gzipDisabled.Load() {
+	if wireProfile == config.WireProfileWorkBuddyCLI && len(payload) > 0 && !c.wire.gzipDisabled && !c.gzipDisabledAt(started.UnixMilli()) {
 		if compressed, gzErr := gzipCompress(payload); gzErr == nil {
 			wirePayload = compressed
 			useGzip = true
@@ -1407,11 +1761,11 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 	var preReadBody []byte
 	preRead := false
 	if useGzip && (resp.StatusCode == http.StatusUnsupportedMediaType || resp.StatusCode == http.StatusBadRequest) {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		_ = resp.Body.Close()
 		if isGzipParseFailure(resp.StatusCode, raw) {
-			// 记住开关，后续请求直接走明文；仅重试一次。
-			c.gzipDisabled.Store(true)
+			// 记住开关，后续请求直接走明文；仅重试一次。禁用时间点用于冷却到期判断。
+			c.markGzipDisabled(time.Now().UnixMilli())
 			if logger := c.Log; logger != nil {
 				logger.Warn("workbuddy upstream rejected gzip body; retrying plaintext", "status", resp.StatusCode, "endpoint", endpoint)
 			}
@@ -1424,19 +1778,22 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 			preRead = true
 		}
 	}
+	// Record only the final response protocol (gzip fallback retries are not
+	// double-counted) for WireProfile canary diagnostics.
+	c.recordResponseProto(resp)
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw := preReadBody
 		if !preRead {
-			raw, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			raw, _ = io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		}
 		msg := extractErrorMessage(raw, resp.StatusCode)
 		c.logUpstreamFailure(msg, resp.StatusCode, body, opts, endpoint, domain, region, model)
 		return Result{}, &ChatError{
 			Status:     resp.StatusCode,
 			RetryAfter: resp.Header.Get("Retry-After"),
-			Msg:        fmt.Sprintf("CodeBuddy chat completion failed with %d: %s [region=%s site=%s endpoint=%s domain=%s model=%s]", resp.StatusCode, msg, region, config.NormalizeSite(opts.Site), endpoint, domain, model),
+			Msg:        SanitizeErrorText(fmt.Sprintf("CodeBuddy chat completion failed with %d: %s [region=%s site=%s endpoint=%s domain=%s model=%s]", resp.StatusCode, msg, region, config.NormalizeSite(opts.Site), endpoint, domain, model), MaxErrorBytes),
 		}
 	}
 
@@ -1445,8 +1802,9 @@ func (c *Client) Complete(ctx context.Context, opts ChatOptions) (Result, error)
 		return result, err
 	}
 	if len(result.Turn.Errors) > 0 {
-		c.logUpstreamFailure(result.Turn.Errors[0], resp.StatusCode, body, opts, endpoint, domain, region, model)
-		return result, fmt.Errorf("%s", result.Turn.Errors[0])
+		msg := SanitizeErrorText(result.Turn.Errors[0], MaxErrorBytes)
+		c.logUpstreamFailure(msg, resp.StatusCode, body, opts, endpoint, domain, region, model)
+		return result, fmt.Errorf("%s", msg)
 	}
 	if result.Turn.Delivered && result.Turn.truncatedTools {
 		return result, fmt.Errorf("CodeBuddy upstream truncated tool call arguments")
@@ -1493,12 +1851,12 @@ func (c *Client) logUpstreamFailure(upstreamMsg string, status int, body map[str
 	}
 	fields := []any{
 		"status", status,
-		"upstreamMessage", strutil.Truncate(upstreamMsg, 300),
+		"upstreamMessage", strutil.Truncate(SanitizeErrorText(upstreamMsg, MaxErrorBytes), 300),
 		"region", region,
 		"site", config.NormalizeSite(opts.Site),
 		"endpoint", endpoint,
 		"domain", domain,
-		"model", model,
+		"model", RedactSensitiveErrorText(model),
 		"request", DescribeUpstreamBody(body),
 	}
 	// 上游 4xx 常常只回一句「invalid function call parameters」，而默认日志
@@ -1523,7 +1881,7 @@ func DescribeUpstreamBody(body map[string]any) map[string]any {
 	if len(body) == 0 {
 		return fp
 	}
-	fp["model"] = fmt.Sprint(body["model"])
+	fp["model"] = RedactSensitiveErrorText(fmt.Sprint(body["model"]))
 	if v, ok := body["temperature"]; ok && v != nil {
 		fp["temperature"] = fmt.Sprint(v)
 	}
@@ -2120,7 +2478,7 @@ func (a *accumulator) push(event Event) {
 			frag.Input[k] = v
 		}
 	case "upstream_error":
-		a.errors = append(a.errors, strutil.First(event.Message, "upstream error"))
+		a.errors = append(a.errors, SanitizeErrorText(strutil.First(event.Message, "upstream error"), MaxErrorBytes))
 		a.stopReason = "error"
 	case "turn_ended":
 		if event.StopReason != "" {
@@ -2447,6 +2805,330 @@ func ParseCreditMultiplier(raw string) (float64, bool) {
 	return modelprice.ParseCredits(raw)
 }
 
+var (
+	// 邮箱支持带引号 local、全角 ASCII、punycode/单标签/中文句号域名与
+	// IP literal（user@[192.0.2.1]）。
+	emailRedactRe  = regexp.MustCompile(`(?:"[^"\r\n]{1,64}"|[\p{L}\p{N}A-Za-z0-9Ａ-Ｚａ-ｚ０-９][\p{L}\p{N}A-Za-z0-9Ａ-Ｚａ-ｚ０-９._%+\-＿－＋％．!#$&'*/=?^_\x60{|}~]*)[@＠](?:\[[0-9A-Za-z:. \t]{3,64}\]|(?:[A-Za-z0-9Ａ-Ｚａ-ｚ０-９\p{L}\p{N}](?:[A-Za-z0-9Ａ-Ｚａ-ｚ０-９\p{L}\p{N}\-－]*[A-Za-z0-9Ａ-Ｚａ-ｚ０-９\p{L}\p{N}])?[.．。])*[A-Za-z0-9Ａ-Ｚａ-ｚ０-９\p{L}\p{N}](?:[A-Za-z0-9Ａ-Ｚａ-ｚ０-９\p{L}\p{N}\-－]*[A-Za-z0-9Ａ-Ｚａ-ｚ０-９\p{L}\p{N}])?)`)
+	idCardRedactRe = regexp.MustCompile(`\b[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx]\b`)
+	bearerJWTRe    = regexp.MustCompile(`(?i)\bBearer[ \t]+[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?`)
+	labeledPIIRe   = regexp.MustCompile(`(?i)((?:uin|owner_?uin|user[-_]?id|userid|uid|enterprise[-_]?id|tenant[-_]?id|department[-_]?info|department[-_]?full[-_]?name|display[-_]?name|real[-_]?name|staff[-_]?id|employee[-_]?id|mobile|phone|email|refresh[-_]?token|access[-_]?token)\b["']?\s*[:=]\s*)("[^"]*"|'[^']*'|\[redacted(?:-[A-Za-z]+)?\]|[^\s,;}\]&]+)`)
+)
+
+// isRedactedPlaceholder 判断捕获值是否已是脱敏占位符（可带引号），避免
+// 二次处理把 "[redacted-email]" 截断成 "[redacted]]"。
+func isRedactedPlaceholder(value string) bool {
+	v := strings.TrimSpace(value)
+	if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+		v = v[1 : len(v)-1]
+	}
+	return strings.HasPrefix(v, "[redacted") && strings.HasSuffix(v, "]")
+}
+
+func redactLabeledPII(text string) string {
+	locs := labeledPIIRe.FindAllStringSubmatchIndex(text, -1)
+	if len(locs) == 0 {
+		return text
+	}
+	var b strings.Builder
+	last := 0
+	for _, loc := range locs {
+		start, end := loc[0], loc[1]
+		if start < last {
+			continue
+		}
+		if len(loc) >= 6 && loc[4] >= 0 && isRedactedPlaceholder(text[loc[4]:loc[5]]) {
+			continue
+		}
+		b.WriteString(text[last:start])
+		if len(loc) >= 4 && loc[2] >= 0 {
+			b.WriteString(text[loc[2]:loc[3]])
+		}
+		b.WriteString("[redacted]")
+		last = end
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
+func isDigitRune(r rune) bool {
+	return (r >= '0' && r <= '9') || (r >= '０' && r <= '９')
+}
+
+func redactPhoneNumbers(text string) string {
+	type span struct{ start, end int }
+	var spans []span
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		_, isDigit := providerPhoneDigit(r)
+		isPlus := r == '+' || r == '＋'
+		if !isDigit && !isPlus {
+			i += size
+			continue
+		}
+		if i > 0 {
+			pr, _ := utf8.DecodeLastRuneInString(text[:i])
+			if _, pd := providerPhoneDigit(pr); pd {
+				i += size
+				continue
+			}
+		}
+		var digits [16]byte
+		n := 0
+		var groups [10]int
+		groupCount, groupLen, sepCount := 0, 0, 0
+		dotOnly := true
+		j := i
+		if isPlus {
+			j += size
+		}
+		lastDigitEnd := j
+		for j < len(text) {
+			rr, ss := utf8.DecodeRuneInString(text[j:])
+			if dd, ok := providerPhoneDigit(rr); ok {
+				if n < len(digits) {
+					digits[n] = dd
+					n++
+				}
+				groupLen++
+				j += ss
+				lastDigitEnd = j
+				continue
+			}
+			if isProviderPhoneSeparator(rr) {
+				if rr != '.' {
+					dotOnly = false
+				}
+				if groupLen > 0 {
+					if groupCount < len(groups) {
+						groups[groupCount] = groupLen
+					}
+					groupCount++
+					groupLen = 0
+					sepCount++
+				}
+				j += ss
+				continue
+			}
+			break
+		}
+		if groupLen > 0 {
+			if groupCount < len(groups) {
+				groups[groupCount] = groupLen
+			}
+			groupCount++
+		}
+		if n > 0 && providerPhoneDigitsMatch(digits[:n], isPlus) {
+			groupSlice := groups[:groupCount]
+			if groupCount > len(groups) {
+				groupSlice = groups[:len(groups)]
+			}
+			validDots := !dotOnly || sepCount == 0 || isPlus || providerDottedPhoneGrouping(groupSlice, n)
+			if validDots && lastDigitEnd > i {
+				spans = append(spans, span{i, lastDigitEnd})
+			}
+		}
+		if j <= i {
+			j = i + size
+		}
+		i = j
+	}
+	if len(spans) == 0 {
+		return text
+	}
+	var b strings.Builder
+	last := 0
+	for _, loc := range spans {
+		start, end := loc.start, loc.end
+		if start < last {
+			continue
+		}
+		b.WriteString(text[last:start])
+		b.WriteString("[redacted-phone]")
+		last = end
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
+func providerPhoneDigit(r rune) (byte, bool) {
+	if r >= '0' && r <= '9' {
+		return byte(r), true
+	}
+	if r >= 0xFF10 && r <= 0xFF19 {
+		return byte('0' + (r - 0xFF10)), true
+	}
+	return 0, false
+}
+
+func isProviderPhoneSeparator(r rune) bool {
+	switch r {
+	case ' ', '\t', '-', '(', ')', '.', '/', '_', ':', '·', 0x3002:
+		return true
+	case 0x00A0, 0x3000, 0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0xFE58, 0xFE63, 0x2E3A:
+		return true
+	case 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF:
+		return true
+	}
+	return false
+}
+
+func providerPhoneDigitsMatch(digits []byte, hasPlus bool) bool {
+	n := len(digits)
+	if n == 0 {
+		return false
+	}
+	cn := func(d []byte) bool {
+		return len(d) == 11 && d[0] == '1' && d[1] >= '3' && d[1] <= '9'
+	}
+	if n == 11 && digits[0] == '1' && digits[1] >= '3' && digits[1] <= '9' {
+		return true
+	}
+	if n == 12 && digits[0] == '0' && cn(digits[1:]) {
+		return true
+	}
+	if n == 13 && digits[0] == '8' && digits[1] == '6' && cn(digits[2:]) {
+		return true
+	}
+	if n == 15 && digits[0] == '0' && digits[1] == '0' && digits[2] == '8' && digits[3] == '6' && cn(digits[4:]) {
+		return true
+	}
+	return hasPlus && n >= 8 && n <= 15
+}
+
+func providerDottedPhoneGrouping(groups []int, total int) bool {
+	if len(groups) < 3 {
+		return false
+	}
+	switch total {
+	case 11:
+		return len(groups) == 3 && groups[0] == 3 && groups[1] == 4 && groups[2] == 4
+	case 12:
+		return len(groups) == 3 && groups[0] == 4 && groups[1] == 4 && groups[2] == 4
+	case 13:
+		return (len(groups) == 4 && groups[0] == 2 && groups[1] == 3 && groups[2] == 4 && groups[3] == 4) ||
+			(len(groups) == 3 && groups[0] == 5 && groups[1] == 4 && groups[2] == 4)
+	case 15:
+		return (len(groups) == 4 && groups[0] == 4 && groups[1] == 3 && groups[2] == 4 && groups[3] == 4) ||
+			(len(groups) == 3 && groups[0] == 7 && groups[1] == 4 && groups[2] == 4)
+	}
+	return false
+}
+
+// RedactSensitiveErrorText removes common PII shapes (emails, mobile phone
+// numbers, Chinese ID numbers, uin/enterprise identifiers and token fields)
+// from upstream error text before it is echoed or logged.
+func RedactSensitiveErrorText(text string) string {
+	if text == "" {
+		return text
+	}
+	text = emailRedactRe.ReplaceAllString(text, "[redacted-email]")
+	text = redactPhoneNumbers(text)
+	text = idCardRedactRe.ReplaceAllString(text, "[redacted-id]")
+	text = bearerJWTRe.ReplaceAllString(text, "Bearer [redacted-jwt]")
+	text = redactBareJWTs(text)
+	text = redactLabeledPII(text)
+	return text
+}
+
+func isBareJWTChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+// looksLikeBareJWT recognizes 2- or 3-segment base64url tokens without
+// relying on the "eyJ" prefix while rejecting dotted versions, hostnames,
+// model ids and numeric-only runs.
+func looksLikeBareJWT(token string) bool {
+	if len(token) < 8 || len(token) > 4096 {
+		return false
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 || len(parts) > 5 {
+		return false
+	}
+	longCount := 0
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		if len(p) < 4 {
+			continue
+		}
+		longCount++
+		hasDigit, hasLetter, hasUpper := false, false, false
+		for i := 0; i < len(p); i++ {
+			c := p[i]
+			if c >= '0' && c <= '9' {
+				hasDigit = true
+			} else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+				hasLetter = true
+				if c >= 'A' && c <= 'Z' {
+					hasUpper = true
+				}
+			}
+		}
+		if !hasLetter || (!hasDigit && !hasUpper) {
+			return false
+		}
+	}
+	if longCount >= 2 {
+		return true
+	}
+	return len(parts) >= 3 && longCount == 1
+}
+
+func redactBareJWTs(text string) string {
+	var spans [][2]int
+	for i := 0; i < len(text); {
+		if !isBareJWTChar(text[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < len(text) && isBareJWTChar(text[i]) {
+			i++
+		}
+		if looksLikeBareJWT(text[start:i]) {
+			spans = append(spans, [2]int{start, i})
+		}
+	}
+	if len(spans) == 0 {
+		return text
+	}
+	var b strings.Builder
+	last := 0
+	for _, loc := range spans {
+		if loc[0] < last {
+			continue
+		}
+		b.WriteString(text[last:loc[0]])
+		b.WriteString("[redacted-jwt]")
+		last = loc[1]
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	i := maxBytes
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
+}
+
+// SanitizeErrorText redacts PII and caps text to maxBytes (4 KiB by default).
+func SanitizeErrorText(text string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = MaxErrorBytes
+	}
+	text = RedactSensitiveErrorText(strings.TrimSpace(text))
+	text = truncateUTF8Bytes(text, maxBytes)
+	return strings.TrimSpace(text)
+}
+
 func extractErrorMessage(raw []byte, status int) string {
 	text := strings.TrimSpace(string(raw))
 	if text == "" {
@@ -2454,10 +3136,7 @@ func extractErrorMessage(raw []byte, status int) string {
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		if len(text) > 400 {
-			return text[:400]
-		}
-		return text
+		return SanitizeErrorText(text, 400)
 	}
 	if errObj, ok := payload["error"].(map[string]any); ok {
 		msg := strings.TrimSpace(fmt.Sprint(errObj["message"]))
@@ -2469,20 +3148,17 @@ func extractErrorMessage(raw []byte, status int) string {
 			code = ""
 		}
 		if msg != "" && code != "" && !strings.Contains(msg, code) {
-			return fmt.Sprintf("%s (code %s)", msg, code)
+			return SanitizeErrorText(fmt.Sprintf("%s (code %s)", msg, code), maxErrorPayloadBytes)
 		}
-		return strutil.First(msg, code, text)
+		return SanitizeErrorText(strutil.First(msg, code, text), maxErrorPayloadBytes)
 	}
 	if msg := strutil.First(fmt.Sprint(payload["message"]), fmt.Sprint(payload["msg"]), fmt.Sprint(payload["error"])); msg != "" && msg != "<nil>" {
 		if code, ok := payload["code"]; ok {
-			return fmt.Sprintf("%s (code %v)", msg, code)
+			return SanitizeErrorText(fmt.Sprintf("%s (code %v)", msg, code), maxErrorPayloadBytes)
 		}
-		return msg
+		return SanitizeErrorText(msg, maxErrorPayloadBytes)
 	}
-	if len(text) > 400 {
-		return text[:400]
-	}
-	return text
+	return SanitizeErrorText(text, maxErrorPayloadBytes)
 }
 
 func unwrap(value any) any {

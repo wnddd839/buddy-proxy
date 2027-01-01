@@ -1,6 +1,55 @@
-import React, { useId } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 import { X } from 'lucide-react';
 import { useDialogFocus } from './useDialogFocus';
+
+/**
+ * Modal 打开时把背景（祖先链上的所有兄弟节点）标记 aria-hidden + inert，
+ * 关闭时精确还原原值。必须在 useDialogFocus 之前调用，确保 cleanup 先解除 inert、
+ * 焦点恢复再回到触发元素。
+ */
+function useModalBackgroundInert(
+  open: boolean,
+  modalRef: React.RefObject<HTMLDivElement | null>,
+) {
+  useEffect(() => {
+    if (!open) return;
+    const modal = modalRef.current;
+    const body = modal?.ownerDocument?.body;
+    if (!modal || !body) return;
+    const touched: Array<{ el: Element; ariaHidden: string | null; hadInert: boolean }> = [];
+    const mark = (el: Element) => {
+      if (el === modal || el.contains(modal) || modal.contains(el)) return;
+      if (touched.some((t) => t.el === el)) return;
+      touched.push({
+        el,
+        ariaHidden: el.getAttribute('aria-hidden'),
+        hadInert: el.hasAttribute('inert'),
+      });
+      el.setAttribute('aria-hidden', 'true');
+      el.setAttribute('inert', '');
+      if ('inert' in el) (el as HTMLElement).inert = true;
+    };
+    let node: Element | null = modal;
+    while (node && node !== body) {
+      const parent: Element | null = node.parentElement;
+      if (!parent) break;
+      for (const sibling of Array.from(parent.children) as Element[]) {
+        if (sibling !== node) mark(sibling);
+      }
+      node = parent;
+    }
+    return () => {
+      for (const t of touched) {
+        if (t.ariaHidden == null) t.el.removeAttribute('aria-hidden');
+        else t.el.setAttribute('aria-hidden', t.ariaHidden);
+        if (!t.hadInert) {
+          t.el.removeAttribute('inert');
+          if ('inert' in t.el) (t.el as HTMLElement).inert = false;
+        }
+      }
+    };
+  }, [open, modalRef]);
+}
 
 interface ModalProps {
   open: boolean;
@@ -26,6 +75,8 @@ export function Modal({
   const autoTitleId = useId();
   const resolvedTitleId = titleId || `modal-title-${autoTitleId}`;
   const resolvedDescId = subtitle ? `modal-subtitle-${autoTitleId}` : undefined;
+  const rootRef = useRef<HTMLDivElement>(null);
+  useModalBackgroundInert(open, rootRef);
   const dialogRef = useDialogFocus(open, onClose);
 
   if (!open) return null;
@@ -33,6 +84,7 @@ export function Modal({
   return (
     <div
       id={id}
+      ref={rootRef}
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-[2px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();

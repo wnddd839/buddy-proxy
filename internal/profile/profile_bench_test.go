@@ -37,11 +37,38 @@ func BenchmarkProfileParse20(b *testing.B) {
 	}
 }
 
+// BenchmarkProfileParse64WithPrior mirrors the reported worst case: a 64-row
+// /v2/plugin/accounts response parsed against a cached 64-identity profile.
+func BenchmarkProfileParse64WithPrior(b *testing.B) {
+	var rows []string
+	for i := 0; i < 64; i++ {
+		rows = append(rows, fmt.Sprintf(`{"uid":"u-1","nickname":"nick-%d","type":"enterprise","enterpriseId":"ent-%d","enterpriseName":"Example Enterprise","departmentFullName":"Engineering / Platform","idp":"wecom","sso":{"domain":"sso.example.com"},"lastLogin":1730000000000,"phoneNumber":"13800130000","email":"alice@example.com","wechatOpenId":"wx","mpOpenId":"mp","uin":99887766,"uniqueUserId":"uniq"}`, i, i%3))
+	}
+	body := []byte(`{"code":0,"data":{"accounts":[` + strings.Join(rows, ",") + `]}}`)
+	prior := benchProfileX(64)
+	req := FetchRequest{Prior: &prior, Now: func() time.Time { return time.Unix(1730000000, 0) }}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	for i := 0; i < b.N; i++ {
+		if _, err := Parse(body, req, true); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkProfileMerge100(b *testing.B) {
 	old := benchProfileX(100)
 	fresh := benchProfileX(100)
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		_ = MergeProfiles(&old, fresh)
+	}
+}
+
+func BenchmarkProfileNormalize100(b *testing.B) {
+	p := benchProfileX(100)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = Normalize(&p)
 	}
 }

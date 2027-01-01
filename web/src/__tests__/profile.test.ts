@@ -112,7 +112,11 @@ describe('用户画像映射与未知状态', () => {
   it('OneID 当前身份仅在明确布尔值时下结论', () => {
     expect(currentOneIdLabel({ isCurrentOneIdEnterprise: true })).toBe('企业 OneID');
     expect(currentOneIdLabel({ isCurrentOneIdPersonal: true })).toBe('个人 OneID');
-    expect(currentOneIdLabel({ isCurrentOneIdEnterprise: false })).toBe('非 OneID');
+    expect(currentOneIdLabel({ isCurrentOneIdEnterprise: false })).toBe('未知');
+    expect(currentOneIdLabel({ isCurrentOneIdPersonal: false })).toBe('未知');
+    expect(
+      currentOneIdLabel({ isCurrentOneIdEnterprise: false, isCurrentOneIdPersonal: false }),
+    ).toBe('非 OneID');
     expect(currentOneIdLabel({})).toBe('未知');
     expect(currentOneIdLabel(null)).toBe('未知');
   });
@@ -257,13 +261,15 @@ describe('用户画像脱敏与隐私', () => {
     expect(maskedText(0)).toBe('未提供');
   });
 
-  it('显示名优先 account.label，其次 profile.nickname、preferredName、账号昵称', () => {
+  it('显示名优先 account.label，其次 profile.preferredName、nickname、账号昵称', () => {
     expect(
       profileDisplayName({ nickname: '资料昵称', preferredName: '首选名' }, '账号备注', '账号昵称'),
     ).toBe('账号备注');
     expect(profileDisplayName({ nickname: '资料昵称', preferredName: '首选名' }, '', '账号昵称')).toBe(
-      '资料昵称',
+      '首选名',
     );
+    expect(profileDisplayName({ preferredName: '' }, '', '账号昵称')).toBe('账号昵称');
+    expect(profileDisplayName({ nickname: '资料昵称' }, '', '账号昵称')).toBe('资料昵称');
     expect(profileDisplayName({ preferredName: '首选名' }, '', '账号昵称')).toBe('首选名');
     expect(profileDisplayName({}, '', '账号昵称')).toBe('账号昵称');
     expect(profileDisplayName(null, '', '')).toBe('未命名用户');
@@ -465,7 +471,7 @@ describe('用户画像入口与 Modal 可访问性', () => {
     expect(pool).toContain("import { AccountProfileModal } from '@/components/profile/AccountProfileModal'");
     expect(pool).toContain('openAccountProfileModal');
     expect(pool).toContain('用户画像');
-    expect(pool).toMatch(/aria-label={`用户画像 ${a.label || a.id}`}/);
+    expect(pool).toContain('aria-label={`用户画像 ${accountAriaName(a)}`}');
     expect(pool).toContain('onClick={() => openAccountProfileModal(a)}');
     expect(pool).toContain('<AccountProfileModal');
     expect(pool).toContain('usage={profileModalAccount ? usageByAccount[profileModalAccount.id] : undefined}');
@@ -541,7 +547,7 @@ describe('用户画像入口与 Modal 可访问性', () => {
   });
 
   it('企业账号不依赖消费者积分展示，个人账号仍可触发 onFetchAccountUsage', () => {
-    expect(profileModal).toContain('isEnterpriseAccount(profile)');
+    expect(profileModal).toContain('isEnterpriseProfileAccount(activeAccount, profile)');
     expect(profileModal).toContain('id="profileEnterpriseCredits"');
     expect(profileModal).toContain('企业账号不展示消费者个人积分');
     expect(profileModal).toContain('btnProfileFetchUsage');
@@ -727,7 +733,7 @@ describe('用户画像强化 Round 1 修复', () => {
     expect(hasIdentityDrift(next)).toBe(true);
   });
 
-  it('刷新失败 identity_mismatch：旧错误 payload 无 account 时合成 uid 漂移', () => {
+  it('刷新失败 identity_mismatch：旧错误 payload 无 account 时合成 identity 占位漂移', () => {
     const cur = {
       id: 'a1',
       enabled: true,
@@ -741,7 +747,7 @@ describe('用户画像强化 Round 1 修复', () => {
       'a1',
       3333,
     );
-    expect(next).toMatchObject({ id: 'a1', identityDrift: true, identityDriftFields: ['uid'] });
+    expect(next).toMatchObject({ id: 'a1', identityDrift: true, identityDriftFields: ['identity'] });
     const fromPayload = identityMismatchAccountUpdate(
       null,
       { ok: false, code: 'identity_mismatch', account: { id: 'a2', identityDrift: true, identityDriftFields: ['uid'] } },
@@ -937,7 +943,7 @@ describe('用户画像强化 Round 1 修复', () => {
     expect(profileModal).toContain(
       'profileAccountTypeKey(profile) || profileAccountTypeKey(activeAccount)',
     );
-    expect(profileModal).toContain('profile.isEnterprise === false');
+    expect(profileModal).toContain('isEnterpriseProfileAccount(activeAccount, profile)');
     expect(modal).toMatch(/<h3[^>]*break-words/);
     expect(statusBadge).toContain('max-w-full');
     expect(statusBadge).toContain('break-words');
@@ -957,7 +963,7 @@ describe('用户画像强化 Round 1 修复', () => {
     expect(app).toContain('return { ok: true }');
     expect(app).toContain('return { ok: false, error: msg }');
     expect(app).toContain('const result = await fetchAccountUsage(id, silent)');
-    expect(app).toContain('if (result.ok) await refreshStatus(false);');
+    expect(app).toContain('if (result.ok && !result.superseded) await refreshStatusAfterUsage();');
     expect(app).toContain('return result;');
     expect(app).not.toContain("showToast(`查余额失败：${msg}`, 'error')");
     expect(pool).toContain("creditDisplay.kind === 'error'");

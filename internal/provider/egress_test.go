@@ -42,3 +42,27 @@ func TestClientForLiteralClientWithoutBase(t *testing.T) {
 		t.Fatal("应基于 HTTP.Transport 兜底生成出口客户端")
 	}
 }
+
+func TestProviderClientRejectsRedirects(t *testing.T) {
+	client := NewClient(config.Config{})
+	if client.HTTP == nil || client.HTTP.CheckRedirect == nil {
+		t.Fatal("default provider HTTP client must reject redirects")
+	}
+	req, _ := http.NewRequest("GET", "https://example.test/a", nil)
+	for _, req := range []*http.Request{req} {
+		if err := client.HTTP.CheckRedirect(req, nil); err != http.ErrUseLastResponse {
+			t.Fatalf("CheckRedirect err = %v want ErrUseLastResponse", err)
+		}
+	}
+	viaProxy := client.For("socks5h://u:p@127.0.0.1:1080")
+	if viaProxy.CheckRedirect == nil {
+		t.Fatal("egress client must inherit redirect rejection")
+	}
+	if err := viaProxy.CheckRedirect(&http.Request{}, nil); err != http.ErrUseLastResponse {
+		t.Fatalf("egress CheckRedirect err = %v want ErrUseLastResponse", err)
+	}
+	literal := &Client{HTTP: &http.Client{Transport: &http.Transport{}}}
+	if got := literal.For("socks5h://u:p@127.0.0.1:1080"); got.CheckRedirect == nil {
+		t.Fatal("literal client egress must also reject redirects")
+	}
+}

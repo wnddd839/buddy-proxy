@@ -555,12 +555,23 @@ func withCLIIdentity(opts provider.ChatOptions) provider.ChatOptions {
 	} else {
 		out.ExtraHeaders = maps.Clone(opts.ExtraHeaders)
 	}
+	if opts.TrustedExtraHeaders == nil {
+		out.TrustedExtraHeaders = map[string]string{}
+	} else {
+		out.TrustedExtraHeaders = maps.Clone(opts.TrustedExtraHeaders)
+	}
 	out.ExtraHeaders["X-IDE-Type"] = "CLI"
 	out.ExtraHeaders["X-IDE-Name"] = "CLI"
 	out.ExtraHeaders["X-IDE-Version"] = config.DefaultIDEVersion
 	out.ExtraHeaders["User-Agent"] = fmt.Sprintf("CLI/%s CodeBuddy/%s", config.DefaultIDEVersion, config.DefaultIDEVersion)
 	delete(out.ExtraHeaders, "X-Product-Version")
 	delete(out.ExtraHeaders, "X-Env-ID")
+	out.TrustedExtraHeaders["X-IDE-Type"] = "CLI"
+	out.TrustedExtraHeaders["X-IDE-Name"] = "CLI"
+	out.TrustedExtraHeaders["X-IDE-Version"] = config.DefaultIDEVersion
+	out.TrustedExtraHeaders["User-Agent"] = fmt.Sprintf("CLI/%s CodeBuddy/%s", config.DefaultIDEVersion, config.DefaultIDEVersion)
+	delete(out.TrustedExtraHeaders, "X-Product-Version")
+	delete(out.TrustedExtraHeaders, "X-Env-ID")
 	return out
 }
 
@@ -573,6 +584,11 @@ func withDesktopIdentity(opts provider.ChatOptions) provider.ChatOptions {
 	} else {
 		out.ExtraHeaders = maps.Clone(opts.ExtraHeaders)
 	}
+	if opts.TrustedExtraHeaders == nil {
+		out.TrustedExtraHeaders = map[string]string{}
+	} else {
+		out.TrustedExtraHeaders = maps.Clone(opts.TrustedExtraHeaders)
+	}
 	brand := "WorkBuddy"
 	if config.NormalizeSite(opts.Site) == "global" {
 		brand = "workbuddy-ai"
@@ -584,6 +600,12 @@ func withDesktopIdentity(opts provider.ChatOptions) provider.ChatOptions {
 	out.ExtraHeaders["X-Env-ID"] = "production"
 	out.ExtraHeaders["User-Agent"] = fmt.Sprintf("WorkBuddy/%s %s/%s CLI/%s",
 		workbuddyDesktopVersion, brand, workbuddyDesktopVersion, workbuddyDesktopCLIVersion)
+	out.TrustedExtraHeaders["X-IDE-Type"] = "WorkBuddy"
+	out.TrustedExtraHeaders["X-IDE-Name"] = "WorkBuddy"
+	out.TrustedExtraHeaders["X-IDE-Version"] = workbuddyDesktopVersion
+	out.TrustedExtraHeaders["X-Product-Version"] = workbuddyDesktopVersion
+	out.TrustedExtraHeaders["X-Env-ID"] = "production"
+	out.TrustedExtraHeaders["User-Agent"] = out.ExtraHeaders["User-Agent"]
 	return out
 }
 
@@ -686,6 +708,11 @@ func (c *Lister) fetchIDECatalog(ctx context.Context, client *provider.Client, o
 		}
 		ideOpts.ExtraHeaders = cloned
 	}
+	if ideOpts.TrustedExtraHeaders == nil {
+		ideOpts.TrustedExtraHeaders = map[string]string{}
+	} else {
+		ideOpts.TrustedExtraHeaders = maps.Clone(ideOpts.TrustedExtraHeaders)
+	}
 	domain := "www.codebuddy.cn"
 	if provider.RegionOf(opts) == "global" {
 		domain = "www.codebuddy.ai"
@@ -697,6 +724,13 @@ func (c *Lister) fetchIDECatalog(ctx context.Context, client *provider.Client, o
 	ideOpts.ExtraHeaders["X-Env-ID"] = "production"
 	ideOpts.ExtraHeaders["User-Agent"] = "VSCode/1.119.0 CodeBuddy/4.9.29177644"
 	ideOpts.ExtraHeaders["X-Domain"] = domain
+	ideOpts.TrustedExtraHeaders["X-IDE-Type"] = "VSCode"
+	ideOpts.TrustedExtraHeaders["X-IDE-Name"] = "VSCode"
+	ideOpts.TrustedExtraHeaders["X-IDE-Version"] = "1.119.0"
+	ideOpts.TrustedExtraHeaders["X-Product-Version"] = "4.9.29177644"
+	ideOpts.TrustedExtraHeaders["X-Env-ID"] = "production"
+	ideOpts.TrustedExtraHeaders["User-Agent"] = "VSCode/1.119.0 CodeBuddy/4.9.29177644"
+	ideOpts.TrustedExtraHeaders["X-Domain"] = domain
 	headers, _ := client.BuildProtocolDirectHeaders(ideOpts)
 	headers.Set("Accept", "application/json")
 	rows, err := c.fetchJSONModels(ctx, client.HTTP, provider.NormalizeBaseURL(bases[0])+upstreamConfigPath, headers)

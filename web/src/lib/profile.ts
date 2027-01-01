@@ -9,9 +9,12 @@ import {
   computeAccountStates,
   computeCreditLevel,
   computeExpirySummary,
+  resolveCreditAmounts as resolveCreditSnapshot,
   type AccountStateItem,
   type Tone,
+  type ResolvedCreditAmounts,
 } from '@/lib/domain';
+import { truncateText } from '@/lib/format';
 
 export const ACCOUNT_TYPE_LABELS: Record<string, string> = {
   personal: '个人版',
@@ -269,44 +272,103 @@ export function parseProfileResponse(data: unknown): AccountProfile | null {
 }
 
 function cleanKey(raw: unknown): string {
-  return String(raw ?? '')
+  return enumScalarText(raw)
     .trim()
     .toLowerCase()
     .replace(/[\s-]+/g, '_');
 }
 
+/** 枚举入参只接受标量；对象/数组/函数等绝不能 String 成 "[object Object]" 展示。 */
+function enumScalarText(raw: unknown): string {
+  if (raw == null) return '';
+  if (typeof raw === 'string') return raw.trim();
+  if (typeof raw === 'number') return Number.isFinite(raw) ? String(raw) : '';
+  if (typeof raw === 'boolean') return String(raw);
+  return '';
+}
+
+/** 仅读取对象自有键，避免 __proto__ / constructor / toString 等原型键被当成枚举标签。 */
+function ownLabel(labels: Record<string, string>, key: string): string | undefined {
+  return Object.prototype.hasOwnProperty.call(labels, key) ? labels[key] : undefined;
+}
+
 /** 账号类型中文映射；未知类型原样显示，空值显示「未知」。 */
 export function accountTypeLabel(raw?: string | null): string {
-  const text = String(raw ?? '').trim();
+  const text = enumScalarText(raw);
   if (!text) return '未知';
-  return ACCOUNT_TYPE_LABELS[text.toLowerCase()] || text;
+  return ownLabel(ACCOUNT_TYPE_LABELS, text.toLowerCase()) || text;
 }
 
 export interface EnterpriseAccountLike {
   isEnterprise?: boolean;
   accountType?: string;
   type?: string;
+  /** 账号摘要内嵌的画像标记（部分旧状态/补丁会带 profile 对象）。 */
+  profile?: EnterpriseAccountLike | null;
 }
 
 export function profileAccountTypeKey(
   profile?: Pick<AccountProfile, 'accountType' | 'type'> | EnterpriseAccountLike | null,
 ): string {
-  return String(profile?.accountType || profile?.type || '').trim();
+  // accountType 只接受字符串；空白串、数值 0、布尔 false、对象/数组等都必须回退到 type。
+  const primary =
+    typeof profile?.accountType === 'string' ? profile.accountType.trim() : '';
+  if (primary) return primary;
+  return typeof profile?.type === 'string' ? profile.type.trim() : '';
+}
+
+export interface EnterpriseUsageLike {
+  enterprise?: boolean;
+  credits?: { enterprise?: boolean } | null;
+}
+
+export function isEnterpriseUsageMarker(usage?: EnterpriseUsageLike | null): boolean {
+  return usage?.enterprise === true || usage?.credits?.enterprise === true;
 }
 
 /**
- * 企业账号判定：优先 isEnterprise；字段缺失时回退账号类型 enterprise，避免误把企业账号当个人账号展示积分。
+ * 企业账号判定：优先 usage 企业标记 / isEnterprise；字段缺失时回退账号类型与内嵌 profile 标记，
+ * 避免账号尚未拉 profile、但 usage 来自企业积分接口时被误当个人账号统计消费者积分。
  * 同时适用于 AccountProfile、AccountSummary 及测试中的最小字段对象。
  */
-export function isEnterpriseAccount(account?: EnterpriseAccountLike | null): boolean {
+export function isEnterpriseAccount(
+  account?: EnterpriseAccountLike | null,
+  usage?: EnterpriseUsageLike | null,
+): boolean {
+  if (isEnterpriseUsageMarker(usage)) return true;
   if (!account) return false;
   if (account.isEnterprise === true) return true;
   if (account.isEnterprise === false) return false;
+  const nested = account.profile;
+  if (nested) {
+    if (nested.isEnterprise === true) return true;
+    if (nested.isEnterprise === false) return false;
+    if (profileAccountTypeKey(nested).toLowerCase() === 'enterprise') return true;
+  }
   return profileAccountTypeKey(account).toLowerCase() === 'enterprise';
 }
 
+/**
+ * 画像场景的企业判定：账号摘要的显式 isEnterprise 优先，其次画像的显式 isEnterprise，
+ * 最后才按账号类型回退 enterprise。旧缓存画像的 false 绝不能把账号显式 true 降级为个人。
+ */
+export function isEnterpriseProfileAccount(
+  account?: EnterpriseAccountLike | null,
+  profile?: EnterpriseAccountLike | null,
+  usage?: EnterpriseUsageLike | null,
+): boolean {
+  if (isEnterpriseUsageMarker(usage)) return true;
+  if (account?.isEnterprise === true) return true;
+  if (account?.isEnterprise === false) return false;
+  if (profile?.isEnterprise === true) return true;
+  if (profile?.isEnterprise === false) return false;
+  const accountType = profileAccountTypeKey(account).toLowerCase();
+  if (accountType) return accountType === 'enterprise';
+  return profileAccountTypeKey(profile).toLowerCase() === 'enterprise';
+}
+
 export function accountTypeTone(raw?: string | null): Tone {
-  const key = String(raw ?? '').trim().toLowerCase();
+  const key = enumScalarText(raw).toLowerCase();
   if (key === 'enterprise') return 'ok';
   if (key === 'ultimate') return 'info';
   if (key === 'exclusive') return 'warn';
@@ -316,30 +378,30 @@ export function accountTypeTone(raw?: string | null): Tone {
 
 /** 身份类型中文映射；未知类型原样显示。 */
 export function identityTypeLabel(raw?: string | null): string {
-  const text = String(raw ?? '').trim();
+  const text = enumScalarText(raw);
   if (!text) return '未知';
-  return IDENTITY_TYPE_LABELS[text.toLowerCase()] || text;
+  return ownLabel(IDENTITY_TYPE_LABELS, text.toLowerCase()) || text;
 }
 
 function mapEnumLabel(raw: unknown, labels: Record<string, string>, emptyLabel = '未知'): string {
-  const text = String(raw ?? '').trim();
+  const text = enumScalarText(raw);
   if (!text) return emptyLabel;
-  return labels[cleanKey(text)] || text;
+  return ownLabel(labels, cleanKey(text)) || text;
 }
 
 function mapLoginToken(token: string): string {
   const text = token.trim();
   if (!text) return '';
-  return LOGIN_METHOD_LABELS[cleanKey(text)] || text;
+  return ownLabel(LOGIN_METHOD_LABELS, cleanKey(text)) || text;
 }
 
 /** 登录方式映射；支持数组或逗号/斜杠分隔的多个值，未知值保留原文。 */
 export function loginMethodLabel(raw: unknown): string {
   if (Array.isArray(raw)) {
-    const parts = raw.map((item) => mapLoginToken(String(item ?? ''))).filter(Boolean);
+    const parts = raw.map((item) => mapLoginToken(enumScalarText(item))).filter(Boolean);
     return parts.length ? parts.join('、') : '未知';
   }
-  const text = String(raw ?? '').trim();
+  const text = enumScalarText(raw);
   if (!text) return '未知';
   const parts = text
     .split(/[,，、|/;；]+/)
@@ -370,7 +432,8 @@ export function currentOneIdLabel(profile?: AccountProfile | null): string {
   if (enterprise === true && personal === true) return '企业 + 个人 OneID';
   if (enterprise === true) return '企业 OneID';
   if (personal === true) return '个人 OneID';
-  if (enterprise === false || personal === false) return '非 OneID';
+  // 仅两侧都明确为 false 才判定「非 OneID」；单侧 false 另一侧缺失仍是未知。
+  if (enterprise === false && personal === false) return '非 OneID';
   return '未知';
 }
 
@@ -391,10 +454,10 @@ export function profileDisplayName(
 ): string {
   const label = String(accountLabel ?? '').trim();
   if (label) return label;
-  const nickname = typeof profile?.nickname === 'string' ? profile.nickname.trim() : '';
-  if (nickname) return nickname;
   const preferred = typeof profile?.preferredName === 'string' ? profile.preferredName.trim() : '';
   if (preferred) return preferred;
+  const nickname = typeof profile?.nickname === 'string' ? profile.nickname.trim() : '';
+  if (nickname) return nickname;
   const fb = String(accountNickname ?? '').trim();
   return fb || '未命名用户';
 }
@@ -474,22 +537,46 @@ export function identityDriftAriaLabel(
   name: string,
   account?: Pick<AccountSummary, 'identityDriftFields'> | null,
 ): string {
-  return `身份漂移 ${name}：${identityDriftFieldText(account)}`;
+  return `身份漂移 ${truncateText(name, 40)}：${identityDriftFieldText(account)}`;
 }
 
-/** 资料时间：兼容毫秒/秒时间戳与 ISO 字符串；无效返回「—」。 */
+const PROFILE_DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/**
+ * 资料时间：兼容毫秒/秒时间戳、纯日期 YYYY-MM-DD 与 ISO 字符串；无效返回「—」。
+ * - 纯日期按本地日历日构造（不按 UTC 解析，避免负时区倒推一天）；
+ * - 数字串仅 >= 1e9 才当 Unix 秒，8 位紧凑数字串（如 20261229）不再误当秒/毫秒。
+ */
 export function formatProfileTime(raw: unknown): string {
   if (raw == null || raw === '') return '—';
   if (typeof raw === 'number' && Number.isFinite(raw)) {
     if (raw <= 0) return '—';
-    const ms = raw < 1e11 ? raw * 1000 : raw;
+    let ms: number;
+    if (raw >= 1e11) ms = raw;
+    else if (raw >= 1e9) ms = raw * 1000;
+    else return '—';
     const d = new Date(ms);
     return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
   }
   if (typeof raw === 'string') {
     const s = raw.trim();
     if (!s) return '—';
-    if (/^[+-]?\d+$/.test(s)) return formatProfileTime(Number(s));
+    if (/^[+-]?\d+$/.test(s)) {
+      const n = Number(s);
+      if (!Number.isFinite(n) || n <= 0) return '—';
+      if (n >= 1e9) return formatProfileTime(n);
+      return '—';
+    }
+    const dateOnly = PROFILE_DATE_ONLY_RE.exec(s);
+    if (dateOnly) {
+      const y = Number(dateOnly[1]);
+      const mo = Number(dateOnly[2]);
+      const day = Number(dateOnly[3]);
+      if (mo < 1 || mo > 12 || day < 1 || day > 31) return '—';
+      const d = new Date(y, mo - 1, day);
+      if (d.getFullYear() !== y || d.getMonth() !== mo - 1 || d.getDate() !== day) return '—';
+      return d.toLocaleString();
+    }
     const d = new Date(s);
     return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString();
   }
@@ -738,6 +825,120 @@ export function mergeAccountProfileUpdate(
 }
 
 /**
+ * 用 profile 响应补齐 account 摘要缺失的企业判定字段：后端 account 摘要通常已带
+ * accountType/isEnterprise，但旧版本/极简响应可能省略；缺失时从同一响应的 profile 推导。
+ */
+export function mergeProfileDerivedEnterpriseFields(
+  account: AccountSummary,
+  profile?: AccountProfile | null,
+): AccountSummary {
+  if (!profile) return account;
+  const next: AccountSummary = { ...account };
+  if (typeof next.accountType !== 'string' || !next.accountType.trim()) {
+    if (typeof profile.accountType === 'string' && profile.accountType.trim()) {
+      next.accountType = profile.accountType;
+    }
+  }
+  if (typeof next.type !== 'string' || !next.type.trim()) {
+    if (typeof profile.type === 'string' && profile.type.trim()) {
+      next.type = profile.type;
+    }
+  }
+  if (typeof next.isEnterprise !== 'boolean') {
+    if (typeof profile.isEnterprise === 'boolean') {
+      next.isEnterprise = profile.isEnterprise;
+    } else if (profileAccountTypeKey(profile).toLowerCase() === 'enterprise') {
+      next.isEnterprise = true;
+    }
+  }
+  if (typeof next.enterpriseName !== 'string' && typeof profile.enterpriseName === 'string') {
+    next.enterpriseName = profile.enterpriseName;
+  }
+  return next;
+}
+
+export const PROFILE_REFRESH_STALE_NOTICE = '已有更新缓存，本次刷新已跳过';
+
+/** 刷新响应标记 stale:true 或 updated:false 时，表示后端保留了更新的缓存，本次刷新未写入。 */
+export function isProfileRefreshStale(data: unknown): boolean {
+  if (!isPlainObject(data)) return false;
+  if (data.stale === true || data.updated === false) return true;
+  return isPlainObject(data.data) && (data.data.stale === true || data.data.updated === false);
+}
+
+export interface AccountProfilePatch extends Partial<AccountSummary> {
+  /** 画像刷新/漂移更新返回的账号快照时间（毫秒）。 */
+  updatedAt?: number;
+}
+
+function finiteTimestamp(raw: unknown): number | null {
+  const n =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && raw.trim()
+        ? Number(raw)
+        : Number.NaN;
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * 画像刷新补丁是否仍可覆盖服务端账号摘要：
+ * - patch.updatedAt 必须明确不旧于 account.updatedAt（服务端更新则忽略，缺 patch 时间戳也不应用）；
+ * - 服务端 identityDrift===true 时，只有时间戳明确更新的补丁才允许清除漂移，旧 patch 的 false 不得覆盖；
+ * - 两侧都没有时间戳时只应用非「清漂移」补丁，确保漂移不会被无时间证据的旧补丁抹掉。
+ */
+export function shouldApplyAccountProfilePatch(
+  account: AccountSummary | null | undefined,
+  patch: AccountProfilePatch | null | undefined,
+): boolean {
+  if (!account || !patch) return false;
+  const serverAt = finiteTimestamp(account.updatedAt);
+  const patchAt = finiteTimestamp(patch.updatedAt);
+  if (serverAt != null) {
+    if (patchAt == null) return false;
+    if (serverAt > patchAt) return false;
+  }
+  const clearsDrift =
+    patch.identityDrift === false ||
+    (Array.isArray(patch.identityDriftFields) && patch.identityDriftFields.length === 0);
+  if (hasIdentityDrift(account) && clearsDrift) {
+    if (!(patchAt != null && serverAt != null && patchAt >= serverAt)) return false;
+  }
+  return true;
+}
+
+/** 将画像刷新补丁应用于服务端账号摘要；过期/无时间证据的清漂移补丁直接忽略。 */
+export function applyAccountProfilePatch(
+  account: AccountSummary,
+  patch: AccountProfilePatch | null | undefined,
+): AccountSummary {
+  if (!patch || !shouldApplyAccountProfilePatch(account, patch)) return account;
+  const next: AccountSummary = { ...account, ...patch };
+  if (patch.identityDrift === false) {
+    next.identityDriftFields = [];
+  } else if (Array.isArray(patch.identityDriftFields)) {
+    next.identityDriftFields = sanitizeIdentityDriftFields(patch.identityDriftFields);
+  }
+  const patchAt = finiteTimestamp(patch.updatedAt);
+  if (patchAt != null) next.updatedAt = patchAt;
+  return next;
+}
+
+/**
+ * 服务端账号快照时间已追平/超过补丁时间：补丁内容已经包含在服务端快照中，应从状态中清理，
+ * 避免补丁永久滞留。账号不存在时由调用方另行清理。
+ */
+export function isAccountProfilePatchSupersededByServer(
+  account: AccountSummary | null | undefined,
+  patch: AccountProfilePatch | null | undefined,
+): boolean {
+  if (!account || !patch) return false;
+  const serverAt = finiteTimestamp(account.updatedAt);
+  const patchAt = finiteTimestamp(patch.updatedAt);
+  return serverAt != null && patchAt != null && serverAt >= patchAt;
+}
+
+/**
  * 资料刷新失败且 code === 'identity_mismatch' 时本地落盘漂移状态：
  * 优先用后端错误 payload 中的 account（新行为），旧响应没有 account 时合成 identityDrift 更新。
  */
@@ -758,7 +959,19 @@ export function identityMismatchAccountUpdate(
     enabled: false,
     hasCredentials: false,
   };
-  const fields = sanitizeIdentityDriftFields(fromPayload?.identityDriftFields);
+  const accountFields = sanitizeIdentityDriftFields(fromPayload?.identityDriftFields);
+  const payloadFields = isPlainObject(errorData)
+    ? sanitizeIdentityDriftFields(errorData.fields)
+    : [];
+  const dataFields = isPlainObject(errorData) && isPlainObject(errorData.data)
+    ? sanitizeIdentityDriftFields(errorData.data.fields)
+    : [];
+  // 账号摘要里的字段优先；其次错误顶层 fields；再其次 data.fields；全部为空才用 identity 占位。
+  const fields = accountFields.length
+    ? accountFields
+    : payloadFields.length
+      ? payloadFields
+      : dataFields;
   return mergeAccountProfileUpdate(
     base,
     {
@@ -766,40 +979,16 @@ export function identityMismatchAccountUpdate(
       ...(fromPayload || {}),
       id,
       identityDrift: true,
-      identityDriftFields: fields.length ? fields : ['uid'],
+      identityDriftFields: fields.length ? fields : ['identity'],
     },
     now,
   );
 }
 
-export interface ResolvedCreditAmounts {
-  unlimited: boolean;
-  remaining: number | null;
-  total: number | null;
-}
+export type { ResolvedCreditAmounts };
 
-function finiteCreditNumber(raw: unknown): number | null {
-  if (raw == null) return null;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : null;
-}
-
-/**
- * 解析积分摘要：顶层字段缺失时回退到套餐包数值；
- * unlimited 兼容顶层标记、套餐标记与 total === -1（后端不限量语义）。
- */
 export function resolveCreditAmounts(credits?: CreditsInfo | null): ResolvedCreditAmounts {
-  if (!credits) return { unlimited: false, remaining: null, total: null };
-  const packages = Array.isArray(credits.packages) ? credits.packages : [];
-  const pkg = packages.find((p) => p.packageName === '企业积分') || packages[0];
-  const unlimited =
-    credits.unlimited === true ||
-    pkg?.unlimited === true ||
-    Number(pkg?.total) === -1 ||
-    Number(credits.total) === -1;
-  const remaining = finiteCreditNumber(credits.remaining ?? pkg?.remaining);
-  const total = finiteCreditNumber(credits.total ?? pkg?.total);
-  return { unlimited, remaining, total };
+  return resolveCreditSnapshot(credits);
 }
 
 /**
@@ -809,9 +998,10 @@ export function resolveCreditAmounts(credits?: CreditsInfo | null): ResolvedCred
 export function accountDisplayStates(
   account: AccountSummary,
   now = Date.now(),
+  usage?: AccountUsageItem | null,
 ): AccountStateItem[] {
   const states = computeAccountStates(account, now);
-  if (!isEnterpriseAccount(account)) return states;
+  if (!isEnterpriseAccount(account, usage)) return states;
   return states.filter(
     (state) => !/^(配额耗尽|配额可能已耗尽|额度冷却)/.test(state.text),
   );
@@ -822,7 +1012,7 @@ export function consumerCreditLevel(
   account: AccountSummary,
   usage?: AccountUsageItem | null,
 ): 'good' | 'warn' | 'bad' {
-  if (isEnterpriseAccount(account)) return 'good';
+  if (isEnterpriseAccount(account, usage)) return 'good';
   return usage?.credits ? computeCreditLevel(usage) : 'good';
 }
 
@@ -856,7 +1046,7 @@ export function accountConsumerCreditDisplay(
   account: AccountSummary,
   usage?: AccountUsageItem | null,
 ): ConsumerCreditDisplay {
-  if (isEnterpriseAccount(account)) {
+  if (isEnterpriseAccount(account, usage)) {
     if (usage?.error) {
       return {
         applicable: true,
@@ -871,13 +1061,8 @@ export function accountConsumerCreditDisplay(
     }
     if (isEnterpriseUsage(usage) && usage?.credits) {
       const credits = usage.credits;
-      const pkg = credits.packages?.find((p) => p.packageName === '企业积分') || credits.packages?.[0];
-      const unlimited =
-        credits.unlimited === true ||
-        pkg?.unlimited === true ||
-        Number(pkg?.total) === -1 ||
-        Number(credits.total) === -1;
       const resolved = resolveCreditAmounts(credits);
+      const unlimited = resolved.unlimited;
       const remaining = resolved.remaining;
       const total = resolved.total;
       return {
@@ -985,6 +1170,13 @@ export interface PoolAccountCounts {
   personalEnabled: number;
 }
 
+/** 号池积分头部无快照时的统一口径：仅企业号显示「不适用」，其余显示「—」。 */
+export function poolCreditsFallbackLabel(
+  counts: Pick<PoolAccountCounts, 'personalEnabled' | 'enterprise'>,
+): '不适用' | '—' {
+  return counts.personalEnabled === 0 && counts.enterprise > 0 ? '不适用' : '—';
+}
+
 /**
  * 号池顶部汇总：与 PoolPage 计数口径一致，但企业账号不计入消费者 credits/quota 汇总，
  * 也不会因消费者 credits=0 被判为问题账号。
@@ -1006,16 +1198,16 @@ export function summarizePoolAccountCounts(
   let personalEnabled = 0;
 
   for (const a of accounts) {
-    const isEnterprise = isEnterpriseAccount(a);
+    const usage = usageByAccount[a.id];
+    const isEnterprise = isEnterpriseAccount(a, usage);
     if (isEnterprise) enterprise++;
     if (!a.enabled) {
       disabled++;
       continue;
     }
     if (!isEnterprise) personalEnabled++;
-    const states = accountDisplayStates(a, now);
+    const states = accountDisplayStates(a, now, usage);
     const logged = !!a.loggedIn && a.hasCredentials;
-    const usage = usageByAccount[a.id];
     const creditLvl = consumerCreditLevel(a, usage);
     if (
       !logged ||
@@ -1032,16 +1224,20 @@ export function summarizePoolAccountCounts(
     if (isEnterprise) continue;
     if (usage?.credits) {
       withSnapshot++;
-      if (usage.credits.unlimited) {
+      const resolved = resolveCreditAmounts(usage.credits);
+      if (resolved.unlimited) {
         unlimited = true;
       } else {
-        if (usage.credits.remaining != null) remaining += Number(usage.credits.remaining);
-        if (usage.credits.total != null) total += Number(usage.credits.total);
+        if (resolved.remaining != null) remaining += resolved.remaining;
+        if (resolved.total != null) total += resolved.total;
       }
       expiring7d += computeExpirySummary(usage, now).expiringAmount7d;
     } else if (a.quotaRemaining != null) {
-      withSnapshot++;
-      remaining += Number(a.quotaRemaining);
+      const cached = Number(a.quotaRemaining);
+      if (Number.isFinite(cached)) {
+        withSnapshot++;
+        remaining += cached;
+      }
     }
   }
   return {
@@ -1066,21 +1262,29 @@ export function sortAccountsByConsumerCredits<T extends AccountSummary>(
   usageByAccount: Record<string, AccountUsageItem>,
   sortBy: 'credits-desc' | 'credits-asc',
 ): T[] {
-  const creditScore = (a: T) => {
-    if (isEnterpriseAccount(a)) return -1;
+  const creditScore = (a: T): number | null => {
     const u = usageByAccount[a.id];
-    if (u?.credits?.unlimited || a.quotaUnlimited) return Number.MAX_SAFE_INTEGER;
-    if (u?.credits?.remaining != null) return Number(u.credits.remaining);
-    if (a.quotaRemaining != null) return Number(a.quotaRemaining);
-    return -1;
+    if (isEnterpriseAccount(a, u)) return null;
+    const resolved = resolveCreditAmounts(u?.credits);
+    if (resolved.unlimited || a.quotaUnlimited) return Number.MAX_SAFE_INTEGER;
+    if (resolved.remaining != null) return resolved.remaining;
+    if (a.quotaRemaining != null) {
+      const cached = Number(a.quotaRemaining);
+      if (Number.isFinite(cached)) return cached;
+    }
+    return null;
   };
   return accounts.slice().sort((x, y) => {
-    const xe = isEnterpriseAccount(x);
-    const ye = isEnterpriseAccount(y);
+    const xe = isEnterpriseAccount(x, usageByAccount[x.id]);
+    const ye = isEnterpriseAccount(y, usageByAccount[y.id]);
     if (xe !== ye) return xe ? 1 : -1;
     if (xe && ye) return 0;
     const dx = creditScore(x);
     const dy = creditScore(y);
+    // 未知额度（null）始终排在已知之后，升序/降序一致。
+    if (dx == null && dy == null) return 0;
+    if (dx == null) return 1;
+    if (dy == null) return -1;
     return sortBy === 'credits-desc' ? dy - dx : dx - dy;
   });
 }

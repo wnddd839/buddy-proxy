@@ -202,6 +202,8 @@ type Journal struct {
 	wakeCh    chan struct{}
 	doneCh    chan struct{}
 	closeOnce sync.Once
+	closed    bool
+	closeErr  error
 }
 
 // New creates a ring buffer with the given capacity (default 400).
@@ -225,7 +227,6 @@ func (j *Journal) Record(e Entry) {
 		e.At = journalNow().UnixMilli()
 	}
 	j.mu.Lock()
-	defer j.mu.Unlock()
 
 	if len(j.entries) >= j.capacity {
 		j.entries = slices.Delete(j.entries, 0, 1)
@@ -247,6 +248,13 @@ func (j *Journal) Record(e Entry) {
 	}
 	j.byDay[day] = b
 	j.markDirty()
+	closed := j.closed
+	j.mu.Unlock()
+	if closed {
+		// Close already stopped the background loop. Persist synchronously so a
+		// late record is not silently lost after Close returned.
+		_ = j.Flush()
+	}
 }
 
 // View returns summary for range and a page of requests (newest first).

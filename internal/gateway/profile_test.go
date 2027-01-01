@@ -31,7 +31,7 @@ func TestFetchAccountProfilePassesAccountHostAndHeaders(t *testing.T) {
 	acc := accounts.Account{
 		Site: "domestic", BearerToken: "tok-g",
 		BaseURL:      "https://www.codebuddy.cn",
-		APIEndpoint:  "https://www.workbuddy.cn/v2/chat/completions",
+		APIEndpoint:  "https://api.codebuddy.cn/v2/chat/completions",
 		Domain:       "www.codebuddy.cn",
 		EnterpriseID: "ent-g", DepartmentFullName: "研发部",
 		AuthStatus: accounts.AuthStatus{UserID: "u-g"},
@@ -43,7 +43,7 @@ func TestFetchAccountProfilePassesAccountHostAndHeaders(t *testing.T) {
 	if p.UID != "u-g" || p.Nickname != "网关" {
 		t.Fatalf("profile = %+v", p.Identity)
 	}
-	if got == nil || got.URL.Host != "www.workbuddy.cn" || got.URL.Path != "/v2/plugin/accounts" {
+	if got == nil || got.URL.Host != "api.codebuddy.cn" || got.URL.Path != "/v2/plugin/accounts" {
 		t.Fatalf("request = %v", got)
 	}
 	if got.Header.Get("X-Domain") != "www.codebuddy.cn" {

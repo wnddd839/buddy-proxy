@@ -410,7 +410,7 @@ func TestResolveBaseURLRules(t *testing.T) {
 		{"cn-workbuddy-base", FetchRequest{Site: "domestic", BaseURL: "https://www.workbuddy.cn"}, "https://www.workbuddy.cn"},
 		{"gl-workbuddy-base", FetchRequest{Site: "global", BaseURL: "https://www.workbuddy.ai"}, "https://www.workbuddy.ai"},
 		{"cn-tencent-base", FetchRequest{Site: "domestic", BaseURL: "https://copilot.tencent.com/v2"}, "https://copilot.tencent.com/v2"},
-		{"cn-tencentbuddy-domain", FetchRequest{Site: "domestic", Domain: "wb.tencentbuddy.com"}, "https://wb.tencentbuddy.com"},
+		{"cn-tencentbuddy-domain-rejected", FetchRequest{Site: "domestic", Domain: "wb.tencentbuddy.com"}, "https://www.codebuddy.cn"},
 		{"api-endpoint-host", FetchRequest{Site: "global", APIEndpoint: "https://www.workbuddy.ai/v2/chat/completions"}, "https://www.workbuddy.ai"},
 		{"api-endpoint-cn", FetchRequest{Site: "domestic", APIEndpoint: "https://www.workbuddy.cn/v2/chat/completions"}, "https://www.workbuddy.cn"},
 		{"api-endpoint-cn-codebuddy", FetchRequest{Site: "domestic", APIEndpoint: "https://www.codebuddy.cn/v2/chat/completions"}, "https://www.codebuddy.cn"},
@@ -458,7 +458,7 @@ func TestParseAmbiguousSameUIDKeepsLocalIdentity(t *testing.T) {
 }
 
 func TestParseNicknamePIIFiltered(t *testing.T) {
-	for _, raw := range []string{"alice@example.com", "13800130000", "+86 138-0013-0000"} {
+	for _, raw := range []string{"alice@example.com", "13800130000", "+86 138-0013-0000", "138 0013 0000", "138-0013-0000", " 138 0013 0000 "} {
 		body := `{"uid":"u-1","nickname":` + strconv.Quote(raw) + `,"type":"personal"}`
 		p, err := Parse([]byte(body), FetchRequest{UserID: "u-1"}, false)
 		if err != nil {
@@ -609,6 +609,11 @@ func TestFetchEnterpriseHeadersTripleAndDepartmentRules(t *testing.T) {
 		{
 			name:       "personal-blocks-tenant-fallback",
 			req:        FetchRequest{Site: "domestic", BearerToken: "tok", UserID: "u-1", EnterpriseID: "personal", TenantID: "tenant-9", DepartmentFullName: "研发部"},
+			wantUserID: "u-1",
+		},
+		{
+			name:       "personal-uppercase-blocks-tenant-and-department",
+			req:        FetchRequest{Site: "domestic", BearerToken: "tok", UserID: "u-1", EnterpriseID: " PERSONAL ", TenantID: "tenant-9", DepartmentFullName: "研发部"},
 			wantUserID: "u-1",
 		},
 		{

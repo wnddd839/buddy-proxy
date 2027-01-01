@@ -163,7 +163,7 @@ func TestVerifyRefreshedIdentityUIDMismatchRecordsDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.IdentityGuard.DriftAt == 0 || len(got.IdentityGuard.DriftFields) != 1 || got.IdentityGuard.DriftFields[0] != "uid" {
+	if got.IdentityGuard.DriftAt == 0 || len(got.IdentityGuard.DriftFields) != 1 || got.IdentityGuard.DriftFields[0] != "identity" {
 		t.Fatalf("guard = %+v", got.IdentityGuard)
 	}
 	if got.Profile == nil || got.Profile.UID != uid || got.Profile.Nickname != "old" || got.BearerToken != "tok" {
@@ -261,7 +261,7 @@ func TestCompleteFromPoolSwitchesAwayFromDriftedRefreshedAccount(t *testing.T) {
 	if gotA.Profile == nil || gotA.Profile.UID != uidA || gotA.Profile.Nickname != "A" {
 		t.Fatalf("drift overwrote profile: %+v", gotA.Profile)
 	}
-	if gotA.IdentityGuard.DriftAt == 0 || len(gotA.IdentityGuard.DriftFields) == 0 || gotA.IdentityGuard.DriftFields[0] != "uid" {
+	if gotA.IdentityGuard.DriftAt == 0 || len(gotA.IdentityGuard.DriftFields) == 0 || gotA.IdentityGuard.DriftFields[0] != "identity" {
 		t.Fatalf("drift not persisted: %+v", gotA.IdentityGuard)
 	}
 	// Explicit AccountID request must return a clear error, not use the account.
@@ -397,10 +397,67 @@ func TestVerifyRefreshedIdentityKeepsDriftWhenRecordFails(t *testing.T) {
 		return identityJSONResp(200, `{"code":0,"data":{"accounts":[{"uid":"`+other+`","nickname":"evil"}]}}`), nil
 	})}
 	got, _, err := svc.VerifyRefreshedIdentity(context.Background(), acc)
-	if got.IdentityGuard.DriftAt == 0 || len(got.IdentityGuard.DriftFields) == 0 || got.IdentityGuard.DriftFields[0] != "uid" {
+	if got.IdentityGuard.DriftAt == 0 || len(got.IdentityGuard.DriftFields) == 0 || got.IdentityGuard.DriftFields[0] != "identity" {
 		t.Fatalf("drift marker lost when record failed: %+v err=%v", got.IdentityGuard, err)
 	}
 	if got.Profile == nil || got.Profile.UID != uid || got.Profile.Nickname != "old" {
 		t.Fatalf("profile overwritten: %+v", got.Profile)
+	}
+}
+
+func TestRefreshOAuthProfileBestEffortRecordsIdentityDriftFields(t *testing.T) {
+	svc := newIdentityTestService(t)
+	uid := "11111111-2222-3333-4444-555555555555"
+	saved, _, err := svc.Pool.Upsert(accounts.CreateAccount(accounts.Account{
+		Label: "oauth", Site: "global", BearerToken: "tok", RefreshToken: "rt",
+		EnterpriseID: "ent-1", DepartmentFullName: "部门一",
+		AuthStatus: accounts.AuthStatus{UserID: "user@example.com"},
+		Profile: &profile.Profile{FetchedAt: 10, Identity: profile.Identity{
+			UID: uid, Nickname: "old", Type: "enterprise", AccountType: "enterprise",
+			EnterpriseID: "ent-1", DepartmentFullName: "部门一", IDP: "wecom",
+		}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Provider.HTTP = &http.Client{Transport: identityRT(func(r *http.Request) (*http.Response, error) {
+		return identityJSONResp(200, `{"code":0,"data":{"accounts":[{"uid":"`+uid+`","nickname":"evil","type":"personal","accountType":"personal","enterpriseId":"ent-2","departmentFullName":"部门二","idp":"okta"}]}}`), nil
+	})}
+	got := svc.refreshOAuthProfileBestEffort(context.Background(), saved)
+	if got.IdentityGuard.DriftAt == 0 || len(got.IdentityGuard.DriftFields) != 4 {
+		t.Fatalf("guard = %+v want mismatch fields recorded", got.IdentityGuard)
+	}
+	want := []string{"type", "enterpriseId", "departmentFullName", "idp"}
+	for i, f := range want {
+		if got.IdentityGuard.DriftFields[i] != f {
+			t.Fatalf("fields = %v want %v", got.IdentityGuard.DriftFields, want)
+		}
+	}
+	if got.Profile == nil || got.Profile.UID != uid || got.Profile.Nickname != "old" || got.Profile.Type != "enterprise" || got.Profile.EnterpriseID != "ent-1" {
+		t.Fatalf("drift overwrote cached profile: %+v", got.Profile)
+	}
+}
+
+func TestRefreshOAuthProfileBestEffortFetchMismatchFallsBackToIdentity(t *testing.T) {
+	svc := newIdentityTestService(t)
+	uid := "11111111-2222-3333-4444-555555555555"
+	other := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	saved, _, err := svc.Pool.Upsert(accounts.CreateAccount(accounts.Account{
+		Label: "oauth", Site: "global", BearerToken: "tok", RefreshToken: "rt",
+		AuthStatus: accounts.AuthStatus{UserID: "user@example.com"},
+		Profile:    &profile.Profile{FetchedAt: 10, Identity: profile.Identity{UID: uid, Nickname: "old"}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Provider.HTTP = &http.Client{Transport: identityRT(func(r *http.Request) (*http.Response, error) {
+		return identityJSONResp(200, `{"code":0,"data":{"accounts":[{"uid":"`+other+`","nickname":"evil"}]}}`), nil
+	})}
+	got := svc.refreshOAuthProfileBestEffort(context.Background(), saved)
+	if got.IdentityGuard.DriftAt == 0 || len(got.IdentityGuard.DriftFields) != 1 || got.IdentityGuard.DriftFields[0] != "identity" {
+		t.Fatalf("guard = %+v want fallback identity field", got.IdentityGuard)
+	}
+	if got.Profile == nil || got.Profile.UID != uid || got.Profile.Nickname != "old" {
+		t.Fatalf("mismatch modified cached profile: %+v", got.Profile)
 	}
 }

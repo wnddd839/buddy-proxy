@@ -11,6 +11,37 @@ import (
 	"github.com/wnddd839/codebuddy-proxy/internal/profile"
 )
 
+// profileForResponse overlays the response-only preferredName fields on a
+// cloned profile. Priority: local displayName → local enterpriseUserName →
+// profile displayName → profile enterpriseUserName → nickname. PII-shaped
+// values are never used as display names.
+func profileForResponse(account accounts.Account) *profile.Profile {
+	if account.Profile == nil {
+		return nil
+	}
+	p := profile.Clone(account.Profile)
+	if p == nil {
+		return nil
+	}
+	candidates := []struct{ value, source string }{
+		{account.DisplayName, "displayName"},
+		{account.EnterpriseUserName, "enterpriseUserName"},
+		{p.DisplayName, "displayName"},
+		{p.EnterpriseUserName, "enterpriseUserName"},
+		{p.Nickname, "nickname"},
+	}
+	for _, c := range candidates {
+		v := strings.TrimSpace(c.value)
+		if v == "" || accounts.IsPIIIdentifier(v) {
+			continue
+		}
+		p.PreferredName = v
+		p.PreferredNameSource = c.source
+		break
+	}
+	return p
+}
+
 func (s *Server) findAccountForProfile(id string) (accounts.Account, accounts.Store, error) {
 	var selected accounts.Account
 	found := false
@@ -62,17 +93,13 @@ func (s *Server) endProfileRefresh(id string) {
 func (s *Server) handleAccountProfileGet(w http.ResponseWriter, r *http.Request, id string) {
 	selected, _, err := s.findAccountForProfile(id)
 	if err != nil {
-		if errors.Is(err, accounts.ErrAccountNotFound) {
-			httputil.WriteJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
-			return
-		}
-		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "failed to read account pool"})
+		s.writeAccountError(w, "codebuddy account profile read", err)
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"accountId": selected.ID,
-		"profile":   selected.Profile,
+		"profile":   profileForResponse(selected),
 	})
 }
 
@@ -82,11 +109,7 @@ func (s *Server) handleAccountProfileGet(w http.ResponseWriter, r *http.Request,
 func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Request, id string) {
 	selected, _, err := s.findAccountForProfile(id)
 	if err != nil {
-		if errors.Is(err, accounts.ErrAccountNotFound) {
-			httputil.WriteJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
-			return
-		}
-		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "failed to read account pool"})
+		s.writeAccountError(w, "codebuddy account profile refresh read", err)
 		return
 	}
 	if !accounts.HasCredentials(selected) {
@@ -95,7 +118,7 @@ func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Requ
 			"error":     "account has no credentials",
 			"code":      profile.CodeNoCredentials,
 			"accountId": selected.ID,
-			"profile":   selected.Profile,
+			"profile":   profileForResponse(selected),
 		})
 		return
 	}
@@ -105,7 +128,7 @@ func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Requ
 			"error":     "profile refresh already in progress",
 			"code":      "refresh_in_progress",
 			"accountId": selected.ID,
-			"profile":   selected.Profile,
+			"profile":   profileForResponse(selected),
 		})
 		return
 	}
@@ -113,11 +136,12 @@ func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Requ
 	fetched, err := s.Svc.FetchAccountProfile(r.Context(), selected)
 	if err != nil {
 		if isProfileUIDMismatch(err) {
-			updated, _, _ := s.Svc.Pool.RecordIdentityDrift(selected.ID, []string{"uid"}, "manual profile refresh uid mismatch")
+			fields := []string{"identity"}
+			updated, _, _ := s.Svc.Pool.RecordIdentityDrift(selected.ID, fields, "manual profile refresh identity mismatch")
 			if updated.ID == "" {
 				updated = selected
 			}
-			s.writeProfileIdentityDrift(w, selected, updated, []string{"uid"})
+			s.writeProfileIdentityDrift(w, selected, updated, fields)
 			return
 		}
 		s.writeProfileRefreshError(w, selected, err)
@@ -143,7 +167,7 @@ func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Requ
 				"updated":   false,
 				"warning":   "cached profile is newer; refresh skipped",
 				"accountId": saved.ID,
-				"profile":   saved.Profile,
+				"profile":   profileForResponse(saved),
 				"account":   accounts.SummarizeAccount(saved),
 				"accounts":  s.summarizeStore(store, s.Svc.Pool.Path()),
 			})
@@ -167,7 +191,7 @@ func (s *Server) handleAccountProfileRefresh(w http.ResponseWriter, r *http.Requ
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"accountId": saved.ID,
-		"profile":   saved.Profile,
+		"profile":   profileForResponse(saved),
 		"account":   accounts.SummarizeAccount(saved),
 		"accounts":  s.summarizeStore(store, s.Svc.Pool.Path()),
 	})
@@ -189,7 +213,7 @@ func (s *Server) writeProfileIdentityDrift(w http.ResponseWriter, selected, upda
 		"code":      profile.CodeIdentityMismatch,
 		"accountId": selected.ID,
 		"fields":    append([]string(nil), fields...),
-		"profile":   selected.Profile,
+		"profile":   profileForResponse(selected),
 		"account":   accounts.SummarizeAccount(updated),
 	})
 }
@@ -233,15 +257,15 @@ func (s *Server) writeProfileRefreshError(w http.ResponseWriter, selected accoun
 	if pe != nil && strings.TrimSpace(pe.Message) != "" {
 		message = pe.Message
 	}
-	if errors.Is(err, accounts.ErrProfileIdentityMismatch) {
-		message = "WorkBuddy profile uid does not match the account identity"
+	if errors.Is(err, accounts.ErrProfileIdentityMismatch) || (pe != nil && pe.Code == profile.CodeIdentityMismatch) {
+		message = "WorkBuddy profile identity does not match the account identity"
 	}
 	payload := map[string]any{
 		"ok":        false,
 		"error":     message,
 		"code":      code,
 		"accountId": selected.ID,
-		"profile":   selected.Profile,
+		"profile":   profileForResponse(selected),
 	}
 	if upstreamStatus > 0 {
 		payload["upstreamStatus"] = upstreamStatus

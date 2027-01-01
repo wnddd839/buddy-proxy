@@ -5,6 +5,11 @@
 
 ---
 
+## 未发布 · 账号池持久化与错误映射加固
+
+- **账号池 sidecar 持久化文档**：补充 `<主文件>.bak`（默认 `proxy-accounts.json.bak`，上一版硬链接轮转，`0600`）、`.deleted.json`、`.identity-drift.json`、`.fetched-at.json`、`.corrupt*` 隔离文件的权限、恢复、升级/降级、磁盘占用与降级行为说明（见 `docs/guides/configuration.md` 与 `docs/architecture/overview.md`）。
+- **管理接口错误脱敏**：DELETE / SetEnabled 及账号池读写路径不再把所有错误映射为 404 或回显原始 `err.Error()`；按语义映射 404/400/409/503/500，`ErrPoolClosed`/`ErrStoreCorrupt`/`ErrIdentityGuardDegraded` 返回 503 通用文案，内部路径与 sidecar 文件名不再泄漏到客户端或聊天错误；原始错误与诊断所需路径仅写入服务端日志；401/403/409 业务码与 `Retry-After` 保持不变。
+
 ## v0.10.0 · 2026-12-30 · 规范化模型目录、成长自动任务、用户画像与全面加固
 
 - **规范化模型目录与免费保护（[#88](https://github.com/wnddd839/buddy-proxy/pull/88)）**：新增统一严格定价分类器（`internal/modelprice`）并按模型族归并 `-paid`/`-sg`/`-free` 变体，零消耗统一暴露为 `<base>-free`、付费暴露为 `<base>`，网关按站点与产品隔离解析上游真实 ID；国际站补齐 WorkBuddy 桌面 `/v3/config` 与整日促销/试用模型维度；免费模型选号豁免积分下限与额度冷却；冷启动/切产品自动加载别名表，上游限免转收费时自动清理旧 `-free` 别名并拒发，避免非预期扣费。

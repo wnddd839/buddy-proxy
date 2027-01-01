@@ -3,11 +3,11 @@ package gateway
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/accounts"
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
 	"github.com/wnddd839/codebuddy-proxy/internal/profile"
+	"github.com/wnddd839/codebuddy-proxy/internal/provider"
 	"github.com/wnddd839/codebuddy-proxy/internal/strutil"
 )
 
@@ -20,10 +20,19 @@ func (s *Service) FetchAccountProfile(ctx context.Context, account accounts.Acco
 	}
 	cfg := s.Config()
 	site := config.NormalizeSite(strutil.First(account.Site, cfg.Site))
-	// Pass the account's own APIEndpoint/BaseURL/Domain through; the profile
-	// package applies per-site host allowlists and CodeBuddy portal defaults.
-	baseURL := strings.TrimSpace(account.BaseURL)
-	apiEndpoint := strings.TrimSpace(account.APIEndpoint)
+	product := config.NormalizeProduct(cfg.Product)
+	// Pass only allowlisted HTTPS endpoints matching the active product; invalid
+	// or cross-product account values are cleared so the profile package stays
+	// on this product's official defaults.
+	baseURL := provider.SanitizeBaseURL(account.BaseURL, site, product)
+	apiEndpoint := provider.SanitizeAPIEndpoint(account.APIEndpoint, site, product)
+	if baseURL == "" {
+		baseURL = config.ProductPortalBaseURL(site, product)
+	}
+	domain := provider.SanitizeDomain(account.Domain, site)
+	if domain != "" && provider.SanitizeBaseURL("https://"+domain, site, product) == "" {
+		domain = ""
+	}
 	client := s.RefreshHTTPFor(account)
 	bearer := strutil.First(account.BearerToken, account.APIKey)
 	userID := accounts.AccountHeaderUserID(account)
@@ -37,7 +46,7 @@ func (s *Service) FetchAccountProfile(ctx context.Context, account accounts.Acco
 		EnterpriseID:        account.EnterpriseID,
 		TenantID:            account.TenantID,
 		DepartmentFullName:  account.DepartmentFullName,
-		Domain:              account.Domain,
+		Domain:              domain,
 		UserAgent:           workBuddyProfileUserAgent(),
 		HTTPClient:          client,
 		Prior:               profile.Clone(account.Profile),

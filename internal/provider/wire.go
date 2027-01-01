@@ -9,10 +9,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wnddd839/codebuddy-proxy/internal/config"
@@ -138,6 +140,12 @@ func wireSeed(kind, uid, scope string) [32]byte {
 }
 
 // wireUUIDv7 按文档 §4.4 用 seed 前 10 字节 + nowMs 组成 UUIDv7 字符串（带连字符）。
+// 说明（P3 评估）：provider 内对同号同轮的 message/turn/request id 固定使用
+// Client.wire.startedMs 作为 UUIDv7 时间前缀，而不是每条请求取实时时间。这是
+// 有意为之：进程内重试/工具续步必须稳定复现同一 UUIDv7，且固定前缀让前 48bit
+// 仅反映进程启动时刻；代价是不同时间生成的 ID 时间前缀相同、跨进程重启后才变化。
+// 上游未依赖该前缀做时间排序，改变它会破坏文档 §4.4 与既有 golden/重试测试，
+// 因此保持现状，仅记录语义。
 func wireUUIDv7(seed [32]byte, nowMs int64) string {
 	var b [16]byte
 	ms := uint64(nowMs)
@@ -185,11 +193,21 @@ const (
 	wireStepMaxEntries           = 4096
 	wireStepMaxAttempts          = 16
 	wireStepMaxCommitted         = 64
+	// wireStepMaxIssued 保留已分配过的 messageID 原始步序/previous，覆盖 attempt
+	// 滑窗淘汰后的迟到提交，避免旧 attempt 被当成新步污染步链。
+	wireStepMaxIssued      = 64
+	wireSendTimeMaxEntries = 4096
+	// wireGzipRetryCooldownMs 限制 gzip 回退后的禁用时长：客户端命中一次
+	// gzip 解析失败后短时间内继续走明文，冷却结束后自动再试 gzip，避免
+	// 进程级永久退化（例如上游临时灰度/偶发 415 之后长期失去压缩）。
+	wireGzipRetryCooldownMs int64 = 5 * 60 * 1000
 )
 
 type wireCommittedStep struct {
-	MessageID   string
-	Fingerprint string
+	MessageID         string
+	Fingerprint       string
+	StepIndex         int
+	PreviousMessageID string
 }
 
 type wireStepAttempt struct {
@@ -202,7 +220,66 @@ type wireStepAttempt struct {
 type wireStepEntry struct {
 	Committed []wireCommittedStep
 	Attempts  []wireStepAttempt
+	// Issued 按 messageID 记录创建时的 StepIndex/PreviousMessageID；Attempts
+	// 只保留最近 16 条，迟到提交仍能按原始步序落库。
+	Issued    map[string]wireStepAttempt
 	UpdatedAt int64
+	// NextStep 是单调递增的下一个步序；Committed/Attempts 只是滑窗，
+	// 不能再用 len(Committed)+len(Attempts) 推导 stepIndex，否则滑窗裁剪后
+	// 会复用旧步序与 MessageID。
+	NextStep int
+	// Generation 在状态条目因 TTL 过期或容量淘汰被清理时递增，用于让
+	// 重新开始的 step0 派生到不同的 MessageID，避免跨 TTL 复用同一 ID。
+	Generation int
+
+	// 以下字段只由 wireState.mu 保护，用于 O(1) 的 LRU 淘汰。
+	key   string
+	prev  *wireStepEntry
+	next  *wireStepEntry
+	inLRU bool
+}
+
+type wireSendTimeNode struct {
+	key        string
+	value      int64
+	prev, next *wireSendTimeNode
+}
+
+type wireGenerationNode struct {
+	key        string
+	gen        int
+	prev, next *wireGenerationNode
+}
+
+// wireStepAux 是 Client.wireState 的辅助索引。Client 结构体在 client.go 中，
+// wire.go 不改该文件，因此按 Client 指针挂在包级表里；所有字段只在持有
+// 对应 Client.wireState.mu 时访问。
+type wireStepAux struct {
+	head  *wireStepEntry
+	tail  *wireStepEntry
+	count int
+
+	sendHead  *wireSendTimeNode
+	sendTail  *wireSendTimeNode
+	sendCount int
+	sendByKey map[string]*wireSendTimeNode
+
+	genHead  *wireGenerationNode
+	genTail  *wireGenerationNode
+	genCount int
+	genByKey map[string]*wireGenerationNode
+
+	gzipDisabledSinceMs int64
+}
+
+// wireAuxByClient 按 *Client 缓存辅助索引；Client 生命周期内复用，进程内
+// 通常只有个位数 Client，条目本身很小。测试可通过 dropWireAux 清理。
+var wireAuxByClient sync.Map // *Client -> *wireStepAux
+
+func dropWireAux(c *Client) {
+	if c != nil {
+		wireAuxByClient.Delete(c)
+	}
 }
 
 func randomUUIDv7(nowMs int64) string {
@@ -216,6 +293,24 @@ func randomUUIDv7(nowMs int64) string {
 // deriveConversationID 按 (uid, scope) 确定性派生账号隔离的 X-Conversation-ID。
 func deriveConversationID(uid, scope string) string {
 	return wireUUIDv7(wireSeed("conv", uid, scope), wbDeterministicEpochMs)
+}
+
+// wireMessagesDefinitelyEmpty 保守判断消息在 EnsureUpstreamMessagesWithReplay
+// 之后必然为空（全部 content 空白且无 tool_calls/tool_call_id）。只有确定
+// 不会发出的请求才跳过步状态写入，避免误伤非空消息。
+func wireMessagesDefinitelyEmpty(messages []map[string]any) bool {
+	if len(messages) == 0 {
+		return true
+	}
+	for _, msg := range messages {
+		if !messageContentEmpty(msg["content"]) {
+			return false
+		}
+		if len(asAnySlice(msg["tool_calls"])) > 0 || msg["tool_call_id"] != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // wireMessagesFingerprint 标识一次具体请求的消息形态：
@@ -250,92 +345,405 @@ func lastUserTurn(messages []map[string]any) (lastUserIdx int, turnScope string)
 	return -1, "no-user:empty"
 }
 
-func (c *Client) pruneWireStepsLocked(nowMs int64) {
+// wireMessageID 派生步 MessageID。generation=0 时与文档 §4.4 的公式逐字节一致；
+// 状态条目因 TTL 过期/容量淘汰重新开始后 generation>0，避免跨 TTL 复用同一 step0 ID。
+func wireMessageID(uid, convID, turnID string, stepIndex, generation int, baseMs int64) string {
+	scope := convID + "\x1e" + turnID + "\x1e" + strconv.Itoa(stepIndex)
+	if generation > 0 {
+		scope += "\x1e" + strconv.Itoa(generation)
+	}
+	return wireUUIDv7Hex(wireSeed("msg", uid, scope), baseMs)
+}
+
+func (c *Client) wireAuxLocked(nowMs int64) *wireStepAux {
+	var aux *wireStepAux
+	if v, ok := wireAuxByClient.Load(c); ok {
+		aux, _ = v.(*wireStepAux)
+	}
+	if aux == nil {
+		aux = &wireStepAux{}
+		wireAuxByClient.Store(c, aux)
+	}
 	if c.wireState.steps == nil {
 		c.wireState.steps = map[string]*wireStepEntry{}
-		return
 	}
-	if len(c.wireState.steps) == 0 {
-		return
+	// 外部（测试/调试）直接改写 steps map 时，长度会与索引不一致；此时仅在
+	// 索引失配的首次调用重建一次，常规路径是 O(1) 比较。
+	if aux.count != len(c.wireState.steps) {
+		aux.rebuildStepsLocked(c.wireState.steps)
 	}
-	cutoff := nowMs - wireStepTTLMs
-	for key, entry := range c.wireState.steps {
-		if entry == nil || entry.UpdatedAt < cutoff {
-			delete(c.wireState.steps, key)
+	return aux
+}
+
+func (a *wireStepAux) rebuildStepsLocked(steps map[string]*wireStepEntry) {
+	a.head, a.tail, a.count = nil, nil, 0
+	entries := make([]*wireStepEntry, 0, len(steps))
+	for k, e := range steps {
+		if e == nil {
+			delete(steps, k)
+			continue
 		}
+		e.key = k
+		e.prev, e.next = nil, nil
+		e.inLRU = false
+		entries = append(entries, e)
 	}
-	for len(c.wireState.steps) >= wireStepMaxEntries {
-		var oldestKey string
-		var oldest int64
-		first := true
-		for k, e := range c.wireState.steps {
-			if first || e.UpdatedAt < oldest {
-				oldestKey, oldest, first = k, e.UpdatedAt, false
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].UpdatedAt != entries[j].UpdatedAt {
+			return entries[i].UpdatedAt < entries[j].UpdatedAt
+		}
+		return entries[i].key < entries[j].key
+	})
+	for _, e := range entries {
+		a.linkTail(e)
+	}
+}
+
+func (a *wireStepAux) linkTail(e *wireStepEntry) {
+	e.prev = a.tail
+	e.next = nil
+	if a.tail != nil {
+		a.tail.next = e
+	} else {
+		a.head = e
+	}
+	a.tail = e
+	e.inLRU = true
+	a.count++
+}
+
+func (a *wireStepAux) unlink(e *wireStepEntry) {
+	if !e.inLRU {
+		return
+	}
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		a.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		a.tail = e.prev
+	}
+	e.prev, e.next = nil, nil
+	e.inLRU = false
+	if a.count > 0 {
+		a.count--
+	}
+}
+
+func (a *wireStepAux) moveTail(e *wireStepEntry) {
+	if a.tail == e {
+		return
+	}
+	if e.inLRU {
+		a.unlink(e)
+	}
+	a.linkTail(e)
+}
+
+func (c *Client) bumpWireGenerationLocked(a *wireStepAux, key string, oldGen int) {
+	if key == "" {
+		return
+	}
+	if a.genByKey == nil {
+		a.genByKey = map[string]*wireGenerationNode{}
+	}
+	if n := a.genByKey[key]; n != nil {
+		if oldGen >= n.gen {
+			n.gen = oldGen + 1
+		} else {
+			n.gen++
+		}
+		// move to tail
+		if a.genTail != n {
+			if n.prev != nil {
+				n.prev.next = n.next
+			} else {
+				a.genHead = n.next
 			}
+			if n.next != nil {
+				n.next.prev = n.prev
+			}
+			n.prev, n.next = a.genTail, nil
+			if a.genTail != nil {
+				a.genTail.next = n
+			} else {
+				a.genHead = n
+			}
+			a.genTail = n
 		}
-		if oldestKey == "" {
-			break
+	} else {
+		n := &wireGenerationNode{key: key, gen: oldGen + 1}
+		a.genByKey[key] = n
+		n.prev = a.genTail
+		if a.genTail != nil {
+			a.genTail.next = n
+		} else {
+			a.genHead = n
 		}
-		delete(c.wireState.steps, oldestKey)
+		a.genTail = n
+		a.genCount++
+	}
+	for a.genCount > wireStepMaxEntries && a.genHead != nil {
+		h := a.genHead
+		a.genHead = h.next
+		if a.genHead != nil {
+			a.genHead.prev = nil
+		} else {
+			a.genTail = nil
+		}
+		delete(a.genByKey, h.key)
+		a.genCount--
+	}
+}
+
+func (c *Client) removeWireEntryLocked(a *wireStepAux, e *wireStepEntry, bumpGen bool) {
+	if e == nil {
+		return
+	}
+	a.unlink(e)
+	if e.key != "" {
+		if c.wireState.steps[e.key] == e {
+			delete(c.wireState.steps, e.key)
+		}
+		if bumpGen {
+			c.bumpWireGenerationLocked(a, e.key, e.Generation)
+		}
+	}
+	e.key = ""
+}
+
+func (c *Client) pruneWireStepsWithAuxLocked(a *wireStepAux, nowMs int64) {
+	// gzip 运行期禁用的冷却（见 maybeReenableGzipLocked）挂在同一把锁下。
+	c.maybeReenableGzipLocked(a, nowMs)
+	cutoff := nowMs - wireStepTTLMs
+	// LRU 列表按最近访问排序，最老条目都在队首；只有过期队列前缀会被清理，
+	// 不再每次请求扫描整个 map。非队首的过期条目在按 key 访问时单独判定。
+	for a.head != nil && a.head.UpdatedAt < cutoff {
+		c.removeWireEntryLocked(a, a.head, true)
+	}
+	// 外部直接预填造成超表时也只做一次 O(k) 淘汰（常规路径 count 不超过上限，
+	// 这里直接跳过），保证任意入口后表大小都 <= wireStepMaxEntries。
+	for a.count > wireStepMaxEntries && a.head != nil {
+		c.removeWireEntryLocked(a, a.head, true)
+	}
+}
+
+func (c *Client) pruneWireStepsLocked(nowMs int64) {
+	a := c.wireAuxLocked(nowMs)
+	c.pruneWireStepsWithAuxLocked(a, nowMs)
+}
+
+func (c *Client) getWireEntryLocked(a *wireStepAux, key string, nowMs int64) *wireStepEntry {
+	e := c.wireState.steps[key]
+	if e == nil {
+		return nil
+	}
+	if e.UpdatedAt < nowMs-wireStepTTLMs {
+		c.removeWireEntryLocked(a, e, true)
+		return nil
+	}
+	if !e.inLRU {
+		e.key = key
+		a.linkTail(e)
+	}
+	return e
+}
+
+func (c *Client) insertWireEntryLocked(a *wireStepAux, key string, nowMs int64) *wireStepEntry {
+	gen := 0
+	if n := a.genByKey[key]; n != nil {
+		gen = n.gen
+	}
+	e := &wireStepEntry{UpdatedAt: nowMs, Generation: gen, key: key}
+	c.wireState.steps[key] = e
+	a.linkTail(e)
+	for a.count > wireStepMaxEntries && a.head != nil {
+		c.removeWireEntryLocked(a, a.head, true)
+	}
+	return e
+}
+
+func (c *Client) touchWireEntryLocked(a *wireStepAux, e *wireStepEntry, nowMs int64) {
+	e.UpdatedAt = nowMs
+	a.moveTail(e)
+}
+
+// wireEntryNextStep 取下一个单调步序；兼容测试直接预填旧结构（StepIndex 为 0）
+// 或旧状态（NextStep 未写）的情况，避免步序回退。
+func wireEntryNextStep(entry *wireStepEntry) int {
+	next := entry.NextStep
+	fallback := len(entry.Committed) + len(entry.Attempts)
+	if fallback > next {
+		next = fallback
+	}
+	for _, cs := range entry.Committed {
+		if cs.StepIndex+1 > next {
+			next = cs.StepIndex + 1
+		}
+	}
+	for _, attempt := range entry.Attempts {
+		if attempt.StepIndex+1 > next {
+			next = attempt.StepIndex + 1
+		}
+	}
+	return next
+}
+
+// wireLatestMessageID 返回步序最高的 messageID（在途尝试优先于已提交步），
+// 作为下一步 previous，避免并发乱序提交时 previous 回退到较旧消息。
+func wireLatestMessageID(entry *wireStepEntry) string {
+	bestIdx := -1
+	best := ""
+	for _, cs := range entry.Committed {
+		if cs.StepIndex >= bestIdx {
+			bestIdx = cs.StepIndex
+			best = cs.MessageID
+		}
+	}
+	for _, attempt := range entry.Attempts {
+		if attempt.StepIndex >= bestIdx {
+			bestIdx = attempt.StepIndex
+			best = attempt.MessageID
+		}
+	}
+	return best
+}
+
+func trimCommittedWindow(committed []wireCommittedStep) []wireCommittedStep {
+	if len(committed) <= wireStepMaxCommitted {
+		return committed
+	}
+	trimmed := make([]wireCommittedStep, wireStepMaxCommitted)
+	copy(trimmed, committed[len(committed)-wireStepMaxCommitted:])
+	return trimmed
+}
+
+func trimAttemptWindow(attempts []wireStepAttempt) []wireStepAttempt {
+	if len(attempts) <= wireStepMaxAttempts {
+		return attempts
+	}
+	trimmed := make([]wireStepAttempt, wireStepMaxAttempts)
+	copy(trimmed, attempts[len(attempts)-wireStepMaxAttempts:])
+	return trimmed
+}
+
+// markGzipDisabled 记录 gzip 被禁用的实际时间点，供冷却按时间判断。
+func (c *Client) markGzipDisabled(nowMs int64) {
+	if c == nil {
+		return
+	}
+	c.wireState.mu.Lock()
+	a := c.wireAuxLocked(nowMs)
+	c.gzipDisabled.Store(true)
+	a.gzipDisabledSinceMs = nowMs
+	c.wireState.mu.Unlock()
+}
+
+// gzipDisabledAt 按请求时间判断 gzip 是否仍处于禁用冷却期；冷却到期时
+// 立即清除禁用标记，即使期间没有任何请求（稀疏流量不必等第二次请求）。
+func (c *Client) gzipDisabledAt(nowMs int64) bool {
+	if c == nil || !c.gzipDisabled.Load() {
+		return false
+	}
+	c.wireState.mu.Lock()
+	a := c.wireAuxLocked(nowMs)
+	c.maybeReenableGzipLocked(a, nowMs)
+	disabled := c.gzipDisabled.Load()
+	c.wireState.mu.Unlock()
+	return disabled
+}
+
+// maybeReenableGzipLocked 在冷却期结束后清除进程级 gzipDisabled 标记。
+// 兼容测试/旧路径直接 Store(true) 未记录时间点的情况：首次遇到时以当前
+// 请求时间起算；正常路径由 markGzipDisabled 记录真实禁用时间。
+func (c *Client) maybeReenableGzipLocked(a *wireStepAux, nowMs int64) {
+	if c == nil || !c.gzipDisabled.Load() {
+		return
+	}
+	if a.gzipDisabledSinceMs == 0 {
+		a.gzipDisabledSinceMs = nowMs
+		return
+	}
+	if nowMs-a.gzipDisabledSinceMs >= wireGzipRetryCooldownMs {
+		c.gzipDisabled.Store(false)
+		a.gzipDisabledSinceMs = 0
 	}
 }
 
 // peekWireStep 在发送前取该 (uid, conversationID, turnID) 的下一/当前步：
 //   - 已提交步或待提交尝试命中同一消息指纹 => 重试复用同一 messageID/stepIndex/previous；
-//   - 新指纹（工具续步）=> stepIndex = 已提交+在途尝试数，previous = 上一实际发出 messageID；
+//   - 新指纹（工具续步）=> stepIndex 单调递增，previous = 上一实际发出 messageID；
 //   - 换 uid/会话/新轮 => 新状态条目，从 stepIndex=0、无 previous 开始。
 func (c *Client) peekWireStep(uid, convID, turnID, fingerprint string, baseMs, nowMs int64) (stepIndex int, messageID, previousMessageID string) {
-	derive := func(idx int) string {
-		return wireUUIDv7Hex(wireSeed("msg", uid, convID+"\x1e"+turnID+"\x1e"+strconv.Itoa(idx)), baseMs)
-	}
 	if c == nil {
-		return 0, derive(0), ""
+		return 0, wireMessageID(uid, convID, turnID, 0, 0, baseMs), ""
 	}
 	key := uid + "\x00" + convID + "\x00" + turnID
 	c.wireState.mu.Lock()
 	defer c.wireState.mu.Unlock()
-	c.pruneWireStepsLocked(nowMs)
-	entry := c.wireState.steps[key]
+	a := c.wireAuxLocked(nowMs)
+	c.pruneWireStepsWithAuxLocked(a, nowMs)
+	entry := c.getWireEntryLocked(a, key, nowMs)
 	if entry == nil {
-		entry = &wireStepEntry{}
-		c.wireState.steps[key] = entry
+		entry = c.insertWireEntryLocked(a, key, nowMs)
 	}
 	for i := len(entry.Committed) - 1; i >= 0; i-- {
 		if entry.Committed[i].Fingerprint == fingerprint {
-			prev := ""
-			if i > 0 {
+			prev := entry.Committed[i].PreviousMessageID
+			if prev == "" && i > 0 {
 				prev = entry.Committed[i-1].MessageID
 			}
-			entry.UpdatedAt = nowMs
-			return i, entry.Committed[i].MessageID, prev
+			c.touchWireEntryLocked(a, entry, nowMs)
+			return entry.Committed[i].StepIndex, entry.Committed[i].MessageID, prev
 		}
 	}
 	for _, attempt := range entry.Attempts {
 		if attempt.Fingerprint == fingerprint {
-			entry.UpdatedAt = nowMs
+			c.touchWireEntryLocked(a, entry, nowMs)
 			return attempt.StepIndex, attempt.MessageID, attempt.PreviousMessageID
 		}
 	}
-	stepIndex = len(entry.Committed) + len(entry.Attempts)
-	if stepIndex > 0 {
-		if len(entry.Attempts) > 0 {
-			previousMessageID = entry.Attempts[len(entry.Attempts)-1].MessageID
-		} else if len(entry.Committed) > 0 {
-			previousMessageID = entry.Committed[len(entry.Committed)-1].MessageID
-		}
-	}
-	messageID = derive(stepIndex)
-	entry.Attempts = append(entry.Attempts, wireStepAttempt{
+	stepIndex = wireEntryNextStep(entry)
+	entry.NextStep = stepIndex + 1
+	previousMessageID = wireLatestMessageID(entry)
+	messageID = wireMessageID(uid, convID, turnID, stepIndex, entry.Generation, baseMs)
+	attempt := wireStepAttempt{
 		Fingerprint:       fingerprint,
 		MessageID:         messageID,
 		StepIndex:         stepIndex,
 		PreviousMessageID: previousMessageID,
-	})
-	if len(entry.Attempts) > wireStepMaxAttempts {
-		entry.Attempts = entry.Attempts[len(entry.Attempts)-wireStepMaxAttempts:]
 	}
-	entry.UpdatedAt = nowMs
+	entry.Attempts = append(entry.Attempts, attempt)
+	entry.Attempts = trimAttemptWindow(entry.Attempts)
+	recordWireIssued(entry, attempt)
+	c.touchWireEntryLocked(a, entry, nowMs)
 	return stepIndex, messageID, previousMessageID
+}
+
+// recordWireIssued 记录已分配 messageID 的原始步序；超出上限时淘汰步序最旧
+// 的记录（最近的 attempt/committed 仍可覆盖绝大多数迟到提交）。
+func recordWireIssued(entry *wireStepEntry, attempt wireStepAttempt) {
+	if entry.Issued == nil {
+		entry.Issued = make(map[string]wireStepAttempt, wireStepMaxAttempts+8)
+	}
+	entry.Issued[attempt.MessageID] = attempt
+	for len(entry.Issued) > wireStepMaxIssued {
+		dropKey := ""
+		dropStep := int(^uint(0) >> 1)
+		for k, a := range entry.Issued {
+			if a.StepIndex < dropStep || (a.StepIndex == dropStep && (dropKey == "" || k < dropKey)) {
+				dropStep = a.StepIndex
+				dropKey = k
+			}
+		}
+		if dropKey == "" {
+			break
+		}
+		delete(entry.Issued, dropKey)
+	}
 }
 
 // commitWireStep 在上游成功完成一次模型调用后推进步状态；同一 messageID 重复提交幂等。
@@ -346,15 +754,20 @@ func (c *Client) commitWireStep(uid, convID, turnID, fingerprint, messageID stri
 	key := uid + "\x00" + convID + "\x00" + turnID
 	c.wireState.mu.Lock()
 	defer c.wireState.mu.Unlock()
-	c.pruneWireStepsLocked(nowMs)
-	entry := c.wireState.steps[key]
+	a := c.wireAuxLocked(nowMs)
+	c.pruneWireStepsWithAuxLocked(a, nowMs)
+	entry := c.getWireEntryLocked(a, key, nowMs)
 	if entry == nil {
-		entry = &wireStepEntry{}
-		c.wireState.steps[key] = entry
+		entry = c.insertWireEntryLocked(a, key, nowMs)
 	}
+	stepIndex := -1
+	prev := ""
+	issued, hasIssued := entry.Issued[messageID]
 	kept := entry.Attempts[:0]
 	for _, attempt := range entry.Attempts {
-		if attempt.MessageID == messageID || attempt.Fingerprint == fingerprint {
+		if attempt.MessageID == messageID {
+			stepIndex = attempt.StepIndex
+			prev = attempt.PreviousMessageID
 			continue
 		}
 		kept = append(kept, attempt)
@@ -362,15 +775,36 @@ func (c *Client) commitWireStep(uid, convID, turnID, fingerprint, messageID stri
 	entry.Attempts = kept
 	for _, committed := range entry.Committed {
 		if committed.MessageID == messageID {
-			entry.UpdatedAt = nowMs
+			delete(entry.Issued, messageID)
+			if stepIndex+1 > entry.NextStep {
+				entry.NextStep = stepIndex + 1
+			}
+			c.touchWireEntryLocked(a, entry, nowMs)
 			return
 		}
 	}
-	entry.Committed = append(entry.Committed, wireCommittedStep{MessageID: messageID, Fingerprint: fingerprint})
-	if len(entry.Committed) > wireStepMaxCommitted {
-		entry.Committed = entry.Committed[len(entry.Committed)-wireStepMaxCommitted:]
+	if stepIndex < 0 && hasIssued {
+		// attempt 已被 16 条滑窗淘汰，但该 messageID 是先前实际分配过的旧
+		// attempt：沿用创建时的步序/previous，不能当新步接到最新消息后面。
+		stepIndex = issued.StepIndex
+		prev = issued.PreviousMessageID
 	}
-	entry.UpdatedAt = nowMs
+	if stepIndex < 0 {
+		stepIndex = wireEntryNextStep(entry)
+		prev = wireLatestMessageID(entry)
+	}
+	delete(entry.Issued, messageID)
+	if stepIndex+1 > entry.NextStep {
+		entry.NextStep = stepIndex + 1
+	}
+	entry.Committed = append(entry.Committed, wireCommittedStep{
+		MessageID:         messageID,
+		Fingerprint:       fingerprint,
+		StepIndex:         stepIndex,
+		PreviousMessageID: prev,
+	})
+	entry.Committed = trimCommittedWindow(entry.Committed)
+	c.touchWireEntryLocked(a, entry, nowMs)
 }
 
 func (c *Client) resolveWireIDs(opts ChatOptions, now time.Time) WireIDs {
@@ -418,6 +852,9 @@ func (c *Client) resolveWireIDs(opts ChatOptions, now time.Time) WireIDs {
 	parentSeed := wireSeed("pspan", uid, convID)
 	parentSpanID := hex.EncodeToString(parentSeed[:8])
 
+	// 空请求（含归一化后必为空的消息）不会被 Complete 发出，不能消费/写入
+	// 步状态与 sendTimes，否则后续真实请求会被推到 step1 或继承空的在途尝试。
+	emptyRequest := wireMessagesDefinitelyEmpty(opts.Messages)
 	stepIndex := 0
 	messageID := ""
 	prevMessageID := ""
@@ -425,13 +862,19 @@ func (c *Client) resolveWireIDs(opts ChatOptions, now time.Time) WireIDs {
 		stepIndex = override.StepIndex
 		prevMessageID = strings.ToLower(strings.TrimSpace(override.PreviousMessageID))
 		messageID = wireUUIDv7Hex(wireSeed("msg", uid, convID+"\x1e"+turnID+"\x1e"+strconv.Itoa(stepIndex)), baseMs)
+	} else if emptyRequest {
+		// 仍返回确定性的 step0 ID（仅 headers/诊断调用可能用到），但不落状态。
+		messageID = wireMessageID(uid, convID, turnID, 0, 0, baseMs)
 	} else {
 		fingerprint := wireMessagesFingerprint(opts.Messages)
 		stepIndex, messageID, prevMessageID = c.peekWireStep(uid, convID, turnID, fingerprint, baseMs, nowMs)
 	}
 	spanSeed := wireSeed("span", uid, messageID)
 	spanID := hex.EncodeToString(spanSeed[:8])
-	sendMs := c.clientSendTimeMs(uid, convID, turnID, nowMs)
+	sendMs := nowMs
+	if !emptyRequest {
+		sendMs = c.clientSendTimeMs(uid, convID, turnID, nowMs)
+	}
 
 	ids := WireIDs{
 		ConversationID:        convID,
@@ -485,6 +928,8 @@ func (c *Client) resolveWireIDs(opts ChatOptions, now time.Time) WireIDs {
 }
 
 // clientSendTimeMs 同号同轮重试复用首次发送毫秒；换号/新轮重新计。
+// 表项按 LRU 淘汰（命中会移到队尾，不丢原值），洪泛 4096 个新 key 时只逐出
+// 最老条目，不再整表清空导致活跃重试链丢失首次发送时间；同时按 2h TTL 过期。
 func (c *Client) clientSendTimeMs(uid, convID, turnID string, nowMs int64) int64 {
 	if c == nil {
 		return nowMs
@@ -495,23 +940,118 @@ func (c *Client) clientSendTimeMs(uid, convID, turnID string, nowMs int64) int64
 	if c.wireState.sendTimes == nil {
 		c.wireState.sendTimes = map[string]int64{}
 	}
+	a := c.wireAuxLocked(nowMs)
+	c.syncSendTimesLocked(a)
 	if v, ok := c.wireState.sendTimes[key]; ok {
-		return v
-	}
-	// 粗略清理超过 2 小时的旧条目，避免进程长跑无限增长。
-	if len(c.wireState.sendTimes) > 4096 {
-		cutoff := nowMs - 2*60*60*1000
-		for k, v := range c.wireState.sendTimes {
-			if v < cutoff {
-				delete(c.wireState.sendTimes, k)
+		if v >= nowMs-wireStepTTLMs {
+			if n := a.sendByKey[key]; n != nil {
+				c.moveSendNodeTailLocked(a, n)
 			}
+			return v
 		}
-		if len(c.wireState.sendTimes) > 4096 {
-			c.wireState.sendTimes = map[string]int64{}
+		if n := a.sendByKey[key]; n != nil {
+			c.removeSendNodeLocked(a, n)
+		} else {
+			delete(c.wireState.sendTimes, key)
 		}
 	}
+	n := &wireSendTimeNode{key: key, value: nowMs}
+	if a.sendByKey == nil {
+		a.sendByKey = map[string]*wireSendTimeNode{}
+	}
+	a.sendByKey[key] = n
+	n.prev = a.sendTail
+	if a.sendTail != nil {
+		a.sendTail.next = n
+	} else {
+		a.sendHead = n
+	}
+	a.sendTail = n
+	a.sendCount++
 	c.wireState.sendTimes[key] = nowMs
+	for a.sendCount > wireSendTimeMaxEntries && a.sendHead != nil {
+		c.removeSendNodeLocked(a, a.sendHead)
+	}
 	return nowMs
+}
+
+func (c *Client) syncSendTimesLocked(a *wireStepAux) {
+	if a.sendCount == len(c.wireState.sendTimes) {
+		return
+	}
+	a.sendHead, a.sendTail, a.sendCount = nil, nil, 0
+	a.sendByKey = make(map[string]*wireSendTimeNode, len(c.wireState.sendTimes))
+	nodes := make([]*wireSendTimeNode, 0, len(c.wireState.sendTimes))
+	for k, v := range c.wireState.sendTimes {
+		n := &wireSendTimeNode{key: k, value: v}
+		a.sendByKey[k] = n
+		nodes = append(nodes, n)
+	}
+	sort.Slice(nodes, func(i, j int) bool {
+		if nodes[i].value != nodes[j].value {
+			return nodes[i].value < nodes[j].value
+		}
+		return nodes[i].key < nodes[j].key
+	})
+	for _, n := range nodes {
+		n.prev = a.sendTail
+		if a.sendTail != nil {
+			a.sendTail.next = n
+		} else {
+			a.sendHead = n
+		}
+		a.sendTail = n
+		a.sendCount++
+	}
+	for a.sendCount > wireSendTimeMaxEntries && a.sendHead != nil {
+		c.removeSendNodeLocked(a, a.sendHead)
+	}
+}
+
+func (c *Client) moveSendNodeTailLocked(a *wireStepAux, n *wireSendTimeNode) {
+	if n == nil || a.sendTail == n {
+		return
+	}
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		a.sendHead = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	}
+	n.prev = a.sendTail
+	n.next = nil
+	if a.sendTail != nil {
+		a.sendTail.next = n
+	} else {
+		a.sendHead = n
+	}
+	a.sendTail = n
+}
+
+func (c *Client) removeSendNodeLocked(a *wireStepAux, n *wireSendTimeNode) {
+	if n == nil {
+		return
+	}
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		a.sendHead = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		a.sendTail = n.prev
+	}
+	n.prev, n.next = nil, nil
+	a.sendCount--
+	if a.sendByKey != nil && a.sendByKey[n.key] == n {
+		delete(a.sendByKey, n.key)
+	}
+	if v, ok := c.wireState.sendTimes[n.key]; ok && v == n.value {
+		delete(c.wireState.sendTimes, n.key)
+	}
 }
 
 // derivePromptCacheKey 按 §4.4 的 kind=pck 公式派生账号隔离后的 prompt_cache_key。
@@ -591,6 +1131,64 @@ var wireProtectedHeaders = map[string]bool{
 	"x-stainless-package-version": true, "x-stainless-retry-count": true,
 	"x-stainless-runtime": true, "x-stainless-runtime-version": true,
 	"x-stainless-timeout": true, "x-device-token": true,
+}
+
+// wireTrustedOverrideHeaders 是 TrustedExtraHeaders（仅进程内 models 身份模拟
+// 等受信任调用方）在 workbuddy-cli 下允许覆盖的生成头白名单。未信任
+// ExtraHeaders 仍受 wireProtectedHeaders/wireNoSendHeaders 拦截。
+var wireTrustedOverrideHeaders = map[string]bool{
+	"user-agent": true,
+	"x-ide-name": true, "x-ide-type": true, "x-ide-version": true,
+	"x-product-version": true, "x-env-id": true,
+	"x-client-version": true, "x-client-platform": true, "x-client-product": true,
+	"x-domain": true, "x-product": true,
+	"x-agent-intent": true, "x-agent-runtime": true, "x-agent-type": true,
+	"x-agent-core": true, "x-agent-purpose": true, "x-feature-module": true,
+}
+
+// isSensitiveForwardHeader 判断会暴露代理链/伪造来源或携带外部 API key 的
+// 转发头；legacy 与 workbuddy-cli 的未信任 ExtraHeaders 均不得注入。
+func isSensitiveForwardHeader(lower string) bool {
+	switch lower {
+	case "x-api-key", "api-key", "forwarded", "x-forwarded", "x-real-ip",
+		"x-original-forwarded-for", "x-client-ip", "true-client-ip":
+		return true
+	}
+	return strings.HasPrefix(lower, "x-forwarded-")
+}
+
+// forbiddenOutboundExtraHeaders 是不得经 ExtraHeaders/TrustedExtraHeaders 注入的
+// 请求边界/逐跳头；受信任来源（身份模拟白名单）同样不得设置。
+var forbiddenOutboundExtraHeaders = map[string]bool{
+	"host": true, "cookie": true, "set-cookie": true, "proxy-authorization": true,
+	"content-length": true, "transfer-encoding": true, "connection": true,
+	"upgrade": true, "te": true, "trailer": true, "keep-alive": true, "proxy-connection": true,
+}
+
+func isReservedExtraHeaderPrefix(lower string) bool {
+	return strings.HasPrefix(lower, "x-no-") || strings.HasPrefix(lower, "x-wb-") ||
+		strings.HasPrefix(lower, "x-stainless-") || strings.HasPrefix(lower, "x-expert-")
+}
+
+// outboundExtraHeaderAllowed 统一 legacy 与 workbuddy-cli 的 ExtraHeaders /
+// TrustedExtraHeaders 出站校验：校验名称/值，拒绝请求边界/逐跳/敏感转发头与
+// 保留前缀；trusted 仅额外允许覆盖 wireTrustedOverrideHeaders 白名单，其余
+// wireProtectedHeaders/wireNoSendHeaders 一律拒绝。
+func outboundExtraHeaderAllowed(key, value string, trusted bool) bool {
+	if !validHeaderName(key) || !validHeaderValue(value) {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(key))
+	if forbiddenOutboundExtraHeaders[lower] || isSensitiveForwardHeader(lower) || isReservedExtraHeaderPrefix(lower) {
+		return false
+	}
+	if trusted && wireTrustedOverrideHeaders[lower] {
+		return true
+	}
+	if wireProtectedHeaders[lower] || wireNoSendHeaders[lower] {
+		return false
+	}
+	return true
 }
 
 // wireNoSendHeaders 是 §2.1 明确不发送的头（workbuddy-cli 聊天请求）。
@@ -690,22 +1288,24 @@ func (c *Client) buildWorkBuddyCLIHeaders(opts ChatOptions, ids WireIDs) (http.H
 	rawHeaderSet(headers, "X-Trace-ID", ids.TraceID)
 	rawHeaderSet(headers, "X-Product", "SaaS")
 
-	for k, v := range opts.ExtraHeaders {
+	for _, k := range sortedExtraHeaderKeys(opts.ExtraHeaders) {
+		v := opts.ExtraHeaders[k]
 		key := strings.TrimSpace(k)
-		if key == "" || strings.TrimSpace(v) == "" {
+		if key == "" || strings.TrimSpace(v) == "" || !outboundExtraHeaderAllowed(key, v, false) {
+			continue
+		}
+		rawHeaderDeleteFold(headers, strings.ToLower(key))
+		rawHeaderSet(headers, key, v)
+	}
+	for _, k := range sortedExtraHeaderKeys(opts.TrustedExtraHeaders) {
+		v := opts.TrustedExtraHeaders[k]
+		key := strings.TrimSpace(k)
+		if key == "" || strings.TrimSpace(v) == "" || !outboundExtraHeaderAllowed(key, v, true) {
 			continue
 		}
 		lower := strings.ToLower(key)
-		if wireProtectedHeaders[lower] || wireNoSendHeaders[lower] {
-			continue
-		}
-		if strings.HasPrefix(lower, "x-stainless-") {
-			continue
-		}
-		if strings.HasPrefix(lower, "x-no-") || strings.HasPrefix(lower, "x-wb-") || strings.HasPrefix(lower, "x-expert-") {
-			continue
-		}
-		rawHeaderSet(headers, key, v)
+		rawHeaderDeleteFold(headers, lower)
+		rawHeaderSet(headers, canonicalTrustedHeaderName(lower), v)
 	}
 	trace := RequestTrace{
 		ConversationID:        ids.ConversationID,
@@ -713,6 +1313,66 @@ func (c *Client) buildWorkBuddyCLIHeaders(opts ChatOptions, ids WireIDs) (http.H
 		MessageID:             ids.MessageID,
 	}
 	return headers, trace
+}
+
+func sortedExtraHeaderKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// canonicalTrustedHeaderName keeps the wire-profile's expected raw casing for
+// known headers and canonicalizes unknown ones, so case-variant duplicates
+// collapse to a single header.
+func canonicalTrustedHeaderName(lower string) string {
+	switch lower {
+	case "user-agent":
+		return "User-Agent"
+	case "x-ide-name":
+		return "X-IDE-Name"
+	case "x-ide-type":
+		return "X-IDE-Type"
+	case "x-ide-version":
+		return "X-IDE-Version"
+	case "x-product-version":
+		return "X-Product-Version"
+	case "x-env-id":
+		return "X-Env-ID"
+	case "x-client-version":
+		return "X-Client-Version"
+	case "x-client-platform":
+		return "X-Client-Platform"
+	case "x-client-product":
+		return "X-Client-Product"
+	case "x-domain":
+		return "X-Domain"
+	case "x-product":
+		return "X-Product"
+	case "x-agent-intent":
+		return "X-Agent-Intent"
+	case "x-agent-runtime":
+		return "X-Agent-Runtime"
+	case "x-agent-type":
+		return "X-Agent-Type"
+	case "x-agent-core":
+		return "X-Agent-Core"
+	case "x-agent-purpose":
+		return "X-Agent-Purpose"
+	case "x-feature-module":
+		return "X-Feature-Module"
+	}
+	return http.CanonicalHeaderKey(lower)
+}
+
+func rawHeaderDeleteFold(h http.Header, lower string) {
+	for k := range h {
+		if strings.EqualFold(k, lower) {
+			delete(h, k)
+		}
+	}
 }
 
 func firstNonEmpty(values ...string) string {
@@ -770,32 +1430,67 @@ func marshalJSONNoEscape(v any) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
+type gzipCompressScratch struct {
+	buf bytes.Buffer
+	zw  *gzip.Writer
+}
+
+// gzipCompressPool 复用 gzip.Writer（内部约 800KB 压缩状态）与输出 buffer，
+// 避免每个小请求重建 writer 导致 ~815KB/op 的分配与并发尾延迟。
+// sync.Pool 保证并发 Get 到不同 scratch，Get 后到 Put 前无共享状态。
+var gzipCompressPool = sync.Pool{New: func() any {
+	s := &gzipCompressScratch{}
+	s.zw = gzip.NewWriter(&s.buf)
+	return s
+}}
+
+// gzipMaxRetainedBuffer 限制池内保留的输出 buffer 容量，避免一次超大请求
+// 把大块内存长期钉在池里；超出时归还空 buffer。
+const gzipMaxRetainedBuffer = 256 << 10
+
 func gzipCompress(payload []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	zw := gzip.NewWriter(&buf)
-	if _, err := zw.Write(payload); err != nil {
-		_ = zw.Close()
+	s := gzipCompressPool.Get().(*gzipCompressScratch)
+	s.buf.Reset()
+	s.zw.Reset(&s.buf)
+	_, err := s.zw.Write(payload)
+	if err == nil {
+		err = s.zw.Close()
+	} else {
+		_ = s.zw.Close()
+	}
+	if err != nil {
+		s.zw.Reset(io.Discard)
+		if s.buf.Cap() > gzipMaxRetainedBuffer {
+			s.buf = bytes.Buffer{}
+		} else {
+			s.buf.Reset()
+		}
+		gzipCompressPool.Put(s)
 		return nil, err
 	}
-	if err := zw.Close(); err != nil {
-		return nil, err
+	// 返回独立副本：buffer 归还池后可被下一个并发请求复用。
+	out := make([]byte, s.buf.Len())
+	copy(out, s.buf.Bytes())
+	s.zw.Reset(io.Discard)
+	if s.buf.Cap() > gzipMaxRetainedBuffer {
+		s.buf = bytes.Buffer{}
+	} else {
+		s.buf.Reset()
 	}
-	return buf.Bytes(), nil
+	gzipCompressPool.Put(s)
+	return out, nil
 }
 
 // isGzipParseFailure 判断响应是否表示上游无法解析 gzip 请求体（§3.5 回退条件）。
+// 415 只在响应体明确提到 gzip / Content-Encoding / 压缩请求体时回退；
+// 不再匹配泛化的 "encoding" 文案（如 charset/encoding unsupported），避免
+// 无关 415 误触发 gzip 禁用。
 func isGzipParseFailure(status int, raw []byte) bool {
 	text := string(raw)
 	lower := strings.ToLower(text)
 	if status == http.StatusUnsupportedMediaType {
-		// 415 仅在响应体确实指向 gzip/Content-Encoding 解析失败时才回退；
-		// 泛化的 415（空体/其它媒体类型）不得触发永久禁用 gzip。
 		if strings.Contains(lower, "gzip") || strings.Contains(lower, "content-encoding") ||
 			strings.Contains(lower, "content encoding") || strings.Contains(lower, "compressed") {
-			return true
-		}
-		if strings.Contains(lower, "encoding") && (strings.Contains(lower, "parse") || strings.Contains(lower, "invalid") ||
-			strings.Contains(lower, "unsupported") || strings.Contains(lower, "decode") || strings.Contains(lower, "failed")) {
 			return true
 		}
 		return false

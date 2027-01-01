@@ -33,16 +33,19 @@ import {
   extractAccountFromProfileResponse,
   formatProfileTime,
   hasIdentityDrift,
+  isEnterpriseProfileAccount,
+  isProfileRefreshStale,
   identityMismatchAccountUpdate,
   identityDriftFieldText,
   identityDriftTitle,
-  isEnterpriseAccount,
   isEnterpriseUsage,
   loginMethodLabel,
   mergeAccountProfileUpdate,
+  mergeProfileDerivedEnterpriseFields,
   maskedText,
   parseProfileResponse,
   PROFILE_PRIVACY_NOTE,
+  PROFILE_REFRESH_STALE_NOTICE,
   profileAccountTypeKey,
   profileAvatarInitial,
   profileHasAvatar,
@@ -70,16 +73,27 @@ interface AccountProfileModalProps {
   onClose: () => void;
 }
 
+// 后端 stale/updated:false 时的固定中文提示（不直接展示上游 warning 原文）。
+const PROFILE_STALE_NOTICE_FALLBACK = '已有更新缓存，本次刷新已跳过';
+
 /**
  * 头像：不再加载外部图片（原头像 URL 去 query 后实测 403），
  * 统一回退显示名首字母；hasAvatar 仅用于标注上游头像是否存在。
+ * aria-label 对超长名字截断，避免 10k 字符全名进入可访问性树。
  */
+export function profileAvatarAriaLabel(name: string, hasAvatar?: boolean): string {
+  const raw = String(name ?? '').trim() || '未命名用户';
+  const chars = Array.from(raw);
+  const shortName = chars.length > 40 ? `${chars.slice(0, 40).join('')}…` : raw;
+  return `${shortName}的头像（回退首字母${hasAvatar ? '，上游有头像但不加载外部图片' : ''}）`;
+}
+
 export function ProfileAvatar({ name, hasAvatar }: { name: string; hasAvatar?: boolean }) {
   const initial = profileAvatarInitial(name);
   return (
     <div
       role="img"
-      aria-label={`${name}的头像（回退首字母${hasAvatar ? '，上游有头像但不加载外部图片' : ''}）`}
+      aria-label={profileAvatarAriaLabel(name, hasAvatar)}
       data-has-avatar={hasAvatar ? 'true' : 'false'}
       className="w-14 h-14 rounded-full border border-[var(--border)] bg-[var(--surface-2)] text-[var(--fg-2)] ds-heading text-lg flex items-center justify-center shrink-0 select-none"
     >
@@ -179,6 +193,8 @@ export function AccountProfileModal({
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [errorKind, setErrorKind] = useState<'' | 'load' | 'refresh'>('');
+  const [errorTitle, setErrorTitle] = useState('');
+  const [notice, setNotice] = useState('');
   const [usageBusy, setUsageBusy] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [settledAccountId, setSettledAccountId] = useState('');
@@ -200,6 +216,8 @@ export function AccountProfileModal({
       setRefreshing(true);
       setError('');
       setErrorKind('');
+      setErrorTitle('');
+      setNotice('');
       try {
         const data = await apiRequest<AccountProfileResponse>(
           `/direct-admin/api/codebuddy/accounts/${encodeURIComponent(id)}/profile/refresh`,
@@ -207,6 +225,20 @@ export function AccountProfileModal({
         );
         if (epoch !== epochRef.current) return;
         const next = parseProfileResponse(data);
+        // 后端标记 stale/updated:false：已有更新缓存，本次刷新被跳过。
+        // 不得清除漂移、不得写 identityVerifiedAt、不得覆盖 account；仅允许更新展示的 profile 缓存。
+        if (isProfileRefreshStale(data)) {
+          if (next) {
+            profileRef.current = next;
+            setProfile(next);
+          }
+          setNotice(PROFILE_REFRESH_STALE_NOTICE || PROFILE_STALE_NOTICE_FALLBACK);
+          setError('');
+          setErrorKind('');
+          setErrorTitle('');
+          showToast(PROFILE_REFRESH_STALE_NOTICE || PROFILE_STALE_NOTICE_FALLBACK, 'default');
+          return;
+        }
         // 刷新成功：优先用响应中的 account/accounts（含清除后的 identityDrift），
         // 响应未携带时按「刷新成功且身份一致」清除本地漂移标记，绝不因失败清除。
         const currentAccount = accountRef.current;
@@ -221,6 +253,9 @@ export function AccountProfileModal({
             identityVerifiedAt: Date.now(),
           };
         }
+        if (nextAccount && next) {
+          nextAccount = mergeProfileDerivedEnterpriseFields(nextAccount, next);
+        }
         if (nextAccount) {
           setAccountOverride(nextAccount);
           onAccountUpdatedRef.current?.(nextAccount);
@@ -230,6 +265,8 @@ export function AccountProfileModal({
           setProfile(next);
           setError('');
           setErrorKind('');
+          setErrorTitle('');
+          setNotice('');
           showToast(auto ? '用户资料已更新' : '用户资料已刷新', 'success');
         } else if (profileRef.current) {
           showToast('WorkBuddy 未返回新的资料，已保留上次缓存', 'default');
@@ -259,6 +296,7 @@ export function AccountProfileModal({
             '刷新用户资料失败：账号身份与 WorkBuddy 资料不一致（身份漂移），已暂停该账号自动选号；请重新登录或核对资料。';
           setError(driftMsg);
           setErrorKind('refresh');
+          setErrorTitle(msg);
           showToast(driftMsg, 'error');
         } else {
           const friendly =
@@ -266,9 +304,17 @@ export function AccountProfileModal({
               ? 'WorkBuddy 未返回有效资料，已保留上次缓存'
               : errorCode === 'refresh_in_progress'
                 ? '该账号资料正在刷新，请稍后重试'
-                : msg;
+                : errorCode === 'no_credentials'
+                  ? '该账号缺少可用凭据，请重新登录后再试'
+                  : errorCode === 'upstream_http_error' || errorCode === 'upstream_error'
+                    ? 'WorkBuddy 资料接口请求失败，请稍后重试'
+                    : errorCode === 'invalid_response'
+                      ? 'WorkBuddy 返回的资料格式异常，请稍后重试'
+                      : '请求失败，请稍后重试';
           setError(`刷新用户资料失败：${friendly}`);
           setErrorKind('refresh');
+          // 未净化上游/HTML 原文不直接展示，仅保留在 title 供排障。
+          setErrorTitle(msg);
           showToast(`刷新用户资料失败：${friendly}`, 'error');
         }
       } finally {
@@ -292,6 +338,8 @@ export function AccountProfileModal({
       setRefreshing(false);
       setError('');
       setErrorKind('');
+      setErrorTitle('');
+      setNotice('');
       setUsageBusy(false);
       return;
     }
@@ -306,6 +354,8 @@ export function AccountProfileModal({
     setRefreshing(false);
     setError('');
     setErrorKind('');
+    setErrorTitle('');
+    setNotice('');
     setUsageBusy(false);
     let cancelled = false;
     (async () => {
@@ -328,9 +378,18 @@ export function AccountProfileModal({
       } catch (e: unknown) {
         if (cancelled || epoch !== epochRef.current) return;
         const msg = e instanceof Error ? e.message : String(e);
+        const errorCode =
+          e instanceof ApiRequestError ? e.code : (e as { code?: unknown } | null)?.code;
+        const friendly =
+          errorCode === 'profile_empty'
+            ? 'WorkBuddy 未返回有效资料'
+            : errorCode === 'no_credentials'
+              ? '该账号缺少可用凭据，请重新登录后再试'
+              : '请求失败，请稍后重试';
         setLoading(false);
         setSettledAccountId(accountId);
-        setError(`读取用户画像缓存失败：${msg}`);
+        setError(`读取用户画像缓存失败：${friendly}`);
+        setErrorTitle(msg);
         setErrorKind('load');
       }
     })();
@@ -363,9 +422,9 @@ export function AccountProfileModal({
         return;
       }
       if (result && result.ok === false) {
+        if (result.superseded) return;
         const reason = result.error || '未知错误';
-        const enterpriseNow =
-          isEnterpriseAccount(profileRef.current) || isEnterpriseAccount(accountRef.current);
+        const enterpriseNow = isEnterpriseProfileAccount(accountRef.current, profileRef.current);
         showToast(
           enterpriseNow ? `企业积分查询失败：${reason}` : `余额查询失败：${reason}`,
           'error',
@@ -379,8 +438,7 @@ export function AccountProfileModal({
         return;
       }
       const reason = e instanceof Error ? e.message : String(e);
-      const enterpriseNow =
-        isEnterpriseAccount(profileRef.current) || isEnterpriseAccount(accountRef.current);
+      const enterpriseNow = isEnterpriseProfileAccount(accountRef.current, profileRef.current);
       showToast(
         enterpriseNow ? `企业积分查询失败：${reason}` : `余额查询失败：${reason}`,
         'error',
@@ -396,12 +454,13 @@ export function AccountProfileModal({
     }
   };
 
-  const activeAccount = accountOverride && accountOverride.id === accountId ? accountOverride : account;
-  const profileEnterprise = isEnterpriseAccount(profile);
-  const enterprise =
-    profile && profile.isEnterprise === false
-      ? false
-      : profileEnterprise || isEnterpriseAccount(activeAccount);
+  const liveAccount = account && account.id === accountId ? account : null;
+  const overrideFresh =
+    !!accountOverride &&
+    accountOverride.id === accountId &&
+    (!liveAccount || (accountOverride.updatedAt ?? 0) >= (liveAccount.updatedAt ?? 0));
+  const activeAccount = overrideFresh ? accountOverride : liveAccount;
+  const enterprise = isEnterpriseProfileAccount(activeAccount, profile);
   const displayName = profileDisplayName(
     profile,
     activeAccount?.label,
@@ -497,7 +556,7 @@ export function AccountProfileModal({
             size="xs"
             loading={refreshing}
             disabled={busy}
-            aria-label="刷新用户资料"
+            aria-label="刷新资料（用户资料）"
             onClick={() => void refreshProfile(accountId, epochRef.current, false)}
           >
             <RefreshCw className="w-3 h-3" />
@@ -505,9 +564,21 @@ export function AccountProfileModal({
           </Button>
         </div>
 
+        {notice && (
+          <div
+            id="profileNotice"
+            role="status"
+            className="ds-surface-2 p-3 text-[11px] leading-relaxed text-[var(--fg-2)] border-l-2 border-[var(--info)] flex items-start gap-2"
+          >
+            <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span className="min-w-0 break-words">{notice}</span>
+          </div>
+        )}
+
         {error && profile && (
           <div
             role="alert"
+            title={errorTitle || undefined}
             className="ds-surface-2 p-3 text-[11px] leading-relaxed text-[var(--warn)] border-l-2 border-[var(--warn)] flex flex-wrap items-center justify-between gap-2"
           >
             <span className="flex items-start gap-1.5 min-w-0 break-words">
@@ -533,6 +604,7 @@ export function AccountProfileModal({
           <div
             id="profileError"
             role="alert"
+            title={errorTitle || undefined}
             className="ds-surface-2 p-4 space-y-3 border-l-2 border-[var(--err)]"
           >
             <div className="flex items-start gap-2 text-xs text-[var(--err)]">
@@ -768,7 +840,7 @@ export function AccountProfileModal({
                     </p>
                   )}
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] text-[var(--fg-3)]">
+                    <span className="text-[11px] text-[var(--fg-3)] min-w-0 break-all">
                       {usageState === 'loaded'
                         ? `已加载账号 ${accountId} 的企业积分快照`
                         : '尚未加载企业积分快照'}
@@ -854,7 +926,7 @@ export function AccountProfileModal({
                     </p>
                   )}
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] text-[var(--fg-3)]">
+                    <span className="text-[11px] text-[var(--fg-3)] min-w-0 break-all">
                       {usage?.credits ? `已加载账号 ${accountId} 的资源快照` : '尚未加载资源快照'}
                     </span>
                     <Button

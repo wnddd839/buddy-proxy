@@ -42,6 +42,8 @@ export interface AccountUsageItem {
 export interface AccountUsageFetchResult {
   ok: boolean;
   error?: string;
+  /** 同一账号有更新的请求在途/已完成，本次响应已被丢弃（调用方应静默忽略）。 */
+  superseded?: boolean;
 }
 
 export interface AccountSummary {
@@ -57,6 +59,8 @@ export interface AccountSummary {
   accountType?: string;
   /** 兼容旧字段/画像类型；企业判定见 isEnterpriseAccount。 */
   type?: string;
+  /** 内嵌画像标记（部分旧状态/补丁会带 profile 对象；企业判定兼容）。 */
+  profile?: { isEnterprise?: boolean; accountType?: string; type?: string } | null;
   enterpriseName?: string;
   /** 仅表示上游存在头像；图片不再由前端外部加载，统一首字母回退。 */
   hasAvatar?: boolean;
@@ -87,6 +91,8 @@ export interface AccountSummary {
   /** 仅字段名（技术标识），绝不携带原始值。 */
   identityDriftFields?: string[];
   identityVerifiedAt?: number;
+  /** 服务端账号摘要更新时间（毫秒），用于与画像刷新补丁做新鲜度对账。 */
+  updatedAt?: number;
 }
 
 export interface AccountsPayload {
@@ -567,6 +573,7 @@ export interface AccountProfile {
   uid?: string;
   nickname?: string;
   preferredName?: string;
+  preferredNameSource?: string;
   /** 上游头像存在性标记；前端不加载外部图片，统一首字母回退。 */
   hasAvatar?: boolean;
   phoneMasked?: string;
@@ -604,6 +611,13 @@ export interface AccountProfileResponse {
   ok?: boolean;
   profile?: AccountProfile | null;
   cached?: boolean;
+  /** 后端已有更新的缓存，本次刷新被跳过（与 updated:false 同时出现）。 */
+  stale?: boolean;
+  /** false 表示本次刷新未写入缓存。 */
+  updated?: boolean;
+  warning?: string;
+  /** identity_mismatch 等错误响应里的漂移字段名（仅技术标识）。 */
+  fields?: string[];
   fetchedAt?: number | string | null;
   error?: string;
   /** 刷新成功时返回更新后的账号摘要（身份漂移已清除/更新）。 */

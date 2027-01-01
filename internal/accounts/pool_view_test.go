@@ -109,3 +109,35 @@ func TestPoolViewConcurrentWithWrites(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestPoolReadConcurrentWithMarkResult(t *testing.T) {
+	pool := accounts.NewPool(filepath.Join(t.TempDir(), "accounts.json"))
+	t.Cleanup(func() { _ = pool.Close() })
+	acc, _, err := pool.Upsert(accounts.CreateAccount(accounts.Account{Label: "r", BearerToken: "tok-read-race", Site: "domestic"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_ = pool.MarkResult(accounts.Selection{Source: "pool", Account: acc, Model: "m"}, true, "", 0, 0)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			store, err := pool.Read()
+			if err != nil {
+				t.Errorf("Read: %v", err)
+				return
+			}
+			if len(store.Accounts) != 1 || store.Accounts[0].ID != acc.ID {
+				t.Errorf("Read snapshot = %+v", store.Accounts)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}

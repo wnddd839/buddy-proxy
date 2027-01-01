@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -288,7 +289,16 @@ func (s *Server) authorizeAPI(w http.ResponseWriter, r *http.Request) (bool, str
 		var err error
 		binding, err = s.bindAccount(r, binding)
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusServiceUnavailable, openai.NewError(err.Error(), "account_unavailable"))
+			message := "绑定账号不可用，请联系管理员"
+			if errors.Is(err, accounts.ErrAccountNotFound) {
+				message = "绑定账号不存在，请联系管理员"
+			} else if isAccountStoreFailure(err) {
+				_, message = accountErrorClassification(err)
+			} else if !strings.Contains(err.Error(), "绑定账号") {
+				s.logInternalError("authorizeAPI: bind account pool read failed", err)
+				message = "账号池暂时不可用"
+			}
+			httputil.WriteJSON(w, http.StatusServiceUnavailable, openai.NewError(message, "account_unavailable"))
 			return false, ""
 		}
 	}
@@ -528,8 +538,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 			finish(true, 0, 0, 0, 0, "", provider.Usage{})
 			return
 		}
-		s.recordChatJournal(chatStarted, proxyRequestID, completeOpts, providerModel.PublicModel, false, false, err.Error(), provider.Usage{}, nil)
-		finish(false, 0, 0, 0, 0, err.Error(), provider.Usage{})
+		safeErr := sanitizeClientError(err)
+		s.recordChatJournal(chatStarted, proxyRequestID, completeOpts, providerModel.PublicModel, false, false, safeErr, provider.Usage{}, nil)
+		finish(false, 0, 0, 0, 0, safeErr, provider.Usage{})
 		s.writeChatError(w, http.StatusBadGateway, err)
 		return
 	}
@@ -688,8 +699,9 @@ func (s *Server) streamChat(
 			writeLocked(func() { done = true })
 			return
 		}
-		s.recordChatJournal(chatStarted, proxyRequestID, opts, providerModel.PublicModel, true, false, err.Error(), provider.Usage{}, nil)
-		finish(false, streamedChars, 0, 0, 0, err.Error(), provider.Usage{})
+		safeErr := sanitizeClientError(err)
+		s.recordChatJournal(chatStarted, proxyRequestID, opts, providerModel.PublicModel, true, false, safeErr, provider.Usage{}, nil)
+		finish(false, streamedChars, 0, 0, 0, safeErr, provider.Usage{})
 		typ, code := openai.ClassifyUpstream(err)
 		cause := openai.ClassifyCause(err)
 		retryAfter := openai.RetryAfter(err)
@@ -698,11 +710,11 @@ func (s *Server) streamChat(
 				w.Header().Set("Retry-After", retryAfter)
 			}
 			if !started {
-				httputil.WriteJSON(w, http.StatusBadGateway, openai.NewErrorDetail(err.Error(), typ, code, cause, retryAfter))
+				httputil.WriteJSON(w, http.StatusBadGateway, openai.NewErrorDetail(safeErr, typ, code, cause, retryAfter))
 				done = true
 				return
 			}
-			errObj := map[string]any{"message": err.Error(), "type": typ, "cause": cause}
+			errObj := map[string]any{"message": safeErr, "type": typ, "cause": cause}
 			if code != nil {
 				errObj["code"] = code
 			}
@@ -814,12 +826,21 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		cfg := s.Svc.Config()
 		configured := config.NormalizeWireProfile(cfg.WireProfile)
 		effective := provider.EffectiveWireProfile(configured, cfg.Product)
+		var protoStats map[string]int64
+		if s.Svc != nil && s.Svc.Provider != nil {
+			protoStats = s.Svc.Provider.ProtoStats()
+		}
+		if protoStats == nil {
+			protoStats = map[string]int64{}
+		}
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
 			"ok":                true,
 			"wireProfile":       effective,
 			"effectiveProfile":  effective,
 			"configuredProfile": configured,
+			"wireHttp2Disabled": cfg.WireHTTP2Disabled,
 			"headerNames":       provider.WireHeaderNames(effective),
+			"protoStats":        protoStats,
 		})
 		return
 	case path == "/direct-admin/api/usage" && r.Method == http.MethodGet:
@@ -917,7 +938,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 	case path == "/direct-admin/api/client-config/generate-key" && r.Method == http.MethodPost:
 		key, err := GenerateProxyAPIKey()
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			s.writeInternalError(w, "client-config generate key", err)
 			return
 		}
 		envPath := config.ResolveEnvFilePath()
@@ -928,10 +949,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		s.envMu.Lock()
 		if err := config.UpsertEnvFile(envPath, values); err != nil {
 			s.envMu.Unlock()
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{
-				"ok":    false,
-				"error": "API Key 已生成但写入 .env 失败: " + err.Error(),
-			})
+			s.writeInternalError(w, "client-config generate key env write", err)
 			return
 		}
 		s.Svc.SetAPIKey(key)
@@ -966,7 +984,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		}
 		key, err := GenerateProxyAPIKey()
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			s.writeInternalError(w, "client-config bound-key generate", err)
 			return
 		}
 		// 「读 APIKeys → 追加 → 落盘 + 写内存」是读改写，必须与其它
@@ -981,10 +999,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			envPath, err = s.persistBoundAPIKeys(next)
 		}()
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{
-				"ok":    false,
-				"error": "绑定 Key 已生成但写入 .env 失败: " + err.Error(),
-			})
+			s.writeInternalError(w, "client-config bound-key env write", err)
 			return
 		}
 		payload := s.clientConfigPayload(publicOrigin)
@@ -1033,10 +1048,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			return
 		}
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{
-				"ok":    false,
-				"error": "删除绑定 Key 后写入 .env 失败: " + err.Error(),
-			})
+			s.writeInternalError(w, "client-config bound-key env delete write", err)
 			return
 		}
 		payload := s.clientConfigPayload(publicOrigin)
@@ -1046,7 +1058,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 	case path == "/direct-admin/api/codebuddy/status" && r.Method == http.MethodGet:
 		store, err := s.Svc.Pool.Read()
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			s.writeAccountError(w, "codebuddy status pool read", err)
 			return
 		}
 		httputil.WriteJSON(w, http.StatusOK, s.summarizeStore(store, s.Svc.Pool.Path()))
@@ -1072,7 +1084,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		payload, err := s.Svc.StartOAuth(r.Context(), body.Site, body.Label, publicOrigin, body.ReuseExisting)
 		s.oauthMu.Unlock()
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": sanitizeClientError(err)})
 			return
 		}
 		httputil.WriteJSON(w, http.StatusOK, payload)
@@ -1082,7 +1094,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		payload, err := s.Svc.PollOAuth(r.Context(), publicOrigin)
 		s.oauthMu.Unlock()
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": sanitizeClientError(err)})
 			return
 		}
 		httputil.WriteJSON(w, http.StatusOK, payload)
@@ -1092,7 +1104,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		payload, err := s.Svc.PollOAuth(r.Context(), publicOrigin)
 		s.oauthMu.Unlock()
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": sanitizeClientError(err)})
 			return
 		}
 		httputil.WriteJSON(w, http.StatusOK, payload)
@@ -1100,7 +1112,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 	case path == "/direct-admin/api/codebuddy/accounts" && r.Method == http.MethodGet:
 		store, err := s.Svc.Pool.Read()
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			s.writeAccountError(w, "codebuddy accounts pool read", err)
 			return
 		}
 		httputil.WriteJSON(w, http.StatusOK, s.summarizeStore(store, s.Svc.Pool.Path()))
@@ -1120,7 +1132,8 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		site := config.NormalizeSite(strutil.First(r.URL.Query().Get("site"), s.Svc.ActivePoolSite()))
 		listed, err := s.Svc.ListModelsForSite(r.Context(), site, fresh)
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error(), "site": site})
+			s.logInternalError("codebuddy models refresh", err)
+			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": sanitizeClientError(err), "site": site})
 			return
 		}
 		httputil.WriteJSON(w, http.StatusOK, listed)
@@ -1129,7 +1142,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		site := config.NormalizeSite(strutil.First(r.URL.Query().Get("site"), s.Svc.ActivePoolSite()))
 		listed, err := s.Svc.ListModelsForSite(r.Context(), site, true)
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": sanitizeClientError(err)})
 			return
 		}
 		httputil.WriteJSON(w, http.StatusOK, listed)
@@ -1151,7 +1164,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 	case path == "/direct-admin/api/codebuddy/checkin" && r.Method == http.MethodPost:
 		store, err := s.Svc.Pool.Read()
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			s.writeAccountError(w, "codebuddy checkin pool read", err)
 			return
 		}
 		var body struct {
@@ -1175,7 +1188,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 				if errors.Is(err, billing.ErrCheckinAccountNotFound) {
 					code = http.StatusNotFound
 				}
-				httputil.WriteJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
+				httputil.WriteJSON(w, code, map[string]any{"ok": false, "error": sanitizeClientError(err)})
 				return
 			}
 		} else {
@@ -1195,7 +1208,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		}
 		store, err := s.ModelRoutes.Read()
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			s.writeInternalError(w, "model-routes read", err)
 			return
 		}
 		// 附带两站模型编目（缓存优先，不强制刷新）：两站并发、每站只取一次，
@@ -1262,9 +1275,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		if err != nil {
 			// 读不到现有表就不能合并写入：把损坏/不可读的文件当空表覆盖，
 			// 会静默清空整张路由表。
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{
-				"ok": false, "error": "读取现有路由失败，已拒绝写入：" + err.Error(),
-			})
+			s.writeInternalError(w, "model-routes read before write", err)
 			return
 		}
 		next := before
@@ -1289,7 +1300,11 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 			}
 		}
 		if err := s.ModelRoutes.Write(next); err != nil {
-			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			if strings.HasPrefix(err.Error(), "modelroute:") {
+				httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": sanitizeClientError(err)})
+			} else {
+				s.writeInternalError(w, "model-routes write", err)
+			}
 			return
 		}
 		// 路由表能改「请求打到哪个区、哪个模型」，属于高危配置：
@@ -1305,7 +1320,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 	case path == "/direct-admin/api/checkin-log" && r.Method == http.MethodGet:
 		entries, err := s.Checkin.Log().Read()
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			s.writeInternalError(w, "checkin-log read", err)
 			return
 		}
 		masked := make([]checkin.Entry, len(entries))
@@ -1326,7 +1341,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		}
 		store, err := s.Checkin.Rules()
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			s.writeInternalError(w, "checkin-config read", err)
 			return
 		}
 		cfg := s.Svc.Config()
@@ -1415,7 +1430,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		}
 		cfg, err := s.setQuotaFloor(*body.QuotaFloor)
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			s.writeInternalError(w, "quota-floor save", err)
 			return
 		}
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
@@ -1440,7 +1455,7 @@ func (s *Server) handleAdminAPI(w http.ResponseWriter, r *http.Request, path str
 		poolSite := config.NormalizeSite(strutil.First(body.Site, s.Svc.ActivePoolSite()))
 		model, err := s.Svc.ResolveChatTestModel(r.Context(), poolSite, body.Model)
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": sanitizeClientError(err)})
 			return
 		}
 		result := s.Svc.RunPoolChatTest(r.Context(), poolSite, model, gateway.RunPoolChatTestOptions{})
@@ -1487,8 +1502,9 @@ func (s *Server) handleAccountsImport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	parsed, err := accountimport.Parse([]byte(body.Text), accountimport.Options{
-		Site:  config.OptionalSite(body.Site),
-		Label: body.Label,
+		Site:    config.OptionalSite(body.Site),
+		Label:   body.Label,
+		Product: s.Svc.ActiveProduct(),
 	})
 	if err != nil {
 		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
@@ -1497,7 +1513,7 @@ func (s *Server) handleAccountsImport(w http.ResponseWriter, r *http.Request) {
 
 	store, err := s.Svc.Pool.Read()
 	if err != nil {
-		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		s.writeAccountError(w, "codebuddy accounts import pool read", err)
 		return
 	}
 	known := map[string]accounts.Account{}
@@ -1572,7 +1588,7 @@ func (s *Server) handleAccountsImport(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		s.writeAccountError(w, "codebuddy accounts import commit", err)
 		return
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]any{
@@ -1601,7 +1617,7 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 	case r.Method == http.MethodDelete && action == "":
 		store, err := s.Svc.Pool.Delete(id)
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
+			s.writeAccountError(w, "codebuddy account delete", err)
 			return
 		}
 		httputil.WriteJSON(w, http.StatusOK, s.summarizeStore(store, s.Svc.Pool.Path()))
@@ -1609,7 +1625,7 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 	case r.Method == http.MethodPost && (action == "enable" || action == "disable"):
 		account, store, err := s.Svc.Pool.SetEnabled(id, action == "enable")
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
+			s.writeAccountError(w, "codebuddy account set-enabled", err)
 			return
 		}
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
@@ -1639,7 +1655,13 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 		}
 		account, store, err := s.Svc.Pool.SetProxy(id, proxyURL)
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			status, message := accountErrorClassification(err)
+			if status == http.StatusInternalServerError && strings.HasPrefix(err.Error(), "egress:") {
+				status, message = http.StatusBadRequest, sanitizeClientError(err)
+			} else if status == http.StatusInternalServerError {
+				s.logInternalError("codebuddy account set-proxy", err)
+			}
+			httputil.WriteJSON(w, status, map[string]any{"ok": false, "error": message})
 			return
 		}
 		httputil.WriteJSON(w, http.StatusOK, map[string]any{
@@ -1655,7 +1677,7 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 		}
 		store, err := s.Svc.Pool.Read()
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			s.writeAccountError(w, "codebuddy account usage pool read", err)
 			return
 		}
 		var selected accounts.Account
@@ -1678,7 +1700,7 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 		baseline := s.Svc.Pool.QuotaBaseline(selected.ID)
 		usage, err := billing.FetchAccountUsage(r.Context(), s.Svc.Provider, selected, s.Svc.Config())
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": sanitizeClientError(err)})
 			return
 		}
 		quotaState := billing.QuotaStateFromUsage(usage, time.Now())
@@ -1704,7 +1726,7 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 	case r.Method == http.MethodPost && action == "refresh-token":
 		store, err := s.Svc.Pool.Read()
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			s.writeAccountError(w, "codebuddy account refresh-token pool read", err)
 			return
 		}
 		var selected accounts.Account
@@ -1728,12 +1750,12 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 			HTTPClient:   s.Svc.RefreshHTTPFor(selected),
 		})
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": sanitizeClientError(err)})
 			return
 		}
 		saved, store, err := s.Svc.SaveRefreshedToken(selected, token)
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			s.writeAccountError(w, "codebuddy account refresh-token persist", err)
 			return
 		}
 		verified, verifyStore, verifyErr := s.Svc.VerifyRefreshedIdentity(r.Context(), saved)
@@ -1761,7 +1783,7 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 	case r.Method == http.MethodPost && action == "test":
 		store, err := s.Svc.Pool.Read()
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			s.writeAccountError(w, "codebuddy account test pool read", err)
 			return
 		}
 		var selected accounts.Account
@@ -1791,7 +1813,7 @@ func (s *Server) handleAccountAction(w http.ResponseWriter, r *http.Request, pat
 		site := config.NormalizeSite(strutil.First(selected.Site, s.Svc.ActivePoolSite()))
 		model, err := s.Svc.ResolveChatTestModel(r.Context(), site, body.Model)
 		if err != nil {
-			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			httputil.WriteJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": sanitizeClientError(err)})
 			return
 		}
 		result := s.Svc.TestAccountChat(r.Context(), selected, model)
@@ -1855,7 +1877,7 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Set-Cookie", fmt.Sprintf("cursor_codebuddy_oauth=%s; Path=/; Max-Age=900; HttpOnly; SameSite=Lax", token))
 	payload, err := s.Svc.PollOAuth(r.Context(), publicOrigin)
 	if err != nil {
-		httputil.WriteHTML(w, http.StatusBadGateway, admin.LaunchPage("CodeBuddy 登录回调失败："+err.Error(), false))
+		httputil.WriteHTML(w, http.StatusBadGateway, admin.LaunchPage("CodeBuddy 登录回调失败："+sanitizeClientError(err), false))
 		return
 	}
 	ok, _ := payload["ok"].(bool)
@@ -1961,7 +1983,114 @@ func (s *Server) writeChatError(w http.ResponseWriter, status int, err error) {
 	if retryAfter != "" {
 		w.Header().Set("Retry-After", retryAfter)
 	}
-	httputil.WriteJSON(w, status, openai.NewErrorDetail(err.Error(), typ, code, cause, retryAfter))
+	if isAccountStoreFailure(err) {
+		status = http.StatusServiceUnavailable
+	}
+	httputil.WriteJSON(w, status, openai.NewErrorDetail(sanitizeClientError(err), typ, code, cause, retryAfter))
+}
+
+// sanitizeClientError bounds and redacts upstream error text before it is
+// echoed to clients, written to the journal or stored as LastError.
+func sanitizeClientError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if isAccountStoreFailure(err) {
+		// Store/pool failures embed absolute paths, sidecar filenames and
+		// internal details; never echo them to clients or journals.
+		_, message := accountErrorClassification(err)
+		return message
+	}
+	return redactInternalErrorDetails(provider.SanitizeErrorText(err.Error(), provider.MaxErrorBytes))
+}
+
+var (
+	// localFilePathRe matches absolute filesystem paths under common roots so
+	// I/O errors never expose the host layout to clients or journals.
+	localFilePathRe = regexp.MustCompile(`(?:[A-Za-z]:)?(?:/|\\\\)(?:home|tmp|var|etc|root|Users|private|mnt|opt|srv|run|proc|sys|dev)(?:/|\\\\)[^\s"'<>()\[\]{}]+`)
+	// accountStoreFileRe matches relative store/sidecar filenames that may be
+	// embedded in classification or backup messages.
+	accountStoreFileRe = regexp.MustCompile(`\baccounts\.json(?:\.[A-Za-z0-9._-]+)?`)
+)
+
+func redactInternalErrorDetails(text string) string {
+	if text == "" {
+		return text
+	}
+	text = localFilePathRe.ReplaceAllString(text, "[redacted-path]")
+	text = accountStoreFileRe.ReplaceAllString(text, "[redacted-store-file]")
+	return text
+}
+
+// isAccountStoreFailure reports whether err is an account-pool/store failure
+// whose raw text must not be returned to callers (paths, sidecar names,
+// internal details).
+func isAccountStoreFailure(err error) bool {
+	return errors.Is(err, accounts.ErrPoolClosed) ||
+		errors.Is(err, accounts.ErrStoreCorrupt) ||
+		errors.Is(err, accounts.ErrIdentityGuardDegraded)
+}
+
+// accountErrorClassification maps account-pool/store errors to a client-safe
+// HTTP status and message. The returned message is deliberately fixed and
+// never derived from err.Error(): readDisk failures include absolute paths
+// and backup/sidecar filenames. Unknown errors fall back to a generic 500 so
+// callers can log the original server-side.
+func accountErrorClassification(err error) (int, string) {
+	switch {
+	case err == nil:
+		return http.StatusOK, ""
+	case errors.Is(err, accounts.ErrAccountNotFound):
+		return http.StatusNotFound, "account not found"
+	case errors.Is(err, accounts.ErrNoCredentials):
+		return http.StatusBadRequest, "account has no credentials"
+	case errors.Is(err, accounts.ErrAccountDisabled):
+		return http.StatusConflict, "account is disabled"
+	case errors.Is(err, accounts.ErrAccountCoolingDown):
+		return http.StatusConflict, "account is cooling down"
+	case errors.Is(err, accounts.ErrQuotaBelowFloor):
+		return http.StatusConflict, "account is below the quota floor"
+	case errors.Is(err, accounts.ErrProfileStale):
+		return http.StatusConflict, "cached profile is newer than the snapshot"
+	case errors.Is(err, accounts.ErrProfileIdentityMismatch):
+		return http.StatusConflict, "account identity does not match the profile"
+	case errors.Is(err, accounts.ErrPoolClosed):
+		return http.StatusServiceUnavailable, "account pool is unavailable"
+	case errors.Is(err, accounts.ErrStoreCorrupt):
+		return http.StatusServiceUnavailable, "account store is unavailable"
+	case errors.Is(err, accounts.ErrIdentityGuardDegraded):
+		return http.StatusServiceUnavailable, "account pool is temporarily unavailable"
+	case errors.Is(err, accounts.ErrNoAccounts):
+		return http.StatusServiceUnavailable, "no enabled accounts with credentials are available"
+	default:
+		return http.StatusInternalServerError, "internal server error"
+	}
+}
+
+// logInternalError records an internal failure server-side without echoing
+// the raw error text to the client.
+func (s *Server) logInternalError(context string, err error) {
+	if err == nil || s == nil || s.Svc == nil || s.Svc.Log == nil {
+		return
+	}
+	s.Svc.Log.Warn(context, "error", sanitizeClientError(err))
+}
+
+// writeAccountError writes {"ok":false,"error":...} for account-pool/store
+// failures using the safe status/message classification.
+func (s *Server) writeAccountError(w http.ResponseWriter, context string, err error) {
+	status, message := accountErrorClassification(err)
+	if status == http.StatusInternalServerError {
+		s.logInternalError(context, err)
+	}
+	httputil.WriteJSON(w, status, map[string]any{"ok": false, "error": message})
+}
+
+// writeInternalError returns a fixed generic 500 body and logs the original
+// error server-side so local paths/sidecar filenames never reach clients.
+func (s *Server) writeInternalError(w http.ResponseWriter, context string, err error) {
+	s.logInternalError(context, err)
+	httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "internal server error"})
 }
 
 func mustJSON(value map[string]any) string {
@@ -2200,7 +2329,7 @@ func (s *Server) handleSystemPromptEvents(w http.ResponseWriter, r *http.Request
 	// 先取全日再过滤：否则「只看问题」的分页总数会算错。
 	all, _, err := s.Svc.SystemPromptStore.Read(date, 0, 0)
 	if err != nil {
-		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		httputil.WriteJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": sanitizeClientError(err)})
 		return
 	}
 	if queryTruthy(query.Get("onlyProblems")) {
@@ -2415,7 +2544,7 @@ func (s *Server) handleSystemDryRun(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTokIdentityCheck(w http.ResponseWriter, r *http.Request) {
 	store, err := s.Svc.Pool.Read()
 	if err != nil {
-		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		s.writeAccountError(w, "tok-identity-check pool read", err)
 		return
 	}
 
@@ -2443,7 +2572,7 @@ func (s *Server) handleTokIdentityCheck(w http.ResponseWriter, r *http.Request) 
 			results = append(results, gateway.TokIdentityResult{
 				Model: model, Site: site,
 				Vocabulary: "无法判定", Weight: "无法验证（上游不提供 logprobs）",
-				Note: "校准失败：" + err.Error(),
+				Note: "校准失败：" + sanitizeClientError(err),
 			})
 			continue
 		}
@@ -2494,11 +2623,11 @@ func (s *Server) handleAdminPasswordUpdate(w http.ResponseWriter, r *http.Reques
 	}
 	s.envMu.Unlock()
 	if err != nil {
-		status, message := http.StatusInternalServerError, "保存管理台密码失败: "+err.Error()
 		if errors.Is(err, config.ErrAdminPasswordEnvConflict) {
-			status, message = http.StatusConflict, err.Error()
+			httputil.WriteJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": err.Error()})
+			return
 		}
-		httputil.WriteJSON(w, status, map[string]any{"ok": false, "error": message})
+		s.writeInternalError(w, "admin password persist", err)
 		return
 	}
 	s.Svc.Log.Warn("admin password updated", "enabled", pw != "", "remote", r.RemoteAddr)
@@ -2543,7 +2672,7 @@ func (s *Server) handleTokFingerprintToggle(w http.ResponseWriter, r *http.Reque
 	}
 	if err := config.UpsertEnvFile(envPath, updates); err != nil {
 		s.envMu.Unlock()
-		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		s.writeInternalError(w, "tok-fingerprint env write", err)
 		return
 	}
 	for k, v := range updates {
@@ -2662,7 +2791,7 @@ func (s *Server) handleSystemPromptMode(w http.ResponseWriter, r *http.Request) 
 		updates["CODEBUDDY_PROXY_SYSTEM_ECHO_USER"] = boolEnvValue(*body.EchoUser)
 	}
 	if err := config.UpsertEnvFile(envPath, updates); err != nil {
-		httputil.WriteJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		s.writeInternalError(w, "system-prompt mode env write", err)
 		return
 	}
 	for k, v := range updates {

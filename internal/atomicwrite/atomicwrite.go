@@ -26,6 +26,11 @@ import (
 // syncFile is indirected so tests can assert the sync happens before rename.
 var syncFile = func(f *os.File) error { return f.Sync() }
 
+// syncDir is indirected so tests can assert the parent directory is fsynced
+// after the rename. On platforms where directory fsync is unsupported it is a
+// no-op.
+var syncDir = syncDirPath
+
 // Write writes data to path atomically and durably: the temporary file is
 // synced (FlushFileBuffers on Windows) before it is renamed over the target.
 // The target's directory must exist.
@@ -79,6 +84,17 @@ func Write(path string, data []byte, perm os.FileMode) error {
 	if err := replaceFile(tmp, path); err != nil {
 		cleanup()
 		return err
+	}
+	// The rename itself is only durable once the directory entry has been
+	// flushed as well; without this a power loss can lose the new name even
+	// though the file data was synced.
+	if err := syncDir(dir); err != nil {
+		// The target has already been replaced. Directory fsync is unsupported
+		// on some filesystems/platforms; treat those as success rather than
+		// reporting a failed write that actually landed.
+		if !isUnsupportedDirSyncErr(err) {
+			return err
+		}
 	}
 	return nil
 }

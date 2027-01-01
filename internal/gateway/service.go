@@ -241,6 +241,10 @@ func New(cfg config.Config, logger *slog.Logger) *Service {
 	svc.efforts = map[string]provider.EffortProfile{}
 	svc.probeCache = map[string]provider.Reachability{}
 	svc.storeConfig(cfg)
+	svc.OAuth.SetDefaultProductProvider(svc.ActiveProduct)
+	if svc.oauthGlobal != nil {
+		svc.oauthGlobal.SetDefaultProductProvider(svc.ActiveProduct)
+	}
 	// 静默失效观测：失败只 WARN，绝不拦住服务启动。
 	svc.startInvariants(cfg.AccountsPath)
 	return svc
@@ -574,7 +578,7 @@ func (s *Service) chatOptionsFromAccount(account accounts.Account, opts Complete
 	site := config.NormalizeSite(strutil.First(account.Site, s.Config().Site))
 	product := config.NormalizeProduct(s.Config().Product)
 	internet := strutil.First(account.InternetEnvironment, s.Config().InternetEnvironment)
-	baseURL := strings.TrimSpace(account.BaseURL)
+	baseURL := provider.SanitizeBaseURL(account.BaseURL, site, product)
 	if product == "workbuddy" || baseURL == "" {
 		baseURL = config.ProductPortalBaseURL(site, product)
 	}
@@ -609,7 +613,7 @@ func (s *Service) chatOptionsFromAccount(account accounts.Account, opts Complete
 		Proxy: account.Proxy,
 		// 仅使用账号级 APIEndpoint，进程级 endpoint 可能指向错误区域。
 		// 切到 WorkBuddy 时丢掉 codebuddy/copilot 上的账号级 endpoint，否则请求仍打旧域。
-		APIEndpoint:         provider.AlignAPIEndpoint(product, account.APIEndpoint),
+		APIEndpoint:         provider.SanitizeAPIEndpoint(account.APIEndpoint, site, product),
 		ChatCompletionsPath: strutil.First(account.ChatCompletionsPath, s.Config().ChatCompletionsPath),
 		// 不传 Domain：X-Domain 由 chat endpoint 主机名推导。
 		EnterpriseID:       account.EnterpriseID,
@@ -1238,9 +1242,16 @@ func (s *Service) refreshSelected(ctx context.Context, selection accounts.Select
 	if !oauth.ShouldRefresh(account, force, s.Config().RefreshWindow, time.Now()) {
 		return selection, nil
 	}
+	site := config.NormalizeSite(strutil.First(account.Site, s.Config().Site))
+	product := s.ActiveProduct()
+	refreshBaseURL := config.ProductPortalBaseURL(site, product)
+	if candidate := provider.SanitizeBaseURL(account.BaseURL, site, product); candidate != "" {
+		refreshBaseURL = candidate
+	}
 	token, err := s.OAuth.Refresh(ctx, oauth.RefreshOptions{
-		Site:         strutil.First(account.Site, s.Config().Site),
-		BaseURL:      strutil.First(account.BaseURL, s.Config().BaseURL),
+		Site:         site,
+		Product:      product,
+		BaseURL:      refreshBaseURL,
 		AccessToken:  account.BearerToken,
 		RefreshToken: account.RefreshToken,
 		// 国际站优先使用 OAuth 专用出口；未配置时沿用账号固定出口。
@@ -1790,7 +1801,7 @@ func (s *Service) listModelsForSite(ctx context.Context, activeSite string, fres
 	site := config.NormalizeSite(strutil.First(account.Site, s.Config().Site))
 	product := config.NormalizeProduct(s.Config().Product)
 	internet := strutil.First(account.InternetEnvironment, s.Config().InternetEnvironment)
-	baseURL := strings.TrimSpace(account.BaseURL)
+	baseURL := provider.SanitizeBaseURL(account.BaseURL, site, product)
 	if product == "workbuddy" || baseURL == "" {
 		baseURL = config.ProductPortalBaseURL(site, product)
 	}
@@ -1819,7 +1830,7 @@ func (s *Service) listModelsForSite(ctx context.Context, activeSite string, fres
 			EnterpriseID:        account.EnterpriseID,
 			TenantID:            account.TenantID,
 			DepartmentFullName:  account.DepartmentFullName,
-			APIEndpoint:         provider.AlignAPIEndpoint(product, account.APIEndpoint),
+			APIEndpoint:         provider.SanitizeAPIEndpoint(account.APIEndpoint, site, product),
 			ChatCompletionsPath: strutil.First(account.ChatCompletionsPath, s.Config().ChatCompletionsPath),
 			Fresh:               fresh,
 		})

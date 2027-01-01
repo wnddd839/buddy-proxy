@@ -65,6 +65,11 @@ func TestFlushConcurrentUpdatePersistsNewerSnapshot(t *testing.T) {
 	}
 	t.Cleanup(func() { poolReadFile = oldRead })
 
+	// Force the disk mtime to differ so Flush performs its merge readDisk
+	// (unchanged mtime/size now skips the redundant read).
+	if info, statErr := os.Stat(path); statErr == nil {
+		_ = os.Chtimes(path, info.ModTime().Add(time.Second), info.ModTime().Add(time.Second))
+	}
 	flushDone := make(chan error, 1)
 	go func() { flushDone <- pool.Flush() }()
 	select {
@@ -159,6 +164,11 @@ func TestFlushConcurrentDeleteDoesNotResurrect(t *testing.T) {
 	}
 	t.Cleanup(func() { poolReadFile = oldRead })
 
+	// Force the disk mtime to differ so Flush performs its merge readDisk
+	// (unchanged mtime/size now skips the redundant read).
+	if info, statErr := os.Stat(path); statErr == nil {
+		_ = os.Chtimes(path, info.ModTime().Add(time.Second), info.ModTime().Add(time.Second))
+	}
 	flushDone := make(chan error, 1)
 	go func() { flushDone <- pool.Flush() }()
 	select {
