@@ -114,6 +114,11 @@ func mayContainPII(value string) bool {
 			return true
 		}
 		for i := 0; i < len(value); i++ {
+			// Normalization folds ASCII controls (newline/tab/NUL etc.) to
+			// separators or removes them, so the structural scanner must run.
+			if value[i] < 0x20 {
+				return true
+			}
 			if value[i] == '+' {
 				return true
 			}

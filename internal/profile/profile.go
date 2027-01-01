@@ -1915,10 +1915,19 @@ func isPIIIdentifier(value string) bool {
 		return false
 	}
 	if !nonASCII {
-		if hasAt && containsEmailLike(trimmed) {
-			return true
+		hasControl := false
+		for i := 0; i < len(trimmed); i++ {
+			if trimmed[i] < 0x20 {
+				hasControl = true
+				break
+			}
 		}
-		return containsPhoneLike(trimmed)
+		if !hasControl {
+			if hasAt && containsEmailLike(trimmed) {
+				return true
+			}
+			return containsPhoneLike(trimmed)
+		}
 	}
 	v := normalizeForPIIScan(trimmed)
 	if containsEmailLike(v) {
@@ -2081,12 +2090,6 @@ func containsPhoneLike(v string) bool {
 		if !start {
 			continue
 		}
-		if i > 0 {
-			prev := v[i-1]
-			if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') {
-				continue
-			}
-		}
 		var digits [16]byte
 		n := 0
 		totalDigits := 0
@@ -2095,6 +2098,8 @@ func containsPhoneLike(v string) bool {
 		groupCount := 0
 		groupLen := 0
 		sepCount := 0
+		allSingleGroups := true
+		firstGroupLen := -1
 		j := i
 		if hasPlus {
 			j++
@@ -2115,6 +2120,12 @@ func containsPhoneLike(v string) bool {
 					dotOnly = false
 				}
 				if groupLen > 0 {
+					if firstGroupLen < 0 {
+						firstGroupLen = groupLen
+					}
+					if groupLen != 1 {
+						allSingleGroups = false
+					}
 					if groupCount < len(groups) {
 						groups[groupCount] = groupLen
 					}
@@ -2127,16 +2138,39 @@ func containsPhoneLike(v string) bool {
 			break
 		}
 		if groupLen > 0 {
+			if firstGroupLen < 0 {
+				firstGroupLen = groupLen
+			}
+			if groupLen != 1 {
+				allSingleGroups = false
+			}
 			if groupCount < len(groups) {
 				groups[groupCount] = groupLen
 			}
 			groupCount++
 		}
 		if n == 0 || totalDigits > 15 || n != totalDigits || !phoneDigitsMatchBytes(digits[:n], hasPlus) {
+			i = j - 1
 			continue
 		}
 		if dotOnly && sepCount > 0 && !hasPlus && !dottedPhoneGrouping(groups[:minInt(groupCount, len(groups))], n) {
+			i = j - 1
 			continue
+		}
+		if dotOnly && allSingleGroups && sepCount >= 3 {
+			i = j - 1
+			continue
+		}
+		if dotOnly && sepCount >= 3 && firstGroupLen == 1 {
+			i = j - 1
+			continue
+		}
+		if dotOnly && sepCount >= 1 && i > 0 {
+			prev := v[i-1]
+			if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') {
+				i = j - 1
+				continue
+			}
 		}
 		return true
 	}
