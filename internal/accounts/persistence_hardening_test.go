@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -571,24 +570,69 @@ func TestApplyProfileNoopFetchedAtPersistsAcrossRestart(t *testing.T) {
 }
 
 func TestPoolAuxMarkerHelpersSerialized(t *testing.T) {
-	// Smoke test that concurrent sidecar writes do not race or leave invalid JSON.
 	dir := t.TempDir()
 	path := filepath.Join(dir, "accounts.json")
 	pool := NewPool(path)
-	defer pool.Close()
+	t.Cleanup(func() { _ = pool.Close() })
+	const writers = 8
+	ids := make([]string, writers)
+	errs := make([]error, writers)
+	start := make(chan struct{})
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := 0; i < writers; i++ {
+		ids[i] = "acct-" + string(rune('a'+i))
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_ = pool.writeDriftMarkerEntry("acct-"+string(rune('a'+i)), IdentityGuard{DriftAt: int64(i + 1), DriftFields: []string{"uid"}})
+			<-start
+			errs[i] = pool.writeDriftMarkerEntry(ids[i], IdentityGuard{DriftAt: int64(i + 1), DriftFields: []string{"uid"}})
 		}(i)
 	}
+	close(start)
 	wg.Wait()
-	if _, err := readDriftMarker(pool.driftMarkerPath()); err != nil {
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("writeDriftMarkerEntry(%s): %v", ids[i], err)
+		}
+	}
+	drifts, err := readDriftMarker(pool.driftMarkerPath())
+	if err != nil {
 		t.Fatalf("drift marker invalid after concurrent writes: %v", err)
 	}
-	if strings.Contains(strings.Join([]string{"ok"}, ""), "bad") {
-		t.Fatal("unreachable")
+	if len(drifts) != writers {
+		t.Fatalf("drift marker has %d records, want %d: %+v", len(drifts), writers, drifts)
+	}
+	for i, id := range ids {
+		guard, ok := drifts[id]
+		if !ok {
+			t.Fatalf("drift marker missing %s: %+v", id, drifts)
+		}
+		if guard.DriftAt != int64(i+1) {
+			t.Fatalf("%s DriftAt=%d want %d", id, guard.DriftAt, i+1)
+		}
+		if len(guard.DriftFields) != 1 || guard.DriftFields[0] != "uid" {
+			t.Fatalf("%s DriftFields=%v want [uid]", id, guard.DriftFields)
+		}
+	}
+}
+
+func TestPoolAuxMarkerWriteErrorReturned(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "accounts.json")
+	pool := NewPool(path)
+	origAux := poolAuxWriteFile
+	t.Cleanup(func() {
+		poolAuxWriteFile = origAux
+		_ = pool.Close()
+	})
+	sentinel := errors.New("injected drift marker write failure")
+	poolAuxWriteFile = func(name string, data []byte, perm os.FileMode) error {
+		if name == pool.driftMarkerPath() {
+			return sentinel
+		}
+		return origAux(name, data, perm)
+	}
+	if err := pool.writeDriftMarkerEntry("acct-a", IdentityGuard{DriftAt: 1, DriftFields: []string{"uid"}}); !errors.Is(err, sentinel) {
+		t.Fatalf("writeDriftMarkerEntry err=%v want %v", err, sentinel)
 	}
 }
