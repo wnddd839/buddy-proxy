@@ -9,8 +9,10 @@ import {
   computeAccountStates,
   computeCreditLevel,
   computeExpirySummary,
+  resolveCreditAmounts as resolveCreditSnapshot,
   type AccountStateItem,
   type Tone,
+  type ResolvedCreditAmounts,
 } from '@/lib/domain';
 import { truncateText } from '@/lib/format';
 
@@ -983,53 +985,10 @@ export function identityMismatchAccountUpdate(
   );
 }
 
-export interface ResolvedCreditAmounts {
-  unlimited: boolean;
-  remaining: number | null;
-  total: number | null;
-}
+export type { ResolvedCreditAmounts };
 
-function finiteCreditNumber(raw: unknown): number | null {
-  // 只接受数字或非空数字字符串：'' / [] / false / 对象绝不能 Number() 成 0。
-  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
-  if (typeof raw === 'string') {
-    const s = raw.trim();
-    if (!s) return null;
-    const n = Number(s);
-    return Number.isFinite(n) ? n : null;
-  }
-  return null;
-}
-
-/**
- * 解析积分摘要：顶层字段缺失时回退到套餐包数值；
- * unlimited 兼容顶层标记、任意套餐标记与 total === -1（后端不限量语义，不限量包不必是首项）；
- * 负数剩余/总量不参与汇总（total === -1 仅作为不限量哨兵保留），空值不回退为 0。
- */
 export function resolveCreditAmounts(credits?: CreditsInfo | null): ResolvedCreditAmounts {
-  if (!credits) return { unlimited: false, remaining: null, total: null };
-  // 后端/旧缓存可能混入 null、字符串、数字等非对象元素；过滤后再访问 packageName/数值。
-  const packages = (Array.isArray(credits.packages) ? credits.packages : []).filter((p) =>
-    isPlainObject(p),
-  );
-  const pkg = packages.find((p) => p.packageName === '企业积分') || packages[0];
-  const anyUnlimited = packages.some(
-    (p) => p?.unlimited === true || finiteCreditNumber(p?.total) === -1,
-  );
-  const unlimited =
-    credits.unlimited === true ||
-    pkg?.unlimited === true ||
-    anyUnlimited ||
-    finiteCreditNumber(credits.total) === -1;
-  const topRemaining = finiteCreditNumber(credits.remaining);
-  const pkgRemaining = finiteCreditNumber(pkg?.remaining);
-  const rawRemaining = topRemaining ?? pkgRemaining;
-  const remaining = rawRemaining != null && rawRemaining >= 0 ? rawRemaining : null;
-  const topTotal = finiteCreditNumber(credits.total);
-  const pkgTotal = finiteCreditNumber(pkg?.total);
-  const rawTotal = topTotal ?? pkgTotal;
-  const total = rawTotal != null && (rawTotal >= 0 || rawTotal === -1) ? rawTotal : null;
-  return { unlimited, remaining, total };
+  return resolveCreditSnapshot(credits);
 }
 
 /**

@@ -48,6 +48,143 @@ function usage(accountId: string, overrides: Partial<AccountUsageItem> = {}): Ac
   return { accountId, ok: true, ...overrides };
 }
 
+function rawCredits(raw: Record<string, unknown>): NonNullable<AccountUsageItem['credits']> {
+  return raw as unknown as NonNullable<AccountUsageItem['credits']>;
+}
+
+describe('P1 未知余额与真实零余额', () => {
+  it('computeCreditLevel 不把未知余额当作 0：null/undefined/空串/false 保持 good，真实 0 仍 bad', () => {
+    for (const unknown of [null, undefined, '', '   ', false, true, [], {}]) {
+      expect(
+        computeCreditLevel(usage('x', { credits: rawCredits({ remaining: unknown, total: 100 }) })),
+      ).toBe('good');
+    }
+    // 缺失 remaining 或 total 都不能被 Number() 转成 0 后触发阈值。
+    expect(computeCreditLevel(usage('x', { credits: rawCredits({ total: 100 }) }))).toBe('good');
+    expect(computeCreditLevel(usage('x', { credits: rawCredits({ remaining: 0 }) }))).toBe('good');
+
+    // 真实 0 余额仍需告警；5/100=0.05 bad，20/100=0.2 warn，21/100 good。
+    expect(computeCreditLevel(usage('x', { credits: { remaining: 0, total: 100 } }))).toBe('bad');
+    expect(computeCreditLevel(usage('x', { credits: { remaining: 5, total: 100 } }))).toBe('bad');
+    expect(computeCreditLevel(usage('x', { credits: { remaining: 20, total: 100 } }))).toBe('warn');
+    expect(computeCreditLevel(usage('x', { credits: { remaining: 21, total: 100 } }))).toBe('good');
+
+    // 非空数字字符串属于已知数值，可用于真实零余额阈值判定。
+    expect(computeCreditLevel(usage('x', { credits: rawCredits({ remaining: '0', total: '100' }) }))).toBe('bad');
+    expect(computeCreditLevel(usage('x', { credits: rawCredits({ remaining: '20', total: '100' }) }))).toBe('warn');
+    expect(computeCreditLevel(usage('x', { credits: rawCredits({ remaining: '50', total: '100' }) }))).toBe('good');
+    // package 级不限量/哨兵 total=-1 与 resolveCreditAmounts 口径一致；非布尔 truthy 不豁免。
+    expect(
+      computeCreditLevel(
+        usage('x', {
+          credits: rawCredits({
+            remaining: 2,
+            total: 100,
+            packages: [{ packageName: 'unlimited', unlimited: true, total: -1 }],
+          }),
+        }),
+      ),
+    ).toBe('good');
+    expect(
+      computeCreditLevel(
+        usage('x', {
+          credits: rawCredits({ remaining: 2, total: 100, packages: [{ packageName: 'sentinel', total: -1 }] }),
+        }),
+      ),
+    ).toBe('good');
+    expect(
+      computeCreditLevel(usage('x', { credits: rawCredits({ remaining: 0, total: 100, unlimited: 'false' }) })),
+    ).toBe('bad');
+    // 顶层缺省时回退 package 数值；负 remaining 与 resolveCreditAmounts 一样视为未知。
+    expect(
+      computeCreditLevel(
+        usage('x', {
+          credits: rawCredits({ packages: [{ packageName: 'fallback', remaining: 0, total: 100 }] }),
+        }),
+      ),
+    ).toBe('bad');
+    expect(
+      computeCreditLevel(
+        usage('x', {
+          credits: rawCredits({ packages: [{ packageName: 'fallback', remaining: 20, total: 100 }] }),
+        }),
+      ),
+    ).toBe('warn');
+    expect(
+      computeCreditLevel(usage('x', { credits: rawCredits({ remaining: -5, total: 100 }) })),
+    ).toBe('good');
+  });
+
+  it('computeCreditLevel 保留 notify 等级、unlimited 豁免与非有限/非正总额', () => {
+    // remaining 未知时仍尊重 notify.level。
+    expect(
+      computeCreditLevel(usage('x', { credits: { remaining: null, total: 100 }, notify: { level: 'warn' } })),
+    ).toBe('warn');
+    expect(
+      computeCreditLevel(usage('x', { credits: { remaining: null, total: 100 }, notify: { level: 'bad' } })),
+    ).toBe('bad');
+    // 真实 bad 不被更低的 notify 等级降级。
+    expect(
+      computeCreditLevel(usage('x', { credits: { remaining: 0, total: 100 }, notify: { level: 'warn' } })),
+    ).toBe('bad');
+    // unlimited 不参与比例判定；显式 notify.bad 仍保留（与既有行为一致）。
+    expect(
+      computeCreditLevel(usage('x', { credits: { remaining: 0, total: 100, unlimited: true } })),
+    ).toBe('good');
+    expect(
+      computeCreditLevel(
+        usage('x', { credits: { remaining: null, total: 100, unlimited: true }, notify: { level: 'bad' } }),
+      ),
+    ).toBe('bad');
+    // total 非有限/非正/未知不参与比例判定。
+    for (const total of [Infinity, -Infinity, NaN, 0, -1, null, undefined, '', '   ', false, 'abc', {}]) {
+      expect(
+        computeCreditLevel(usage('x', { credits: rawCredits({ remaining: 0, total }) })),
+      ).toBe('good');
+    }
+  });
+
+  it('summarizePoolAccountCounts：未知余额不判问题且计入快照，真实 0 判问题，企业账号余额豁免', () => {
+    const accounts: AccountSummary[] = [
+      account({ id: 'p-null', accountType: 'personal' }),
+      account({ id: 'p-missing', accountType: 'personal' }),
+      account({ id: 'p-empty', accountType: 'personal' }),
+      account({ id: 'p-false', accountType: 'personal' }),
+      account({ id: 'p-zero', accountType: 'personal' }),
+      account({ id: 'p-package-zero', accountType: 'personal' }),
+      account({ id: 'ent-zero', accountType: 'enterprise', isEnterprise: true }),
+    ];
+    const usageMap: Record<string, AccountUsageItem> = {
+      'p-null': usage('p-null', { credits: { remaining: null, total: 100 } }),
+      'p-missing': usage('p-missing', { credits: { total: 100 } }),
+      'p-empty': usage('p-empty', { credits: rawCredits({ remaining: '', total: 100 }) }),
+      'p-false': usage('p-false', { credits: rawCredits({ remaining: false, total: 100 }) }),
+      'p-zero': usage('p-zero', { credits: { remaining: 0, total: 100 } }),
+      'p-package-zero': usage('p-package-zero', {
+        credits: rawCredits({ packages: [{ packageName: 'fallback', remaining: 0, total: 100 }] }),
+      }),
+      'ent-zero': usage('ent-zero', {
+        enterprise: true,
+        credits: { enterprise: true, remaining: 0, total: 100 },
+      }),
+    };
+    const counts = summarizePoolAccountCounts(accounts, usageMap, NOW);
+    expect(counts.all).toBe(7);
+    // p-zero 与 packages-only 的真实零余额都计入问题；未知余额账号保持正常。
+    expect(counts.issue).toBe(2);
+    expect(counts.ok).toBe(5);
+    expect(counts.enabled).toBe(7);
+    expect(counts.personalEnabled).toBe(6);
+    expect(counts.enterprise).toBe(1);
+    // 4 个未知余额个人账号 + 2 个真实零余额个人账号有快照；企业账号不计入消费者快照。
+    expect(counts.withSnapshot).toBe(6);
+    // 未知余额不贡献假 0；个人总量 6 * 100。
+    expect(counts.remaining).toBe(0);
+    expect(counts.total).toBe(600);
+    expect(counts.unlimited).toBe(false);
+  });
+});
+
 describe('P1 企业/漂移口径统一（10 企业 + 1 漂移场景）', () => {
   it('summarizePoolAccountCounts 与 Pool/Overview/侧边栏同口径：企业 quota=0 不计问题、漂移计入、积分仅消费者', () => {
     const accounts: AccountSummary[] = [
