@@ -27,6 +27,11 @@ const releaseTagBase = "https://github.com/wnddd839/buddy-proxy/releases/tag/"
 const downloadBase = "https://github.com/wnddd839/buddy-proxy/releases/download/"
 const maxBinary = 256 << 20
 
+const (
+	dockerUpdateCommand = "docker compose pull && docker compose up -d"
+	dockerGuidance      = "Docker 部署：可检查新版本；请在宿主机执行 " + dockerUpdateCommand + " 更新镜像并重建容器"
+)
+
 type asset struct {
 	Name string `json:"name"`
 	Size int64  `json:"size"`
@@ -46,6 +51,8 @@ type State struct {
 	Supported bool   `json:"supported"`
 	Phase     string `json:"phase"`
 	Message   string `json:"message,omitempty"`
+	Mode      string `json:"mode,omitempty"`
+	Command   string `json:"command,omitempty"`
 }
 
 type Manager struct {
@@ -56,6 +63,7 @@ type Manager struct {
 	release    release
 	exe, asset string
 	supported  bool
+	docker     bool
 	client     *http.Client
 	requests   chan string
 }
@@ -64,6 +72,7 @@ type Manager struct {
 func New(current string) *Manager {
 	m := &Manager{requests: make(chan string, 1)}
 	m.state = State{Current: current, Phase: "idle"}
+	m.docker = container()
 	m.client = &http.Client{Timeout: 3 * time.Minute, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("更新下载重定向过多")
@@ -89,16 +98,22 @@ func New(current string) *Manager {
 	}
 	m.asset, _ = assetName(runtime.GOOS, runtime.GOARCH, arm)
 	switch {
-	case container():
-		m.state.Message = "Docker 请更新镜像并重建容器：docker compose pull && docker compose up -d"
+	case m.docker:
+		m.state.Mode = "docker"
+		m.state.Command = dockerUpdateCommand
+		m.state.Message = dockerGuidance
 	case parseVersion(current) == nil:
+		m.state.Mode = "unsupported"
 		m.state.Message = "源码/dev 构建不支持自更新；请先手动安装带版本号的官方发行版"
 	case m.asset == "":
+		m.state.Mode = "unsupported"
 		m.state.Message = "无法确定支持的 OS/架构（ARM 必须含 GOARM=6 或 7 构建信息）"
 	case m.exe == "" || strings.Contains(filepath.ToSlash(m.exe), "/go-build"):
+		m.state.Mode = "unsupported"
 		m.state.Message = "无法识别可更新的独立可执行文件"
 	default:
 		m.supported = true
+		m.state.Mode = "binary"
 	}
 	m.state.Supported = m.supported
 	if message := os.Getenv(resultEnv); message != "" {
@@ -176,7 +191,10 @@ func (m *Manager) begin(phase string) error {
 	if m.busy {
 		return errors.New("已有更新操作正在进行")
 	}
-	if !m.supported {
+	if m.docker && phase != "checking" {
+		return errors.New(dockerGuidance)
+	}
+	if !m.supported && !(m.docker && phase == "checking") {
 		return errors.New(m.state.Message)
 	}
 	m.busy = true
@@ -211,7 +229,7 @@ func (m *Manager) Check(ctx context.Context) (State, error) {
 	if err == nil && (rel.Draft || rel.Prerelease || parseVersion(rel.Tag) == nil) {
 		err = errors.New("官方最新 Release 不是支持的正式版本")
 	}
-	if err == nil {
+	if err == nil && !m.docker {
 		foundBinary, foundSum := false, false
 		for _, a := range rel.Assets {
 			if a.Name == m.asset && a.Size > 0 && a.Size <= maxBinary {

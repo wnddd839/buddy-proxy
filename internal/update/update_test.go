@@ -180,6 +180,39 @@ func TestBusyAndUnsupported(t *testing.T) {
 	}
 }
 
+func TestDockerModeChecksReleaseButDisablesSelfInstall(t *testing.T) {
+	t.Setenv("CODEBUDDY_PROXY_CONTAINER", "1")
+	initial := New("v0.5.5.1").Status()
+	if initial.Mode != "docker" || initial.Supported {
+		t.Fatalf("container mode status = %+v", initial)
+	}
+	if initial.Command != dockerUpdateCommand || !strings.Contains(initial.Message, dockerUpdateCommand) {
+		t.Fatalf("container mode guidance = %+v", initial)
+	}
+
+	m, calls := fixture(t, "good")
+	m.docker = true
+	m.supported = false
+	m.asset = "missing-container-asset"
+	m.state.Mode = "docker"
+	m.state.Command = dockerUpdateCommand
+	m.state.Message = dockerGuidance
+	s, err := m.Check(t.Context())
+	if err != nil || !s.Available || s.Latest != "v0.6" {
+		t.Fatalf("docker check = %+v, %v", s, err)
+	}
+	beforeStart := calls.Load()
+	if err := m.Start(); err == nil || !strings.Contains(err.Error(), dockerUpdateCommand) {
+		t.Fatalf("docker self-install error = %v", err)
+	}
+	if calls.Load() != beforeStart {
+		t.Fatal("rejected docker self-install made a network call")
+	}
+	if len(m.Requests()) != 0 {
+		t.Fatal("rejected docker self-install queued a restart")
+	}
+}
+
 func TestReplacementFailurePreservesOriginal(t *testing.T) {
 	d := t.TempDir()
 	exe := filepath.Join(d, "proxy")
