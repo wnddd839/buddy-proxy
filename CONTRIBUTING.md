@@ -25,8 +25,13 @@ git diff --check
 
 管理台改动从 `web/` 执行以下命令。Windows PowerShell 如果拦截 pnpm 脚本，可调用 `pnpm.cmd`。
 
+管理台依赖 `jsdom 30`，请使用 Node `^22.22.2 || ^24.15.0 || >=26.0.0`（推荐 Node 24）及 pnpm 10+；安装依赖固定锁文件并跳过第三方安装脚本：
+
 ```sh
-pnpm install --frozen-lockfile
+pnpm install --frozen-lockfile --ignore-scripts
+```
+
+```sh
 pnpm run typecheck
 pnpm test
 pnpm run build

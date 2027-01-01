@@ -4,15 +4,20 @@
 
 ## 开发与构建
 
+需要 Node `^22.22.2 || ^24.15.0 || >=26.0.0`（推荐 Node 24）与 pnpm 10+；先固定锁文件并跳过第三方安装脚本：
+
 ```bash
+# 0. 安装依赖
+pnpm --dir web install --frozen-lockfile --ignore-scripts
+
 # 1. 本地热更新开发（自动代理 /direct-admin/api/* 到 127.0.0.1:32126）
-npm --prefix web run dev
+pnpm --dir web run dev
 
 # 2. 运行核心领域逻辑单元测试（Vitest）
-npm --prefix web run test
+pnpm --dir web test
 
 # 3. 类型检查并构建单文件产物到 internal/admin/dist/index.html
-npm --prefix web run build
+pnpm --dir web run build
 
 # 4. 构建 Go 单二进制（不依赖 Node）
 go build ./cmd/codebuddy-proxy

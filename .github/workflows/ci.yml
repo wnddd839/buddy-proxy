@@ -33,3 +33,36 @@ jobs:
 
       - name: go test -race
         run: go test -race ./...
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install web dependencies
+        working-directory: web
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Typecheck and test web
+        working-directory: web
+        run: |
+          pnpm run typecheck
+          pnpm test
+
+      - name: Rebuild and verify embedded admin HTML
+        run: |
+          cd web
+          pnpm run build
+          cd ..
+          git diff --exit-code -- internal/admin/dist/index.html
