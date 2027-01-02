@@ -173,6 +173,9 @@ export interface UpdateState {
   latest?: string;
   available?: boolean;
   message?: string;
+  supported?: boolean;
+  mode?: 'binary' | 'docker' | 'unsupported' | string;
+  command?: string;
 }
 
 export interface BoundApiKey {

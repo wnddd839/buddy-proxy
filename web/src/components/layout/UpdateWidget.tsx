@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Download, RefreshCw, X } from 'lucide-react';
-import { updateFetch } from '@/lib/api';
+import { Copy, Download, RefreshCw, X } from 'lucide-react';
+import { copyToClipboard, updateFetch } from '@/lib/api';
 import { useConfirm } from '@/hooks/useConfirm';
 import { Button } from '@/components/ui/Button';
 import { StatusBadge } from '@/components/ui/StatusBadge';
@@ -9,6 +9,23 @@ import type { UpdateState } from '@/types/api';
 interface UpdateWidgetProps {
   version: string;
   uiRevision: string;
+}
+
+export function updateStateMessage(s: UpdateState): string {
+  if (s.message) return s.message;
+  if (s.available) {
+    if (s.mode === 'docker') {
+      return `发现新版本 ${s.latest || '新版本'}，请在宿主机执行：${s.command || 'docker compose pull && docker compose up -d --no-build'}`;
+    }
+    return `可更新至 ${s.latest}`;
+  }
+  if (s.latest) {
+    if (s.mode === 'docker' && s.current && s.current !== s.latest) {
+      return `当前版本 ${s.current}，官方最新 ${s.latest}`;
+    }
+    return '已是最新版本';
+  }
+  return '';
 }
 
 export function UpdateWidget({ version, uiRevision }: UpdateWidgetProps) {
@@ -20,10 +37,7 @@ export function UpdateWidget({ version, uiRevision }: UpdateWidgetProps) {
 
   const applyState = useCallback((s: UpdateState) => {
     setState(s);
-    setMessage(
-      s.message ||
-        (s.available ? `可更新至 ${s.latest}` : s.latest ? '已是最新版本' : ''),
-    );
+    setMessage(updateStateMessage(s));
   }, []);
 
   // 仅读取本地内存状态（Docker / dev 说明），绝不自动访问 GitHub
@@ -39,6 +53,18 @@ export function UpdateWidget({ version, uiRevision }: UpdateWidgetProps) {
     state.phase === 'downloading' ||
     state.phase === 'restarting';
 
+  const docker = state.mode === 'docker';
+  const dockerCommand = state.command || 'docker compose pull && docker compose up -d --no-build';
+
+  const handleCopyDockerCommand = async () => {
+    try {
+      await copyToClipboard(dockerCommand);
+      setMessage('已复制 Docker 更新命令，请在宿主机执行。');
+    } catch {
+      setMessage(`请手动执行：${dockerCommand}`);
+    }
+  };
+
   const handleCheck = async () => {
     setChecking(true);
     setMessage('正在检查更新…');
@@ -50,6 +76,7 @@ export function UpdateWidget({ version, uiRevision }: UpdateWidgetProps) {
       );
       applyState(s);
     } catch (e: unknown) {
+      setState((prev) => ({ ...prev, available: false }));
       setMessage(e instanceof Error ? e.message : String(e));
     } finally {
       setChecking(false);
@@ -141,7 +168,7 @@ export function UpdateWidget({ version, uiRevision }: UpdateWidgetProps) {
             )}
           </div>
           <div className="text-[11px] text-[var(--fg-3)] mt-0.5 truncate">
-            SHA-256 校验更新
+            {docker ? 'Docker 镜像更新' : 'SHA-256 校验更新'}
           </div>
         </div>
         <Button
@@ -157,9 +184,30 @@ export function UpdateWidget({ version, uiRevision }: UpdateWidgetProps) {
         </Button>
       </div>
 
+      {docker && (
+        <div className="space-y-1.5">
+          <code
+            id="updateDockerCommand"
+            className="block ds-mono text-[10px] leading-snug text-[var(--fg-2)] bg-[var(--surface)] border border-[var(--border)] rounded px-1.5 py-1 break-all select-all"
+          >
+            {dockerCommand}
+          </code>
+          <Button
+            id="updateDockerCopy"
+            variant="primary"
+            size="xs"
+            onClick={handleCopyDockerCommand}
+            className="w-full"
+          >
+            <Copy className="w-3 h-3" />
+            复制更新命令
+          </Button>
+        </div>
+      )}
+
       {(state.available || state.phase === 'downloading') && (
-        <div className="flex items-center gap-1.5">
-          {state.available && (
+        <div className="space-y-1.5">
+          {state.available && !docker && (
             <Button
               id="updateInstall"
               variant="primary"

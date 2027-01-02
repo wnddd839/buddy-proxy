@@ -66,6 +66,22 @@ Compose 显式设置了 Key，更换 Key 时应同步更新 Compose 环境变量
 健康检查只访问 `/health`，表示进程存活，不调用官方搜索，也不消耗搜索配额。
 `/readyz` 用于上游可达性检查。退出时发送 SIGTERM，预留 20 秒供用量和账号刷盘。
 
+## 管理台检查更新
+
+Docker 模式下管理台侧边栏仍可点击「检查更新」查询官方最新 Release，并显示当前版本与可用版本；
+有新版本时会展示可复制的宿主机更新命令：
+
+```bash
+docker compose pull && docker compose up -d --no-build
+```
+
+容器内不会替换自身二进制，也不要求挂载宿主机的 `/var/run/docker.sock`（挂载该 socket
+等价于授予容器宿主 root 权限）。请在宿主机执行上面的命令；升级前保留数据卷，不要使用
+`docker compose down -v`。该命令适用于使用官方 GHCR 镜像的部署；若使用本地 `build`
+生成的镜像，需要重新构建并 tag 后用 `docker compose up -d --no-build` 重建容器。容器内
+访问 GitHub 检查更新需要代理时，可给容器设置标准 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量；
+宿主机 `docker compose pull` 使用 Docker daemon 的代理配置，需要另行设置。
+
 ## GitHub Container Registry release
 
 工作流：`.github/workflows/docker-release.yml`。

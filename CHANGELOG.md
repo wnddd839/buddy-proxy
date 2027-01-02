@@ -5,6 +5,10 @@
 
 ---
 
+## 未发布
+
+- **Docker 部署更新检查**：容器模式下管理台「检查更新」仍可查询官方 Release、显示当前与可用版本，并提供可复制的 `docker compose pull && docker compose up -d --no-build` 命令；不挂载 Docker socket、不在容器内自替换二进制，保持应用隔离安全边界。
+
 ## v0.10.0 · 2026-12-30 · 规范化模型目录、成长自动任务、用户画像与全面加固
 
 - **规范化模型目录与免费保护（[#88](https://github.com/wnddd839/buddy-proxy/pull/88)）**：新增统一严格定价分类器（`internal/modelprice`）并按模型族归并 `-paid`/`-sg`/`-free` 变体，零消耗统一暴露为 `<base>-free`、付费暴露为 `<base>`，网关按站点与产品隔离解析上游真实 ID；国际站补齐 WorkBuddy 桌面 `/v3/config` 与整日促销/试用模型维度；免费模型选号豁免积分下限与额度冷却；冷启动/切产品自动加载别名表，上游限免转收费时自动清理旧 `-free` 别名并拒发，避免非预期扣费。

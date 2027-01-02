@@ -157,7 +157,7 @@ go run ./cmd/codebuddy-proxy
 
 > **管理台密码**：「客户端接入 → 管理台密码」中设置后，使用用户名 `admin` 登录。密码与 API Key 独立；仅在可信本地网络中使用免密。如果密码由 Docker / systemd 环境变量注入，请在部署配置中修改并重启。
 
-> **关于升级**：二进制部署后续直接在管理台侧边栏点「检查更新 / 更新并重启」即可，走官方 Release + `SHA256SUMS.txt` 校验，只替换可执行文件，绝不动你的 `.env`、账号池和历史记录；Linux systemd 托管也可以配合仓库里的 `scripts/update-linux-systemd.sh` 自动备份和健康回滚。Docker 用户执行 `docker compose pull && docker compose up -d`。
+> **关于升级**：二进制部署后续直接在管理台侧边栏点「检查更新 / 更新并重启」即可，走官方 Release + `SHA256SUMS.txt` 校验，只替换可执行文件，绝不动你的 `.env`、账号池和历史记录；Linux systemd 托管也可以配合仓库里的 `scripts/update-linux-systemd.sh` 自动备份和健康回滚。Docker 用户同样可以在管理台点击「检查更新」查看官方新版本，并复制宿主机命令 `docker compose pull && docker compose up -d --no-build` 执行更新；容器内不会自替换，也不需要挂载 Docker socket。
 
 ---
 
