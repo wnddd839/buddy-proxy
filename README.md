@@ -25,7 +25,7 @@
   <a href="#免责声明与合规">免责声明</a>
 </p>
 
-> **[v0.10.0](https://github.com/wnddd839/buddy-proxy/releases/tag/v0.10.0)**：模型目录规范化（`-free` 自动归并与免费豁免/撤销拦截）、成长中心自动点亮今日活跃与领奖、过滤 `point` 资源点包、WorkBuddy 用户画像与企业号分流、dsh Web GUI 11128 指纹、Android/Termux DNS 回退及全面安全并发加固。详见 [更新日记](CHANGELOG.md)。
+> **[v0.10.1](https://github.com/wnddd839/buddy-proxy/releases/tag/v0.10.1)** 修复普通 HTTP 内网管理台刷新、查余额、自动签到和模型路由误报跨站的问题。Docker 用户可在管理台检查新版本并复制宿主机更新命令。详见 [更新日记](CHANGELOG.md)。
 >
 > 同系列姊妹项目 `kiro-proxy` 也已发布，欢迎一起体验。
 

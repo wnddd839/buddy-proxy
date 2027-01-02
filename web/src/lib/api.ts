@@ -46,6 +46,9 @@ export async function apiRequest<T = unknown>(
       ...opts,
       headers,
       credentials: 'same-origin',
+      // 普通 HTTP 内网没有 Sec-Fetch-Site，仅向同源接口发送站点根地址作为来源。
+      referrer: window.isSecureContext ? '' : window.location.origin,
+      referrerPolicy: 'same-origin',
       signal: opts.signal ?? ctrl.signal,
     });
     const text = await res.text();

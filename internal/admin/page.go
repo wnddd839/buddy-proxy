@@ -10,7 +10,7 @@ import (
 // meaningful change to the embedded console bundle so operators can tell
 // the rebuilt binary carries the new UI (independent of the release tag
 // injected via ldflags).
-const UIRevision = "2027.01.01-docker-update-check"
+const UIRevision = "2027.01.02-lan-admin"
 
 //go:embed dist/index.html
 var embeddedConsoleHTML string

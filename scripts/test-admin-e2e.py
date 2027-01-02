@@ -20,6 +20,28 @@ import urllib.request
 from playwright.sync_api import sync_playwright, expect
 
 
+def check_http_lan(browser, base):
+    # A plain HTTP LAN origin lacks the loopback exemption and Sec-Fetch-Site.
+    lan = browser.new_page()
+
+    def forward_lan(route):
+        url = route.request.url.replace("http://buddy.test", base, 1)
+        route.fulfill(response=route.fetch(url=url, headers={**route.request.headers, "host": "buddy.test"}))
+
+    lan.route("http://buddy.test/**", forward_lan)
+    with (
+        lan.expect_response("**/direct-admin/api/checkin-config") as checkin,
+        lan.expect_response("**/direct-admin/api/model-routes") as routes,
+    ):
+        lan.goto("http://buddy.test/direct-admin/#checkin")
+    assert not lan.evaluate("window.isSecureContext")
+    lan.unroute_all(behavior="wait")
+    assert routes.value.status == 200, routes.value.text()
+    assert checkin.value.status == 200, checkin.value.text()
+    assert checkin.value.request.headers.get("referer") == "http://buddy.test/"
+    lan.close()
+
+
 def run(binary, output):
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="buddy-admin-e2e-") as tmp:
@@ -57,6 +79,7 @@ def run(binary, output):
 
                 with sync_playwright() as pw:
                     browser = pw.chromium.launch()
+                    check_http_lan(browser, base)
                     page = browser.new_page(viewport={"width": 1366, "height": 900}, reduced_motion="reduce")
                     errors = []
                     external = []
